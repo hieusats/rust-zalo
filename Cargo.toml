@@ -47,7 +47,7 @@ rand = "0.8"
 base64 = "0.22"
 hex = "0.4"
 flate2 = "1"
-zstd = "0.13"
+zstd = "0.14"
 prost = "0.13"
 
 # Networking
