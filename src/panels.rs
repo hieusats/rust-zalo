@@ -275,7 +275,7 @@ impl ZaloCpuiApp {
                                             &g.group_id,
                                             &g.name,
                                             42.0,
-                                            true,
+                                            false,
                                             false,
                                             None,
                                             colors,
@@ -396,7 +396,7 @@ impl ZaloCpuiApp {
                                             &oa.user_id,
                                             oa.effective_name(),
                                             42.0,
-                                            true,
+                                            false,
                                             false,
                                             friend_avatars.get(&oa.user_id),
                                             colors,
@@ -557,40 +557,73 @@ impl ZaloCpuiApp {
         let mut open_new_todo = false;
 
         ui.column().fill().p(20).gap(12).children(|ui| {
-            // Single header row with inline filter pills (keeps header height identical so todo-checkbox-1 stays at 104, 105!)
-            ui.row().w_fill().items_center().gap(10).children(|ui| {
-                ui.icon(IconName::SquareCheck).size(22).text_color(colors.primary);
-                ui.heading("Zalo To-Do");
-
-                let filters = [
-                    (TodoFilter::All, self.engine.i18n.t(lang, "TODO_FILTER_ALL")),
-                    (TodoFilter::Open, self.engine.i18n.t(lang, "TODO_FILTER_OPEN")),
-                    (TodoFilter::Done, self.engine.i18n.t(lang, "TODO_FILTER_DONE")),
-                    (TodoFilter::AssignedToMe, bi(lang, "Giao cho tôi", "Assigned to me")),
-                    (TodoFilter::CreatedByMe, bi(lang, "Tôi giao", "I assigned")),
-                ];
-                for (f, lbl) in filters {
-                    let b = ui.button(lbl).small();
-                    let hit = if self.todo_filter == f {
-                        b.primary().clicked()
-                    } else {
-                        b.ghost().clicked()
-                    };
-                    if hit {
-                        self.todo_filter = f;
+            let filters = [
+                (TodoFilter::All, self.engine.i18n.t(lang, "TODO_FILTER_ALL")),
+                (TodoFilter::Open, self.engine.i18n.t(lang, "TODO_FILTER_OPEN")),
+                (TodoFilter::Done, self.engine.i18n.t(lang, "TODO_FILTER_DONE")),
+                (TodoFilter::AssignedToMe, bi(lang, "Giao cho tôi", "Assigned to me")),
+                (TodoFilter::CreatedByMe, bi(lang, "Tôi giao", "I assigned")),
+            ];
+            if self.compact_mode {
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.icon(IconName::SquareCheck)
+                        .size(22)
+                        .text_color(colors.primary);
+                    ui.heading("Zalo To-Do");
+                    ui.spacer();
+                    if ui
+                        .button(bi(lang, "Tạo việc mới", "New Task"))
+                        .icon(IconName::Plus)
+                        .small()
+                        .primary()
+                        .clicked()
+                    {
+                        open_new_todo = true;
                     }
-                }
+                });
+                ui.row().w_fill().items_center().gap(4).flex_wrap().children(|ui| {
+                    for (f, lbl) in filters {
+                        let b = ui.button(lbl).small();
+                        let hit = if self.todo_filter == f {
+                            b.primary().clicked()
+                        } else {
+                            b.ghost().clicked()
+                        };
+                        if hit {
+                            self.todo_filter = f;
+                        }
+                    }
+                });
+            } else {
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.icon(IconName::SquareCheck)
+                        .size(22)
+                        .text_color(colors.primary);
+                    ui.heading("Zalo To-Do");
 
-                ui.spacer();
-                if ui
-                    .button(bi(lang, "Tạo việc mới", "New Task"))
-                    .icon(IconName::Plus)
-                    .primary()
-                    .clicked()
-                {
-                    open_new_todo = true;
-                }
-            });
+                    for (f, lbl) in filters {
+                        let b = ui.button(lbl).small();
+                        let hit = if self.todo_filter == f {
+                            b.primary().clicked()
+                        } else {
+                            b.ghost().clicked()
+                        };
+                        if hit {
+                            self.todo_filter = f;
+                        }
+                    }
+
+                    ui.spacer();
+                    if ui
+                        .button(bi(lang, "Tạo việc mới", "New Task"))
+                        .icon(IconName::Plus)
+                        .primary()
+                        .clicked()
+                    {
+                        open_new_todo = true;
+                    }
+                });
+            }
             ui.separator();
 
             let todos: Vec<TodoItem> = self
@@ -841,7 +874,10 @@ impl ZaloCpuiApp {
                     ))
                     .font_semibold();
 
-                    ui.grid_cols(4).w_fill().gap(8).children(|ui| {
+                    ui.grid_cols(if self.compact_mode { 2 } else { 4 })
+                        .w_fill()
+                        .gap(8)
+                        .children(|ui| {
                         if inventory.is_empty() {
                             for idx in 0..16 {
                                 ui.key(("probe", idx), |ui| {

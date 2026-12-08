@@ -196,6 +196,9 @@ impl ZaloEngine {
                 .ok()
                 .flatten()
                 .filter(|s| !s.trim().is_empty());
+            engine
+                .api
+                .set_send2me_id(engine.session_meta.send2me_id.clone());
             engine.restore_or_init_e2ee_identity(&saved.uid)?;
             engine.session = Some(saved);
             engine.ensure_cloud_conversation()?;
@@ -510,7 +513,7 @@ impl ZaloEngine {
 
         let msg = Message {
             msg_id: format!("msg_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: my_uid,
             sender_name: my_name,
@@ -590,7 +593,7 @@ impl ZaloEngine {
             .unwrap_or(0);
         let msg = Message {
             msg_id: format!("stk_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -720,7 +723,7 @@ impl ZaloEngine {
 
         let msg = Message {
             msg_id: format!("att_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -817,7 +820,7 @@ impl ZaloEngine {
         };
         let msg = Message {
             msg_id: format!("pollmsg_{now}"),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: my_uid,
             sender_name: my_name,
@@ -2213,5 +2216,548 @@ mod tests {
         assert!(msgs
             .iter()
             .any(|m| m.msg_id == "m_grp_552" && m.content == "Xin chào từ WS 561 + 552!"));
+    }
+
+    #[test]
+    fn test_repro_live_dkey_session_survives_cold_restart_and_propagates_send2me() {
+        let dir = TempDirGuard::new("dkey_restart");
+        {
+            let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+            eng.suppress_os_side_effects = true;
+            eng.activate_live_session(
+                make_live_session("u_dkey_1", "Account One", Some("dkey_secret_one")),
+                Some("s2m_acct_1".into()),
+            )
+            .unwrap();
+            eng.send_text_message("s2m_acct_1", "Ghi chú mã hóa dkey 1", None)
+                .unwrap();
+        }
+
+        let mut restored = ZaloEngine::initialize(dir.path(), None).unwrap();
+        restored.suppress_os_side_effects = true;
+        assert!(
+            restored.is_logged_in(),
+            "ZaloEngine::initialize must stay logged in after cold restart with dkey session"
+        );
+        assert_eq!(restored.session.as_ref().unwrap().uid, "u_dkey_1");
+        assert_eq!(
+            restored.api.send2me_id().as_deref(),
+            Some("s2m_acct_1"),
+            "ZaloEngine::initialize must propagate send2me_id to api client"
+        );
+        let (cloud_msgs, _) = restored.storage.get_messages("s2m_acct_1", 10, None).unwrap();
+        assert!(cloud_msgs.iter().any(|m| m.content == "Ghi chú mã hóa dkey 1"));
+
+        restored.update_domain("zaloapp.com").unwrap();
+        assert_eq!(
+            restored.api.send2me_id().as_deref(),
+            Some("s2m_acct_1"),
+            "update_domain must preserve send2me_id on recreated api client"
+        );
+        restored.update_proxy("http://127.0.0.1:8080").unwrap();
+        assert_eq!(
+            restored.api.send2me_id().as_deref(),
+            Some("s2m_acct_1"),
+            "update_proxy must preserve send2me_id on recreated api client"
+        );
+        restored.update_proxy("").unwrap();
+    }
+
+    #[test]
+    fn test_repro_switch_account_restores_dkey_cloud_and_send2me() {
+        let dir = TempDirGuard::new("dkey_switch");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+
+        eng.activate_live_session(
+            make_live_session("u_dkey_1", "Account One", Some("dkey_secret_one")),
+            Some("s2m_acct_1".into()),
+        )
+        .unwrap();
+        eng.switch_account("u_dkey_2").unwrap();
+        eng.activate_live_session(
+            make_live_session("u_dkey_2", "Account Two", Some("dkey_secret_two")),
+            Some("s2m_acct_2".into()),
+        )
+        .unwrap();
+
+        eng.switch_account("u_dkey_1").unwrap();
+        assert!(
+            eng.is_logged_in(),
+            "switch_account must restore dkey-encrypted session"
+        );
+        assert_eq!(eng.session.as_ref().unwrap().uid, "u_dkey_1");
+        assert_eq!(
+            eng.api.send2me_id().as_deref(),
+            Some("s2m_acct_1"),
+            "switch_account must propagate send2me_id to api client"
+        );
+        assert!(
+            eng.conversations
+                .iter()
+                .any(|c| c.is_cloud && c.id == "s2m_acct_1"),
+            "switch_account must ensure cloud conversation exists"
+        );
+    }
+
+    #[test]
+    fn test_repro_ensure_cloud_conversation_migrates_stale_cloud_of_me() {
+        let dir = TempDirGuard::new("cloud_migr");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+
+        let stale_cloud = Conversation {
+            id: "cloud_of_me".into(),
+            title: "Cloud của tôi".into(),
+            avatar_url: String::new(),
+            is_group: false,
+            is_cloud: true,
+            is_online: true,
+            pinned: true,
+            muted: false,
+            archived: false,
+            e2ee_enabled: false,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: "Ghi chú cũ".into(),
+            last_message_sender: "Bạn".into(),
+            last_message_time_ms: 1_700_000_000_000,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+        eng.storage.upsert_conversation(&stale_cloud).unwrap();
+        eng.storage
+            .upsert_message(&Message {
+                msg_id: "stale_cloud_msg_1".into(),
+                cli_msg_id: "1700000000000".into(),
+                conv_id: "cloud_of_me".into(),
+                from_uid: "u_live".into(),
+                sender_name: "Bạn".into(),
+                msg_type: msg_type::TEXT,
+                content: "Ghi chú cũ cần chuyển sang send2me_id".into(),
+                timestamp_ms: 1_700_000_000_000,
+                status: msg_type::STATUS_SEEN,
+                is_outgoing: true,
+                is_recalled: false,
+                is_starred: false,
+                is_pinned: false,
+                e2ee_status: 0,
+                quote: None,
+                mentions: vec![],
+                reactions: vec![],
+                attachment: None,
+                poll: None,
+                sticker_id: None,
+                ttl_secs: 0,
+            })
+            .unwrap();
+
+        eng.activate_live_session(
+            make_live_session("u_live", "Live User", Some("dkey_cloud_1")),
+            Some("s2m_live_42".into()),
+        )
+        .unwrap();
+
+        assert_eq!(eng.cloud_conversation_id(), "s2m_live_42");
+        assert!(
+            !eng.conversations.iter().any(|c| c.id == "cloud_of_me"),
+            "stale cloud_of_me must be migrated out of memory"
+        );
+        assert!(
+            !eng.storage
+                .list_conversations()
+                .unwrap()
+                .iter()
+                .any(|c| c.id == "cloud_of_me"),
+            "stale cloud_of_me must be migrated out of SQLite"
+        );
+        let (migrated_msgs, _) = eng.storage.get_messages("s2m_live_42", 20, None).unwrap();
+        assert!(
+            migrated_msgs.iter().any(|m| m.msg_id == "stale_cloud_msg_1"),
+            "messages under stale cloud_of_me must move to send2me_id"
+        );
+    }
+
+    #[test]
+    fn test_repro_ingest_cloud_messages_parses_stringified_group_msgs() {
+        let dir = TempDirGuard::new("cloud_ingest_live");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_live", "Live User", None),
+            Some("s2m_live_42".into()),
+        )
+        .unwrap();
+
+        let payload_inner = json!({
+            "groupMsgs": [
+                {
+                    "msgId": "cm_text_1",
+                    "cliMsgId": "1733600001001",
+                    "msgType": "webchat",
+                    "content": "Ghi chú văn bản live",
+                    "ts": 1_733_600_001_000i64
+                },
+                {
+                    "msgId": "cm_photo_1",
+                    "cliMsgId": "1733600001002",
+                    "msgType": "chat.photo",
+                    "content": {
+                        "title": "",
+                        "href": "",
+                        "thumb": "https://cdn.zalo.me/thumb_cloud.jpg",
+                        "params": "{\"hd\":\"https://cdn.zalo.me/hd_cloud.jpg\",\"width\":1200,\"height\":800}"
+                    },
+                    "ts": 1_733_600_002_000i64
+                },
+                {
+                    "msgId": "cm_file_1",
+                    "cliMsgId": "1733600001003",
+                    "msgType": "share.file",
+                    "content": {
+                        "title": "plan.pdf",
+                        "href": "https://cdn.zalo.me/plan.pdf",
+                        "params": "{\"fileSize\":4096,\"fileName\":\"plan.pdf\"}"
+                    },
+                    "ts": 1_733_600_003_000i64
+                },
+                {
+                    "msgId": "cm_stk_1",
+                    "cliMsgId": "1733600001004",
+                    "msgType": "chat.sticker",
+                    "content": { "id": 8899, "catId": 10 },
+                    "ts": 1_733_600_004_000i64
+                },
+                {
+                    "msgId": "cm_quote_1",
+                    "cliMsgId": "1733600001005",
+                    "msgType": "webchat",
+                    "content": "Trả lời ghi chú",
+                    "quote": {
+                        "globalMsgId": "cm_text_1",
+                        "cliMsgId": "1733600001001",
+                        "ownerId": "u_live",
+                        "fromD": "Live User",
+                        "msg": "Ghi chú văn bản live",
+                        "cliMsgType": 1,
+                        "ts": 1_733_600_001_000i64
+                    },
+                    "ts": 1_733_600_005_000i64
+                }
+            ]
+        });
+
+        let ingested = eng
+            .ingest_cloud_messages(&json!({
+                "error_code": 0,
+                "data": payload_inner.to_string()
+            }))
+            .unwrap();
+        assert_eq!(
+            ingested, 5,
+            "stringified data.groupMsgs must ingest all 5 rich cloud items"
+        );
+
+        let photo = eng.storage.get_message_by_id("cm_photo_1").unwrap().unwrap();
+        assert_eq!(photo.msg_type, msg_type::PHOTO);
+        let photo_att = photo.attachment.expect("photo attachment");
+        assert_eq!(
+            photo_att.url.as_deref(),
+            Some("https://cdn.zalo.me/hd_cloud.jpg")
+        );
+        assert_eq!(
+            photo_att.thumb_url.as_deref(),
+            Some("https://cdn.zalo.me/thumb_cloud.jpg")
+        );
+        assert_eq!(photo_att.width, Some(1200));
+        assert_eq!(photo_att.height, Some(800));
+        assert_eq!(photo_att.mime_type, "image/jpeg");
+
+        let file = eng.storage.get_message_by_id("cm_file_1").unwrap().unwrap();
+        let file_att = file.attachment.expect("file attachment");
+        assert_eq!(file_att.name, "plan.pdf");
+        assert_eq!(file_att.size_bytes, 4096);
+
+        let stk = eng.storage.get_message_by_id("cm_stk_1").unwrap().unwrap();
+        assert_eq!(stk.msg_type, msg_type::STICKER);
+        assert_eq!(stk.sticker_id.as_deref(), Some("8899"));
+
+        let quoted = eng.storage.get_message_by_id("cm_quote_1").unwrap().unwrap();
+        let q = quoted.quote.expect("quote must be preserved");
+        assert_eq!(q.msg_id, "cm_text_1");
+    }
+
+    #[test]
+    fn test_repro_outgoing_numeric_cli_msg_id() {
+        let dir = TempDirGuard::new("numeric_cli_id");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        let text_msg = eng
+            .send_text_message("u_quoc_bao", "Tin nhắn kiểm tra cliMsgId số", None)
+            .unwrap();
+        assert!(
+            text_msg.cli_msg_id.parse::<i64>().is_ok() && !text_msg.cli_msg_id.starts_with("cli_"),
+            "outgoing cli_msg_id must be numeric, got: {}",
+            text_msg.cli_msg_id
+        );
+
+        let stk = eng.sticker_categories[0].stickers[0].clone();
+        assert!(eng
+            .send_sticker_message("u_quoc_bao", &stk)
+            .unwrap()
+            .cli_msg_id
+            .parse::<i64>()
+            .is_ok());
+        assert!(eng
+            .send_poll_message("g_rust_linux", "Q?", vec!["A".into(), "B".into()], false, false)
+            .unwrap()
+            .cli_msg_id
+            .parse::<i64>()
+            .is_ok());
+        assert!(eng
+            .send_contact_card_message("u_quoc_bao", "u_minh_anh", "Minh Anh", "0901")
+            .unwrap()
+            .cli_msg_id
+            .parse::<i64>()
+            .is_ok());
+        assert!(eng
+            .send_location_message("u_quoc_bao", 10.77, 106.70, "SG")
+            .unwrap()
+            .cli_msg_id
+            .parse::<i64>()
+            .is_ok());
+        let wav_path = dir.path().join("voice_num.wav");
+        zalo_native::zaudio::write_notification_chime_wav(&wav_path).unwrap();
+        assert!(eng
+            .send_voice_message("u_quoc_bao", &wav_path, 3)
+            .unwrap()
+            .cli_msg_id
+            .parse::<i64>()
+            .is_ok());
+        assert!(eng
+            .forward_message_to(&text_msg, &["u_thao_vy".into()])
+            .unwrap()[0]
+            .cli_msg_id
+            .parse::<i64>()
+            .is_ok());
+    }
+
+    #[test]
+    fn test_repro_ws_echo_deduplicates_and_preserves_local_path() {
+        let dir = TempDirGuard::new("ws_echo_dedup");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        let png_path = dir.path().join("echo_photo.png");
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let png_bytes = zalo_native::zimage::encode_rgba_to_png(4, 4, &rgba).unwrap();
+        std::fs::write(&png_path, png_bytes).unwrap();
+
+        eng.select_conversation("u_quoc_bao").unwrap();
+        let before_len = eng.messages_by_conv["u_quoc_bao"].len();
+        let local_photo = eng
+            .send_attachment_message("u_quoc_bao", &png_path, false)
+            .unwrap();
+        let expected_local_path = local_photo
+            .attachment
+            .as_ref()
+            .and_then(|a| a.local_path.clone())
+            .expect("local_path set on sent photo");
+
+        let notif_before = eng.notification_count;
+        eng.ingest_incoming_message(Message {
+            msg_id: "srv_echo_9001".into(),
+            cli_msg_id: local_photo.cli_msg_id.clone(),
+            conv_id: "u_quoc_bao".into(),
+            from_uid: eng.current_uid(),
+            sender_name: "Bạn".into(),
+            msg_type: msg_type::PHOTO,
+            content: "[Hình ảnh]".into(),
+            timestamp_ms: local_photo.timestamp_ms + 5,
+            status: msg_type::STATUS_DELIVERED,
+            is_outgoing: true,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: Some(Attachment {
+                id: "srv_echo_9001".into(),
+                name: "echo_photo.png".into(),
+                mime_type: "image/jpeg".into(),
+                size_bytes: 0,
+                url: Some("https://cdn.zalo.me/echo_photo.jpg".into()),
+                thumb_url: Some("https://cdn.zalo.me/echo_thumb.jpg".into()),
+                local_path: None,
+                width: None,
+                height: None,
+                duration_secs: None,
+                ocr_text: None,
+                transfer_progress: None,
+            }),
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        })
+        .unwrap();
+
+        assert_eq!(
+            eng.messages_by_conv["u_quoc_bao"].len(),
+            before_len + 1,
+            "WS echo matching cli_msg_id must deduplicate in RAM"
+        );
+        assert!(
+            eng.storage
+                .get_message_by_id(&local_photo.msg_id)
+                .unwrap()
+                .is_none(),
+            "old local msg_id row must be migrated out of SQLite"
+        );
+        let db_echo = eng
+            .storage
+            .get_message_by_id("srv_echo_9001")
+            .unwrap()
+            .expect("server msg_id row must exist");
+        let db_att = db_echo.attachment.expect("merged attachment");
+        assert_eq!(
+            db_att.local_path.as_deref(),
+            Some(expected_local_path.as_str()),
+            "WS echo reconciliation must preserve attachment.local_path"
+        );
+        assert_eq!(db_att.width, Some(4));
+        assert_eq!(db_att.height, Some(4));
+        assert_eq!(
+            db_att.url.as_deref(),
+            Some("https://cdn.zalo.me/echo_photo.jpg")
+        );
+        assert_eq!(
+            db_att.thumb_url.as_deref(),
+            Some("https://cdn.zalo.me/echo_thumb.jpg")
+        );
+        assert_eq!(eng.notification_count, notif_before);
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_quoc_bao")
+                .unwrap()
+                .unread_count,
+            0
+        );
+
+        let _ = eng
+            .update_sent_message_server_id("u_quoc_bao", &local_photo.msg_id, "srv_echo_9001")
+            .unwrap();
+        let ram_matches: Vec<&Message> = eng.messages_by_conv["u_quoc_bao"]
+            .iter()
+            .filter(|m| m.msg_id == "srv_echo_9001")
+            .collect();
+        assert_eq!(ram_matches.len(), 1);
+        assert_eq!(
+            ram_matches[0]
+                .attachment
+                .as_ref()
+                .and_then(|a| a.local_path.as_deref()),
+            Some(expected_local_path.as_str())
+        );
+
+        let local_photo2 = eng
+            .send_attachment_message("u_quoc_bao", &png_path, false)
+            .unwrap();
+        let expected_lp2 = local_photo2
+            .attachment
+            .as_ref()
+            .and_then(|a| a.local_path.clone())
+            .unwrap();
+        let my_uid = eng.current_uid();
+        eng.messages_by_conv
+            .entry("u_quoc_bao".into())
+            .or_default()
+            .push(Message {
+                msg_id: "srv_echo_9002".into(),
+                cli_msg_id: String::new(),
+                conv_id: "u_quoc_bao".into(),
+                from_uid: my_uid,
+                sender_name: "Bạn".into(),
+                msg_type: msg_type::PHOTO,
+                content: "[Hình ảnh]".into(),
+                timestamp_ms: local_photo2.timestamp_ms + 5,
+                status: msg_type::STATUS_DELIVERED,
+                is_outgoing: true,
+                is_recalled: false,
+                is_starred: false,
+                is_pinned: false,
+                e2ee_status: 0,
+                quote: None,
+                mentions: vec![],
+                reactions: vec![],
+                attachment: Some(Attachment {
+                    id: "srv_echo_9002".into(),
+                    name: "echo_photo.png".into(),
+                    mime_type: "image/jpeg".into(),
+                    size_bytes: 0,
+                    url: Some("https://cdn.zalo.me/echo2.jpg".into()),
+                    thumb_url: None,
+                    local_path: None,
+                    width: None,
+                    height: None,
+                    duration_secs: None,
+                    ocr_text: None,
+                    transfer_progress: None,
+                }),
+                poll: None,
+                sticker_id: None,
+                ttl_secs: 0,
+            });
+        eng.update_sent_message_server_id("u_quoc_bao", &local_photo2.msg_id, "srv_echo_9002")
+            .unwrap();
+        let ram_matches2: Vec<&Message> = eng.messages_by_conv["u_quoc_bao"]
+            .iter()
+            .filter(|m| m.msg_id == "srv_echo_9002" || m.msg_id == local_photo2.msg_id)
+            .collect();
+        assert_eq!(
+            ram_matches2.len(),
+            1,
+            "update_sent_message_server_id must merge and remove old_id when srv already exists in RAM"
+        );
+        assert_eq!(
+            ram_matches2[0]
+                .attachment
+                .as_ref()
+                .and_then(|a| a.local_path.as_deref()),
+            Some(expected_lp2.as_str())
+        );
+        assert_eq!(
+            ram_matches2[0]
+                .attachment
+                .as_ref()
+                .and_then(|a| a.url.as_deref()),
+            Some("https://cdn.zalo.me/echo2.jpg")
+        );
+    }
+
+    #[test]
+    fn test_repro_demo_cloud_addon_count_matches_tools_panel() {
+        let dir = TempDirGuard::new("demo_addons");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        let demo_cloud = eng
+            .storage
+            .get_message_by_id("demo_cloud_1")
+            .unwrap()
+            .unwrap();
+        assert!(
+            demo_cloud.content.contains("16 Linux native addons"),
+            "demo_cloud_1 must match Tools panel's 16/16 addons, got: {}",
+            demo_cloud.content
+        );
     }
 }

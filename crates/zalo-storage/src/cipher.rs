@@ -61,6 +61,7 @@ impl CipherSlot {
 /// Manages the active encryption key and fallback secrets for seamless login rekeying
 /// and transparent reading of Zalo PC encrypted database fields.
 pub struct StorageCipher {
+    base: CipherSlot,
     primary: CipherSlot,
     fallbacks: Vec<CipherSlot>,
 }
@@ -68,31 +69,55 @@ pub struct StorageCipher {
 impl StorageCipher {
     pub fn new(secret: &str) -> Self {
         Self {
+            base: CipherSlot::new(secret),
             primary: CipherSlot::new(secret),
             fallbacks: Vec::new(),
         }
     }
 
-    /// Switch the primary encryption key (e.g. from `imei` to `session.dkey`),
-    /// preserving prior secrets as read fallbacks so already-stored rows stay readable.
     pub fn rekey(&mut self, new_secret: &str) {
         if new_secret.is_empty() || new_secret == self.primary.secret {
+            return;
+        }
+        if new_secret == self.base.secret {
+            let old_primary = std::mem::replace(&mut self.primary, CipherSlot::new(&self.base.secret));
+            if old_primary.secret != self.base.secret
+                && !self
+                    .fallbacks
+                    .iter()
+                    .any(|s| s.secret == old_primary.secret)
+            {
+                self.fallbacks.insert(0, old_primary);
+            }
             return;
         }
         if let Some(pos) = self.fallbacks.iter().position(|s| s.secret == new_secret) {
             let promoted = self.fallbacks.remove(pos);
             let old_primary = std::mem::replace(&mut self.primary, promoted);
-            self.fallbacks.insert(0, old_primary);
+            if old_primary.secret != self.base.secret
+                && !self
+                    .fallbacks
+                    .iter()
+                    .any(|s| s.secret == old_primary.secret)
+            {
+                self.fallbacks.insert(0, old_primary);
+            }
         } else {
             let old_primary = std::mem::replace(&mut self.primary, CipherSlot::new(new_secret));
-            if !self
-                .fallbacks
-                .iter()
-                .any(|s| s.secret == old_primary.secret)
+            if old_primary.secret != self.base.secret
+                && !self
+                    .fallbacks
+                    .iter()
+                    .any(|s| s.secret == old_primary.secret)
             {
                 self.fallbacks.insert(0, old_primary);
             }
         }
+    }
+
+    pub fn reset_to_base(&mut self) {
+        self.primary = CipherSlot::new(&self.base.secret);
+        self.fallbacks.clear();
     }
 
     pub fn active_secret_fingerprint(&self) -> String {
@@ -100,7 +125,15 @@ impl StorageCipher {
     }
 
     fn all_slots(&self) -> impl Iterator<Item = &CipherSlot> {
-        std::iter::once(&self.primary).chain(self.fallbacks.iter())
+        let include_base = self.primary.secret != self.base.secret
+            && !self.fallbacks.iter().any(|s| s.secret == self.base.secret);
+        std::iter::once(&self.primary)
+            .chain(self.fallbacks.iter())
+            .chain(include_base.then_some(&self.base))
+    }
+
+    pub fn encrypt_base_field(&self, plaintext: &str) -> Result<String> {
+        self.base.local.encrypt_field(plaintext)
     }
 
     pub fn encrypt_field(&self, plaintext: &str) -> Result<String> {
@@ -159,12 +192,8 @@ impl StorageCipher {
         Ok(stored.to_string())
     }
 
-    /// Explicitly decrypt a Zalo PC v0 (`BasicEncryption` repeating UTF-16 XOR) DB field.
     pub fn decrypt_zalo_pc_v0(&self, stored: &str) -> Result<String> {
-        if let Some(basic) = self.primary.basic() {
-            return basic.decrypt_str(stored);
-        }
-        for slot in &self.fallbacks {
+        for slot in self.all_slots() {
             if let Some(basic) = slot.basic() {
                 return basic.decrypt_str(stored);
             }

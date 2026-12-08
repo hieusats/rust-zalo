@@ -1496,7 +1496,7 @@ fn resolve_message_routing(
     }
 }
 
-fn parse_quote(v: &Value) -> Option<QuoteRef> {
+pub fn parse_quote(v: &Value) -> Option<QuoteRef> {
     let q = v.get("quote").map(parse_maybe_json)?;
     if !q.is_object() {
         return None;
@@ -1557,7 +1557,7 @@ fn parse_quote(v: &Value) -> Option<QuoteRef> {
     })
 }
 
-fn parse_mentions(v: &Value) -> Vec<Mention> {
+pub fn parse_mentions(v: &Value) -> Vec<Mention> {
     let raw = match v.get("mentions").or_else(|| v.get("mentionInfo")) {
         Some(x) => parse_maybe_json(x),
         None => return Vec::new(),
@@ -1585,7 +1585,7 @@ fn parse_mentions(v: &Value) -> Vec<Mention> {
         .collect()
 }
 
-fn parse_structured_content(
+pub fn parse_structured_content(
     mt: i32,
     raw_content: Option<&Value>,
     conv_id: &str,
@@ -1623,17 +1623,21 @@ fn parse_structured_content(
         .get("params")
         .map(parse_maybe_json)
         .unwrap_or(Value::Null);
-    let href = obj["href"]
-        .as_str()
-        .or_else(|| obj["normalUrl"].as_str())
-        .or_else(|| obj["hdUrl"].as_str())
-        .or_else(|| obj["oriUrl"].as_str())
-        .or_else(|| params["href"].as_str())
+    fn non_empty(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| !s.is_empty())
+    }
+    let href = non_empty(&obj["href"])
+        .or_else(|| non_empty(&obj["normalUrl"]))
+        .or_else(|| non_empty(&obj["hdUrl"]))
+        .or_else(|| non_empty(&obj["oriUrl"]))
+        .or_else(|| non_empty(&params["hd"]))
+        .or_else(|| non_empty(&params["rawUrl"]))
+        .or_else(|| non_empty(&params["href"]))
         .map(|s| s.to_string());
-    let thumb = obj["thumb"]
-        .as_str()
-        .or_else(|| obj["thumbUrl"].as_str())
-        .or_else(|| params["thumb"].as_str())
+    let thumb = non_empty(&obj["thumb"])
+        .or_else(|| non_empty(&obj["thumbUrl"]))
+        .or_else(|| non_empty(&params["thumb"]))
+        .or_else(|| non_empty(&params["thumbUrl"]))
         .map(|s| s.to_string());
     let title = obj["title"].as_str().unwrap_or_default().to_string();
     let desc = obj["description"].as_str().unwrap_or_default().to_string();
@@ -1657,7 +1661,11 @@ fn parse_structured_content(
         });
 
     match mt {
-        msg_type::PHOTO | msg_type::PHOTO_2 | msg_type::GIF | msg_type::DOODLE => {
+        msg_type::PHOTO
+        | msg_type::PHOTO_2
+        | msg_type::PHOTO_GROUP
+        | msg_type::GIF
+        | msg_type::DOODLE => {
             let mime = if mt == msg_type::GIF {
                 "image/gif"
             } else {

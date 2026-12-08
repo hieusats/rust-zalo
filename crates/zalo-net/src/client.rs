@@ -93,16 +93,16 @@ fn parse_qr_session(d: &Value) -> QrSession {
     }
 }
 
-fn reaction_type_for_icon(r_icon: &str) -> i32 {
+pub fn canonical_reaction(r_icon: &str) -> (&'static str, i32) {
     match r_icon.trim() {
-        "" => -1,
-        "/-heart" | "❤️" | "❤" => 5,
-        "/-strong" | "👍" => 3,
-        ":>" | "😆" | "😂" => 0,
-        ":o" | "😮" => 32,
-        ":-((" | "😢" => 2,
-        ":-h" | "😠" => 1,
-        _ => 5,
+        "" => ("", -1),
+        "/-heart" | "❤️" | "❤" => ("/-heart", 5),
+        "/-strong" | "👍" => ("/-strong", 3),
+        ":>" | "😆" | "😂" | "😄" => (":>", 0),
+        ":o" | "😮" => (":o", 32),
+        ":-((" | "😢" => (":-((", 2),
+        ":-h" | "😠" | "😡" => (":-h", 20),
+        _ => ("/-heart", 5),
     }
 }
 
@@ -239,6 +239,10 @@ impl ZaloApiClient {
 
     pub fn send2me_id(&self) -> Option<String> {
         self.state.read().send2me_id.clone()
+    }
+
+    pub fn set_send2me_id(&self, id: Option<String>) {
+        self.state.write().send2me_id = id.filter(|s| !s.trim().is_empty());
     }
 
     pub fn session_meta(&self) -> SessionMeta {
@@ -1459,7 +1463,7 @@ impl ZaloApiClient {
         r_icon: &str,
     ) -> Result<Value> {
         let cli_msg_id_i64 = cli_msg_id.parse::<i64>().unwrap_or(0);
-        let r_type = reaction_type_for_icon(r_icon);
+        let (canon_icon, r_type) = canonical_reaction(r_icon);
         let client_id = Utc::now().timestamp_millis();
         self.send_reaction_detailed(
             conv_id,
@@ -1467,7 +1471,33 @@ impl ZaloApiClient {
             msg_id,
             cli_msg_id_i64,
             1,
-            r_icon,
+            canon_icon,
+            r_type,
+            client_id,
+        )
+        .await
+    }
+
+    pub async fn send_reaction_for_msg(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        msg_id: &str,
+        cli_msg_id: &str,
+        msg_type: i32,
+        r_icon: &str,
+    ) -> Result<Value> {
+        let cli_msg_id_i64 = cli_msg_id.parse::<i64>().unwrap_or(0);
+        let cli_mt = cli_msg_type::from_msg_type(msg_type);
+        let (canon_icon, r_type) = canonical_reaction(r_icon);
+        let client_id = Utc::now().timestamp_millis();
+        self.send_reaction_detailed(
+            conv_id,
+            is_group,
+            msg_id,
+            cli_msg_id_i64,
+            cli_mt,
+            canon_icon,
             r_type,
             client_id,
         )

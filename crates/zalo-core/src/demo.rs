@@ -656,7 +656,7 @@ pub fn seed_demo_workspace(
             from_uid: me.uid.clone(),
             sender_name: "Bạn".into(),
             msg_type: msg_type::TEXT,
-            content: "Ghi chú kiến trúc Rust Zalo 26.11.12:\n• 454 endpoints & live QR/Password ParamsEncryptor\n• WebSocket 4-byte LE + AES-GCM-16B-IV + zlib\n• 89 SQLite tables + WAL + AES-256-CBC field encryption\n• Vietnamese FTS5 search (<1ms)\n• 18 Linux native addons (OCR, FFmpeg, Wayland/X11, D-Bus)".into(),
+            content: "Ghi chú kiến trúc Rust Zalo 26.11.12:\n• 454 endpoints & live QR/Password ParamsEncryptor\n• WebSocket 4-byte LE + AES-GCM-16B-IV + zlib\n• 89 SQLite tables + WAL + AES-256-CBC field encryption\n• Vietnamese FTS5 search (<1ms)\n• 16 Linux native addons (OCR, FFmpeg, Wayland/X11, D-Bus)".into(),
             timestamp_ms: now - 120_000,
             status: msg_type::STATUS_SEEN,
             is_outgoing: true,

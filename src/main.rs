@@ -361,12 +361,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let options = Options::new("Zalo Rust 26.11.12 — Linux CPUI Native")
-        .size(win_w, win_h)
-        .min_size(
+    let (min_w, min_h) = if cli.compact {
+        (720.0_f32, 600.0_f32)
+    } else {
+        (
             window_size::DEFAULT_MIN_WIDTH as f32,
             window_size::DEFAULT_MIN_HEIGHT as f32,
         )
+    };
+
+    let options = Options::new("Zalo Rust 26.11.12 — Linux CPUI Native")
+        .size(win_w, win_h)
+        .min_size(min_w, min_h)
         .appearance(appearance)
         .themes(light_theme, dark_theme);
 
