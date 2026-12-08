@@ -299,20 +299,18 @@ impl ZaloEngine {
         let Some(sess) = &mut self.session else {
             return;
         };
-        if let Some(name) = data["displayName"]
-            .as_str()
-            .or_else(|| data["zaloName"].as_str())
-            .filter(|s| !s.is_empty())
+        if let Some(name) =
+            crate::sync_events::first_non_empty_str(data, &["displayName", "zaloName"])
         {
             sess.profile.display_name = name.to_string();
         }
-        if let Some(zn) = data["zaloName"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(zn) = crate::sync_events::first_non_empty_str(data, &["zaloName"]) {
             sess.profile.zalo_name = zn.to_string();
         }
-        if let Some(ava) = data["avatar"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(ava) = crate::sync_events::first_non_empty_str(data, &["avatar", "avt"]) {
             sess.profile.avatar_url = ava.to_string();
         }
-        if let Some(ph) = data["phoneNumber"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(ph) = crate::sync_events::first_non_empty_str(data, &["phoneNumber"]) {
             sess.profile.phone = ph.to_string();
         }
         if let Some(st) = data["status"].as_str() {
@@ -358,18 +356,37 @@ impl ZaloEngine {
         Ok(())
     }
 
-    /// Connect realtime WebSocket engine when authenticated with live Zalo `zpw_ws` endpoints,
-    /// passing `my_uid` and `send2me_id` into `SocketConfig::with_uid`.
+    pub fn sync_endpoints_from_api(&mut self) {
+        let fresh = self.api.endpoints();
+        if let Some(sess) = &mut self.session {
+            if !sess.is_demo {
+                sess.endpoints = fresh;
+                let _ = self.storage.save_session(sess);
+            }
+        }
+    }
+
     pub fn start_realtime_socket(&mut self, rt: &tokio::runtime::Handle) {
         if let Some(old) = self.socket_handle.take() {
             old.shutdown();
         }
         let Some(sess) = &self.session else { return };
-        if sess.is_demo || sess.endpoints.ws_urls.is_empty() {
+        if sess.is_demo {
+            return;
+        }
+        let ws_urls = {
+            let live = self.api.current_ws_urls();
+            if !live.is_empty() {
+                live
+            } else {
+                sess.endpoints.ws_urls.clone()
+            }
+        };
+        if ws_urls.is_empty() {
             return;
         }
         let mut launch = SocketConfig {
-            ws_urls: sess.endpoints.ws_urls.clone(),
+            ws_urls,
             cookie_header: self.api.cookie_header_for_ws(),
             domain: sess.domain.clone(),
             ping_interval_secs: 25,
@@ -903,31 +920,35 @@ impl ZaloEngine {
     }
 
     pub fn sort_conversations(&mut self) {
-        self.conversations.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| {
-                    Self::conversation_has_activity(b).cmp(&Self::conversation_has_activity(a))
-                })
-                .then_with(|| b.last_message_time_ms.cmp(&a.last_message_time_ms))
-                .then_with(|| {
-                    zalo_storage::fold_vietnamese(&a.title)
-                        .cmp(&zalo_storage::fold_vietnamese(&b.title))
-                })
-                .then_with(|| a.id.cmp(&b.id))
+        self.conversations.sort_by_cached_key(|c| {
+            (
+                !c.pinned,
+                !Self::conversation_has_activity(c),
+                std::cmp::Reverse(c.last_message_time_ms),
+                zalo_storage::vietnamese_sort_key(&c.title),
+                c.id.clone(),
+            )
         });
     }
 
     pub fn sort_contacts_and_groups(&mut self) {
-        self.friends.sort_by(|a, b| {
-            zalo_storage::fold_vietnamese(a.effective_name())
-                .cmp(&zalo_storage::fold_vietnamese(b.effective_name()))
-                .then_with(|| a.user_id.cmp(&b.user_id))
+        self.friends.sort_by_cached_key(|f| {
+            (
+                zalo_storage::vietnamese_sort_key(f.effective_name()),
+                f.user_id.clone(),
+            )
         });
-        self.groups.sort_by(|a, b| {
-            zalo_storage::fold_vietnamese(&a.name)
-                .cmp(&zalo_storage::fold_vietnamese(&b.name))
-                .then_with(|| a.group_id.cmp(&b.group_id))
+        self.groups.sort_by_cached_key(|g| {
+            (
+                zalo_storage::vietnamese_sort_key(&g.name),
+                g.group_id.clone(),
+            )
+        });
+        self.blocked_friends.sort_by_cached_key(|f| {
+            (
+                zalo_storage::vietnamese_sort_key(f.effective_name()),
+                f.user_id.clone(),
+            )
         });
     }
 
@@ -3071,6 +3092,7 @@ mod tests {
                     invite_link: None,
                     is_e2ee: false,
                     version: 1,
+                    visibility: 0,
                 })
                 .unwrap();
         }
@@ -3843,5 +3865,86 @@ mod tests {
             .expect("pageMsgs must create/update OA conversation");
         assert_eq!(oa_conv.last_message_preview, "Thông báo giao dịch OA");
         assert_eq!(oa_conv.last_message_time_ms, 1_733_900_003_000);
+    }
+
+    #[test]
+    fn test_group_visibility_persists_and_member_profiles_upgrade_unnamed_group_and_sync_endpoints() {
+        let dir = TempDirGuard::new("vis_unnamed_sync_ep");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_v".into()),
+        )
+        .unwrap();
+
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "7701": {
+                        "name": "",
+                        "memVerList": ["90001_1", "90002_1"],
+                        "totalMember": 2,
+                        "visibility": 2,
+                        "version": 11
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let g = eng.groups.iter().find(|g| g.group_id == "g7701").unwrap();
+        assert_eq!(g.visibility, 2);
+        assert_eq!(g.version, 11);
+        assert!(!crate::is_placeholder_group_name(&g.name));
+        assert_eq!(
+            eng.storage
+                .list_groups()
+                .unwrap()
+                .into_iter()
+                .find(|g| g.group_id == "g7701")
+                .unwrap()
+                .visibility,
+            2
+        );
+
+        let mut ver_map = HashMap::new();
+        ver_map.insert("7701".into(), 11);
+        assert!(
+            eng.compute_stale_group_ver_batches(&ver_map, 50).is_empty(),
+            "unnamed group hydrated with server version must not re-fetch infinitely"
+        );
+
+        eng.ingest_group_members_profiles(
+            "7701",
+            &json!({
+                "data": {
+                    "profiles": {
+                        "90001": { "id": "90001", "dName": "Hùng" },
+                        "90002": { "id": "90002", "dName": "Linh" }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let g_upgraded = eng.groups.iter().find(|g| g.group_id == "g7701").unwrap();
+        assert_eq!(g_upgraded.name, "Hùng, Linh");
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g7701")
+                .unwrap()
+                .title,
+            "Hùng, Linh"
+        );
+
+        let mut fresh_ep = ServiceEndpoints::for_domain("zalo.me");
+        fresh_ep.ws_urls = vec!["wss://refreshed.zalo.me".into()];
+        eng.api.override_endpoints(fresh_ep);
+        eng.sync_endpoints_from_api();
+        assert_eq!(
+            eng.session.as_ref().unwrap().endpoints.ws_urls,
+            vec!["wss://refreshed.zalo.me".to_string()]
+        );
     }
 }

@@ -196,6 +196,8 @@ pub struct Group {
     pub invite_link: Option<String>,
     pub is_e2ee: bool,
     pub version: i64,
+    #[serde(default)]
+    pub visibility: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

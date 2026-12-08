@@ -164,19 +164,22 @@ impl SocketHandle {
     }
 
     pub fn request_mobile_sync(&self) -> Result<()> {
+        self.request_mobile_sync_with_data(json!({}))
+    }
+
+    pub fn request_mobile_sync_with_data(&self, data: Value) -> Result<()> {
         if self.outbound_tx.is_closed() {
             return Ok(());
         }
-        let sync_req_id = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
         let wake_req_id = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
         let _ = self.outbound_tx.send(WireFrame::with_sub_cmd(
             signal_cmd::SYNC_MESSAGE_REQUEST,
-            socket_sub_cmd::DEFAULT,
-            json!({ "reqId": sync_req_id }),
+            0,
+            json!({ "data": data }),
         ));
         let _ = self.outbound_tx.send(WireFrame::with_sub_cmd(
             signal_cmd::SYNC_MESSAGE_REQUEST_MOBILE_WAKE_UP,
-            socket_sub_cmd::DEFAULT,
+            0,
             json!({ "reqId": wake_req_id }),
         ));
         Ok(())

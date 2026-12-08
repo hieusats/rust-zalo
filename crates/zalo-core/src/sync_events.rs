@@ -42,6 +42,41 @@ fn json_bool(v: &Value) -> Option<bool> {
         }))
 }
 
+pub(crate) fn first_non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        val.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn unwrap_nested_data(raw: &Value) -> Value {
+    let mut current = raw.clone();
+    for _ in 0..4 {
+        if let Some(s) = current.as_str() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                current = parsed;
+                continue;
+            }
+            break;
+        }
+        if let Some(inner) = current.get("data") {
+            let looks_like_leaf = current.get("msgs").is_some()
+                || current.get("groupMsgs").is_some()
+                || current.get("pageMsgs").is_some()
+                || current.get("eeMsgs").is_some()
+                || current.get("clearUnreads").is_some();
+            if !looks_like_leaf && (inner.is_object() || inner.is_string() || inner.is_array()) {
+                current = inner.clone();
+                continue;
+            }
+        }
+        break;
+    }
+    current
+}
+
 fn normalize_group_id(raw: &str) -> String {
     if raw.is_empty() || raw.starts_with(limits::GROUPID_PREFIX) {
         raw.to_string()
@@ -50,8 +85,49 @@ fn normalize_group_id(raw: &str) -> String {
     }
 }
 
-fn is_placeholder_group_name(title: &str) -> bool {
-    title.trim().is_empty() || title.starts_with("Nhóm Zalo #")
+pub fn is_placeholder_group_name(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("Nhóm Zalo #")
+        || trimmed.starts_with("Group ")
+}
+
+fn is_generic_unnamed_group_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed == "Nhóm không tên"
+        || (trimmed.starts_with("Nhóm (") && trimmed.ends_with(" thành viên)"))
+}
+
+fn synthesize_group_name(members: &[GroupMember], my_uid: &str, member_count: usize) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for m in members {
+        let dn = m.display_name.trim();
+        if !dn.is_empty() && dn != m.user_id && m.user_id != my_uid {
+            names.push(dn);
+        }
+    }
+    if names.is_empty() {
+        for m in members {
+            let dn = m.display_name.trim();
+            if !dn.is_empty() && dn != m.user_id {
+                names.push(dn);
+            }
+        }
+    }
+    if !names.is_empty() {
+        let joined = names.join(", ");
+        if joined.chars().count() <= 50 {
+            return joined;
+        }
+        let prefix: String = joined.chars().take(47).collect();
+        let clean = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+        return format!("{clean}...");
+    }
+    if member_count > 0 {
+        format!("Nhóm ({member_count} thành viên)")
+    } else {
+        "Nhóm không tên".to_string()
+    }
 }
 
 fn is_stub_conversation_candidate(c: &Conversation) -> bool {
@@ -390,7 +466,6 @@ impl ZaloEngine {
             return Ok(found.id);
         }
 
-        let now = Utc::now().timestamp_millis();
         let cloud_conv = Conversation {
             id: target_id.clone(),
             title: "Cloud của tôi".into(),
@@ -406,7 +481,7 @@ impl ZaloEngine {
             label_id: None,
             last_message_preview: "Lưu trữ tin nhắn, tệp và ghi chú cá nhân".into(),
             last_message_sender: "Bạn".into(),
-            last_message_time_ms: now,
+            last_message_time_ms: 0,
             pinned_msg_id: None,
             typing_users: vec![],
             draft_text: String::new(),
@@ -420,7 +495,10 @@ impl ZaloEngine {
 
     pub(crate) fn self_heal_stub_conversation_timestamps(&mut self) {
         for c in &mut self.conversations {
-            if is_stub_conversation_candidate(c)
+            let is_empty_cloud_default = c.is_cloud
+                && c.last_message_preview == "Lưu trữ tin nhắn, tệp và ghi chú cá nhân"
+                && c.last_message_time_ms > 0;
+            if (is_stub_conversation_candidate(c) || is_empty_cloud_default)
                 && self
                     .storage
                     .get_messages(&c.id, 1, None)
@@ -491,18 +569,11 @@ impl ZaloEngine {
             ]
             .into_iter()
             .find(|s| !s.is_empty())?;
-            let name = item["dName"]
-                .as_str()
-                .or_else(|| item["displayName"].as_str())
-                .or_else(|| item["zaloName"].as_str())
+            let name = first_non_empty_str(item, &["dName", "displayName", "zaloName"])
                 .unwrap_or_default()
-                .trim()
                 .to_string();
-            let avatar = item["avatar"]
-                .as_str()
-                .or_else(|| item["avt"].as_str())
+            let avatar = first_non_empty_str(item, &["avatar", "avt"])
                 .unwrap_or_default()
-                .trim()
                 .to_string();
             Some((uid, name, avatar))
         };
@@ -579,13 +650,27 @@ impl ZaloEngine {
             group.member_count = group.members.len();
         }
         if updated > 0 {
+            if is_placeholder_group_name(&group.name)
+                || is_generic_unnamed_group_title(&group.name)
+            {
+                let my_uid = self.current_uid();
+                let synth = synthesize_group_name(&group.members, &my_uid, group.member_count);
+                if synth != group.name && !is_generic_unnamed_group_title(&synth) {
+                    group.name = synth.clone();
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == full_id) {
+                        c.title = synth;
+                        let _ = self.storage.upsert_conversation(c);
+                    }
+                }
+            }
             self.storage.upsert_group(&group)?;
             if let Some(slot) = self.groups.iter_mut().find(|g| g.group_id == full_id) {
                 *slot = group;
             } else {
                 self.groups.push(group);
-                self.sort_contacts_and_groups();
             }
+            self.sort_contacts_and_groups();
+            self.sort_conversations();
         }
         Ok(updated)
     }
@@ -622,16 +707,9 @@ impl ZaloEngine {
             }
 
             if item.is_object() {
-                let name = item["displayName"]
-                    .as_str()
-                    .or_else(|| item["zaloName"].as_str())
-                    .or_else(|| item["dName"].as_str())
-                    .filter(|s| !s.trim().is_empty())
+                let name = first_non_empty_str(item, &["displayName", "zaloName", "dName"])
                     .map(str::to_string);
-                let avatar = item["avatar"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string);
+                let avatar = first_non_empty_str(item, &["avatar", "avt"]).map(str::to_string);
                 if let Some(mut existing) = self.storage.get_friend(&uid)? {
                     existing.is_blocked = true;
                     if existing.display_name.is_empty() {
@@ -707,16 +785,22 @@ impl ZaloEngine {
             .map(|g| (g.group_id.clone(), g))
             .collect();
 
+        let my_uid_opt = self
+            .session
+            .as_ref()
+            .map(|s| s.uid.clone())
+            .filter(|u| !u.is_empty());
+        let send2me_opt = self
+            .session_meta
+            .send2me_id
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+
         if let Some(arr) = friends_json
             .and_then(|v| v.get("data"))
             .and_then(|d| d.as_array())
         {
             for item in arr {
-                if json_bool(&item["isFr"]) == Some(false)
-                    || json_bool(&item["isValid"]) == Some(false)
-                {
-                    continue;
-                }
                 let uid = [json_id_str(&item["userId"]), json_id_str(&item["uid"])]
                     .into_iter()
                     .find(|s| !s.is_empty())
@@ -724,24 +808,40 @@ impl ZaloEngine {
                 if uid.is_empty() {
                     continue;
                 }
+                let is_self = my_uid_opt.as_deref() == Some(uid.as_str())
+                    || send2me_opt.as_deref() == Some(uid.as_str());
+                if is_self
+                    || json_bool(&item["isFr"]) == Some(false)
+                    || json_bool(&item["isValid"]) == Some(false)
+                {
+                    let _ = self.storage.delete_friend(&uid);
+                    self.friend_meta.remove(&uid);
+                    if let Some(conv) = existing_convs.get(&uid) {
+                        let prunable_stub = !conv.is_cloud
+                            && !conv.pinned
+                            && conv.last_message_preview.is_empty()
+                            && self
+                                .storage
+                                .get_messages(&uid, 1, None)
+                                .is_ok_and(|(msgs, _)| msgs.is_empty());
+                        if prunable_stub {
+                            let _ = self.storage.delete_conversation(&uid);
+                            existing_convs.remove(&uid);
+                        }
+                    }
+                    continue;
+                }
                 let prev_f = existing_friends.get(&uid);
-                let name = item["displayName"]
-                    .as_str()
-                    .or_else(|| item["zaloName"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
+                let name = first_non_empty_str(item, &["displayName", "zaloName"])
+                    .map(str::to_string)
                     .or_else(|| prev_f.map(|p| p.display_name.clone()))
                     .unwrap_or_else(|| "Zalo Friend".into());
-                let avatar_url = item["avatar"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
+                let avatar_url = first_non_empty_str(item, &["avatar", "avt"])
+                    .map(str::to_string)
                     .or_else(|| prev_f.map(|p| p.avatar_url.clone()))
                     .unwrap_or_default();
-                let phone = item["phoneNumber"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
+                let phone = first_non_empty_str(item, &["phoneNumber"])
+                    .map(str::to_string)
                     .or_else(|| prev_f.map(|p| p.phone.clone()))
                     .unwrap_or_default();
                 let is_online = json_bool(&item["isOnline"])
@@ -749,8 +849,10 @@ impl ZaloEngine {
                 let last_online_ms = json_i64(&item["lastActionTime"])
                     .or_else(|| prev_f.map(|p| p.last_online_ms))
                     .unwrap_or(now);
-                let is_oa = item.get("oaInfo").is_some_and(|v| v.is_object())
-                    || json_bool(&item["isOA"]) == Some(true);
+                let is_oa = !uid.starts_with(limits::GROUPID_PREFIX)
+                    && (json_i64(&item["type"]).unwrap_or(0) >= 1
+                        || item.get("oaInfo").is_some_and(|v| v.is_object())
+                        || json_bool(&item["isOA"]) == Some(true));
                 let is_blocked = json_bool(&item["isBlocked"])
                     .unwrap_or_else(|| prev_f.map(|p| p.is_blocked).unwrap_or(false));
 
@@ -771,9 +873,7 @@ impl ZaloEngine {
                     is_blocked,
                 };
                 self.storage.upsert_friend(&f)?;
-                if is_oa {
-                    let _ = self.set_friend_is_oa(&uid, true);
-                }
+                let _ = self.set_friend_is_oa(&uid, is_oa);
 
                 let merged_conv = if let Some(mut existing) = existing_convs.remove(&uid) {
                     existing.title = f.effective_name().to_string();
@@ -817,6 +917,26 @@ impl ZaloEngine {
                 existing_convs.insert(uid, merged_conv);
                 f_count += 1;
             }
+
+            for self_id in my_uid_opt.iter().chain(send2me_opt.iter()) {
+                if existing_friends.contains_key(self_id) {
+                    let _ = self.storage.delete_friend(self_id);
+                    self.friend_meta.remove(self_id);
+                    if let Some(conv) = existing_convs.get(self_id) {
+                        let prunable_stub = !conv.is_cloud
+                            && !conv.pinned
+                            && conv.last_message_preview.is_empty()
+                            && self
+                                .storage
+                                .get_messages(self_id, 1, None)
+                                .is_ok_and(|(msgs, _)| msgs.is_empty());
+                        if prunable_stub {
+                            let _ = self.storage.delete_conversation(self_id);
+                            existing_convs.remove(self_id);
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(map) = groups_json
@@ -824,6 +944,40 @@ impl ZaloEngine {
             .and_then(|d| d.get("gridVerMap"))
             .and_then(|m| m.as_object())
         {
+            if !map.is_empty() {
+                let server_group_ids: HashSet<String> =
+                    map.keys().map(|gid| normalize_group_id(gid)).collect();
+                for local_gid in existing_groups.keys() {
+                    if !server_group_ids.contains(local_gid) {
+                        let _ = self.storage.delete_group(local_gid);
+                        if existing_convs.contains_key(local_gid)
+                            && self
+                                .storage
+                                .get_messages(local_gid, 1, None)
+                                .is_ok_and(|(msgs, _)| msgs.is_empty())
+                        {
+                            let _ = self.storage.delete_conversation(local_gid);
+                            existing_convs.remove(local_gid);
+                        }
+                    }
+                }
+                let stale_group_convs: Vec<String> = existing_convs
+                    .values()
+                    .filter(|c| c.is_group && !server_group_ids.contains(&c.id))
+                    .map(|c| c.id.clone())
+                    .collect();
+                for stale_cid in stale_group_convs {
+                    if self
+                        .storage
+                        .get_messages(&stale_cid, 1, None)
+                        .is_ok_and(|(msgs, _)| msgs.is_empty())
+                    {
+                        let _ = self.storage.delete_conversation(&stale_cid);
+                        existing_convs.remove(&stale_cid);
+                    }
+                }
+            }
+
             for (gid, _ver) in map {
                 let full_id = normalize_group_id(gid);
                 let g = if let Some(mut existing_g) = existing_groups.get(&full_id).cloned() {
@@ -843,6 +997,7 @@ impl ZaloEngine {
                         invite_link: None,
                         is_e2ee: false,
                         version: 0,
+                        visibility: 0,
                     }
                 };
                 self.storage.upsert_group(&g)?;
@@ -900,18 +1055,19 @@ impl ZaloEngine {
         Ok((f_count, g_count))
     }
 
-    /// Hydrate real live group metadata returned from `/api/group/getmg-v2` (`gridInfoMap`),
-    /// replacing placeholder `"Nhóm Zalo #{gid}"` names with real group names, avatars, descriptions,
-    /// creators, admins, members, invite links, and E2EE flags while preserving all local conv metadata.
     pub fn ingest_group_details(&mut self, raw: &Value) -> Result<usize> {
-        let Some(map) = raw
-            .get("data")
-            .and_then(|d| d.get("gridInfoMap"))
+        let data = raw.get("data").unwrap_or(raw);
+        let map_opt = data
+            .get("gridInfoMap")
             .or_else(|| raw.get("gridInfoMap"))
-            .and_then(|m| m.as_object())
-        else {
+            .and_then(|m| m.as_object());
+        let removed_opt = data
+            .get("removedsGroup")
+            .or_else(|| raw.get("removedsGroup"))
+            .and_then(|v| v.as_array());
+        if map_opt.is_none() && removed_opt.is_none() {
             return Ok(0);
-        };
+        }
 
         let mut existing_convs: HashMap<String, Conversation> = self
             .storage
@@ -932,34 +1088,52 @@ impl ZaloEngine {
             .iter()
             .map(|f| (f.user_id.clone(), f.clone()))
             .collect();
+        let my_uid = self.current_uid();
 
         let mut updated = 0usize;
-        for (raw_gid, info) in map {
+        let mut removed_any = false;
+
+        if let Some(removed_arr) = removed_opt {
+            for item in removed_arr {
+                let raw_gid = json_id_str(item);
+                if raw_gid.is_empty() {
+                    continue;
+                }
+                let full_id = normalize_group_id(&raw_gid);
+                let _ = self.storage.delete_group(&full_id);
+                if raw_gid != full_id {
+                    let _ = self.storage.delete_group(&raw_gid);
+                }
+                if self
+                    .storage
+                    .get_messages(&full_id, 1, None)
+                    .is_ok_and(|(msgs, _)| msgs.is_empty())
+                {
+                    let _ = self.storage.delete_conversation(&full_id);
+                    existing_convs.remove(&full_id);
+                    self.conv_meta.remove(&full_id);
+                    self.messages_by_conv.remove(&full_id);
+                    if self.active_conv_id.as_deref() == Some(full_id.as_str()) {
+                        self.active_conv_id = None;
+                    }
+                }
+                removed_any = true;
+            }
+        }
+
+        for (raw_gid, info) in map_opt.into_iter().flatten() {
             if !info.is_object() {
                 continue;
             }
             let full_id = normalize_group_id(raw_gid);
             let prev_g = existing_groups.get(&full_id);
 
-            let name = info["name"]
-                .as_str()
-                .or_else(|| info["gname"].as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .or_else(|| prev_g.map(|g| g.name.clone()))
-                .unwrap_or_else(|| format!("Nhóm Zalo #{raw_gid}"));
-            let avatar_url = info["fullAvt"]
-                .as_str()
-                .or_else(|| info["avt"].as_str())
-                .or_else(|| info["avatar"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
+            let avatar_url = first_non_empty_str(info, &["fullAvt", "avt", "avatar"])
+                .map(str::to_string)
                 .or_else(|| prev_g.map(|g| g.avatar_url.clone()))
                 .unwrap_or_default();
-            let description = info["desc"]
-                .as_str()
-                .or_else(|| info["gdesc"].as_str())
-                .map(|s| s.to_string())
+            let description = first_non_empty_str(info, &["desc", "gdesc"])
+                .map(str::to_string)
                 .or_else(|| prev_g.map(|g| g.description.clone()))
                 .unwrap_or_default();
             let creator_id = {
@@ -989,26 +1163,24 @@ impl ZaloEngine {
 
             if let Some(arr) = info.get("currentMems").and_then(|v| v.as_array()) {
                 for m in arr {
-                    let uid = [json_id_str(&m["id"]), json_id_str(&m["uid"]), json_id_str(&m["userId"])]
-                        .into_iter()
-                        .find(|s| !s.is_empty())
-                        .unwrap_or_default();
+                    let uid = [
+                        json_id_str(&m["id"]),
+                        json_id_str(&m["uid"]),
+                        json_id_str(&m["userId"]),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
                     if uid.is_empty() || !seen_mems.insert(uid.clone()) {
                         continue;
                     }
                     let friend = friends_by_id.get(&uid);
-                    let dname = m["dName"]
-                        .as_str()
-                        .or_else(|| m["displayName"].as_str())
-                        .or_else(|| m["zaloName"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
+                    let dname = first_non_empty_str(m, &["dName", "displayName", "zaloName"])
+                        .map(str::to_string)
                         .or_else(|| friend.map(|f| f.effective_name().to_string()))
                         .unwrap_or_else(|| uid.clone());
-                    let ava = m["avatar"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
+                    let ava = first_non_empty_str(m, &["avatar", "avt"])
+                        .map(str::to_string)
                         .or_else(|| friend.map(|f| f.avatar_url.clone()))
                         .unwrap_or_default();
                     members.push(GroupMember {
@@ -1022,7 +1194,6 @@ impl ZaloEngine {
                 }
             }
 
-            // Fallback / supplement from `memVerList` (`["uid_ver", ...]`) or `memberIds`
             let extra_id_sources = [
                 info.get("memVerList").and_then(|v| v.as_array()),
                 info.get("memberIds").and_then(|v| v.as_array()),
@@ -1077,23 +1248,33 @@ impl ZaloEngine {
                 .filter(|&n| n > 0)
                 .unwrap_or_else(|| members.len());
 
-            let invite_link = info["link"]
-                .as_str()
-                .or_else(|| info["inviteLink"].as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
+            let name = first_non_empty_str(info, &["name", "gname"])
+                .map(str::to_string)
+                .or_else(|| {
+                    prev_g
+                        .map(|g| g.name.as_str())
+                        .filter(|n| {
+                            !is_placeholder_group_name(n) && !is_generic_unnamed_group_title(n)
+                        })
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| synthesize_group_name(&members, &my_uid, member_count));
+
+            let invite_link = first_non_empty_str(info, &["link", "inviteLink"])
+                .map(str::to_string)
                 .or_else(|| prev_g.and_then(|g| g.invite_link.clone()));
 
             let is_e2ee = json_bool(&info["e2ee"])
                 .or_else(|| json_bool(&info["isE2ee"]))
-                .or_else(|| {
-                    info.get("setting")
-                        .and_then(|s| json_bool(&s["e2ee"]))
-                })
+                .or_else(|| info.get("setting").and_then(|s| json_bool(&s["e2ee"])))
                 .unwrap_or_else(|| prev_g.map(|g| g.is_e2ee).unwrap_or(false));
 
             let version = json_i64(&info["version"])
                 .unwrap_or_else(|| prev_g.map(|g| g.version).unwrap_or(0));
+
+            let visibility = json_i64(&info["visibility"])
+                .map(|v| v as i32)
+                .unwrap_or_else(|| prev_g.map(|g| g.visibility).unwrap_or(0));
 
             let g = Group {
                 group_id: full_id.clone(),
@@ -1106,6 +1287,7 @@ impl ZaloEngine {
                 invite_link,
                 is_e2ee,
                 version,
+                visibility,
             };
             self.storage.upsert_group(&g)?;
 
@@ -1147,7 +1329,7 @@ impl ZaloEngine {
             updated += 1;
         }
 
-        if updated > 0 {
+        if updated > 0 || removed_any {
             self.groups = self.storage.list_groups()?;
             self.conversations = self.storage.list_conversations()?;
             self.self_heal_stub_conversation_timestamps();
@@ -1229,14 +1411,7 @@ impl ZaloEngine {
     }
 
     pub fn ingest_preload_last_msgs(&mut self, raw: &Value) -> Result<usize> {
-        let parsed_data: Value;
-        let raw_data = raw.get("data").unwrap_or(raw);
-        let data = if let Some(s) = raw_data.as_str() {
-            parsed_data = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-            &parsed_data
-        } else {
-            raw_data
-        };
+        let data = unwrap_nested_data(raw);
         if !data.is_object() {
             return Ok(0);
         }
@@ -1308,10 +1483,7 @@ impl ZaloEngine {
                 let sender_name = if is_outgoing {
                     "Bạn".to_string()
                 } else {
-                    item["dName"]
-                        .as_str()
-                        .or_else(|| item["senderName"].as_str())
-                        .filter(|s| !s.trim().is_empty())
+                    first_non_empty_str(item, &["dName", "senderName", "oaName"])
                         .map(str::to_string)
                         .unwrap_or_else(|| this.display_name_for_uid(&from_uid))
                 };
@@ -1409,6 +1581,9 @@ impl ZaloEngine {
         if let Some(arr) = data.get("groupMsgs").and_then(|v| v.as_array()) {
             ingest_list(self, arr, Some(true), false)?;
         }
+        if let Some(arr) = data.get("pageMsgs").and_then(|v| v.as_array()) {
+            ingest_list(self, arr, Some(false), false)?;
+        }
         if let Some(arr) = data.get("eeMsgs").and_then(|v| v.as_array()) {
             ingest_list(self, arr, None, true)?;
         }
@@ -1441,9 +1616,19 @@ impl ZaloEngine {
                 let ts = json_i64(&item["ts"])
                     .or_else(|| json_i64(&item["lastActionTime"]))
                     .unwrap_or(0);
-                self.ensure_conversation_for_sync(&conv_id, is_group, "")?;
+                let has_ram_msgs = self
+                    .messages_by_conv
+                    .get(&conv_id)
+                    .is_some_and(|v| !v.is_empty());
+                let has_db_msgs = !has_ram_msgs
+                    && self
+                        .storage
+                        .get_messages(&conv_id, 1, None)
+                        .is_ok_and(|(m, _)| !m.is_empty());
                 if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-                    if ts > 0 && ts > c.last_message_time_ms {
+                    let has_real_content =
+                        !c.last_message_preview.is_empty() || has_ram_msgs || has_db_msgs;
+                    if has_real_content && ts > 0 && ts > c.last_message_time_ms {
                         c.last_message_time_ms = ts;
                         self.storage.upsert_conversation(c)?;
                     }
@@ -1467,25 +1652,45 @@ impl ZaloEngine {
             raw_data
         };
 
+        let cloud_id = self.cloud_conversation_id();
+        let is_explicit_cloud = !conv_id.is_empty()
+            && (conv_id == cloud_id
+                || self
+                    .conversations
+                    .iter()
+                    .any(|c| c.id == conv_id && c.is_cloud));
         let explicit_target = if conv_id.is_empty() {
             None
-        } else if conv_id == self.cloud_conversation_id()
-            || self.conversations.iter().any(|c| c.id == conv_id)
-        {
+        } else if is_explicit_cloud {
             Some(conv_id.to_string())
         } else {
-            let norm_g = normalize_group_id(conv_id);
-            if self.groups.iter().any(|g| g.group_id == norm_g)
-                || self.conversations.iter().any(|c| c.id == norm_g)
-            {
-                Some(norm_g)
-            } else {
-                Some(conv_id.to_string())
-            }
+            Some(normalize_group_id(conv_id))
         };
 
         let mut grouped_items: Vec<(String, Vec<&Value>)> = Vec::new();
-        if let Some(arr) = data
+        if let Some(gm_obj) = data.get("groupMsgs").and_then(|v| v.as_object()) {
+            for (k, v) in gm_obj {
+                let target = if let Some(ref exp) = explicit_target {
+                    exp.clone()
+                } else {
+                    normalize_group_id(k)
+                };
+                if let Some(arr) = v.as_array() {
+                    if !arr.is_empty() {
+                        grouped_items.push((target, arr.iter().collect()));
+                    }
+                } else if let Some(arr) = v
+                    .get("groupMsgs")
+                    .or_else(|| v.get("msgs"))
+                    .or_else(|| v.get("items"))
+                    .and_then(|x| x.as_array())
+                {
+                    if !arr.is_empty() {
+                        grouped_items.push((target, arr.iter().collect()));
+                    }
+                }
+            }
+        } else if let Some(arr) = data
             .get("groupMsgs")
             .or_else(|| data.get("msgs"))
             .or_else(|| data.get("cloudMsgs"))
@@ -1580,7 +1785,12 @@ impl ZaloEngine {
                     .iter()
                     .find(|c| c.id == target_id)
                     .is_some_and(|c| c.is_cloud);
-            let is_group = !is_cloud && target_id.starts_with(limits::GROUPID_PREFIX);
+            let target_id = if is_cloud {
+                target_id
+            } else {
+                normalize_group_id(&target_id)
+            };
+            let is_group = !is_cloud;
             self.ensure_conversation_for_sync(&target_id, is_group, "")?;
 
             let mut latest_ts = self
@@ -1644,10 +1854,7 @@ impl ZaloEngine {
                 let sender_name = if is_outgoing {
                     "Bạn".to_string()
                 } else {
-                    item["dName"]
-                        .as_str()
-                        .or_else(|| item["senderName"].as_str())
-                        .filter(|s| !s.trim().is_empty())
+                    first_non_empty_str(item, &["dName", "senderName"])
                         .map(str::to_string)
                         .unwrap_or_else(|| self.display_name_for_uid(&from_uid))
                 };
@@ -1676,19 +1883,9 @@ impl ZaloEngine {
                     }
                 }
 
-                let top_url = item["href"]
-                    .as_str()
-                    .or_else(|| item["url"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                let top_thumb = item["thumb"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                let top_mime = item["mimeType"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
+                let top_url = first_non_empty_str(item, &["href", "url"]).map(str::to_string);
+                let top_thumb = first_non_empty_str(item, &["thumb"]).map(str::to_string);
+                let top_mime = first_non_empty_str(item, &["mimeType"]).map(str::to_string);
                 let top_size = json_i64(&item["size"]).unwrap_or(0).max(0) as u64;
 
                 if let Some(ref mut att) = attachment {
@@ -2027,11 +2224,8 @@ impl ZaloEngine {
                 payload,
             } => {
                 let act_lower = action.trim().to_ascii_lowercase();
-                let peer_name = payload["peer_name"]
-                    .as_str()
-                    .or_else(|| payload["callerName"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
+                let peer_name = first_non_empty_str(&payload, &["peer_name", "callerName"])
+                    .map(str::to_string)
                     .unwrap_or_else(|| self.display_name_for_uid(&from_uid));
 
                 if matches!(act_lower.as_str(), "offer" | "incoming" | "invite" | "ring")
@@ -2456,14 +2650,8 @@ impl ZaloEngine {
                     }
                 } else {
                     let cid = self.extract_control_conv_id(data);
-                    let title = data["title"]
-                        .as_str()
-                        .or_else(|| data["content"].as_str())
-                        .unwrap_or_default();
-                    let body = data["body"]
-                        .as_str()
-                        .or_else(|| data["description"].as_str())
-                        .unwrap_or_default();
+                    let title = first_non_empty_str(data, &["title", "content"]).unwrap_or_default();
+                    let body = first_non_empty_str(data, &["body", "description"]).unwrap_or_default();
                     if !cid.is_empty() && !title.is_empty() {
                         let is_rem = act_type_l == "reminder"
                             || json_bool(&data["isReminder"]).unwrap_or(false);
@@ -2536,12 +2724,7 @@ impl ZaloEngine {
         let gid = normalize_group_id(&raw_gid);
         match act {
             "rename" | "update_info" | "updateinfo" => {
-                if let Some(new_name) = data["groupName"]
-                    .as_str()
-                    .or_else(|| data["name"].as_str())
-                    .or_else(|| data["gname"].as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(new_name) = first_non_empty_str(data, &["groupName", "name", "gname"]) {
                     let _ = self.rename_group(&gid, new_name);
                 }
             }
@@ -2610,13 +2793,8 @@ impl ZaloEngine {
         }
         match act {
             "req" | "request" | "send_req" => {
-                let name = data["displayName"]
-                    .as_str()
-                    .or_else(|| data["dName"].as_str())
-                    .unwrap_or(&uid);
-                let msg = data["message"]
-                    .as_str()
-                    .or_else(|| data["msg"].as_str())
+                let name = first_non_empty_str(data, &["displayName", "dName"]).unwrap_or(&uid);
+                let msg = first_non_empty_str(data, &["message", "msg"])
                     .unwrap_or("Xin chào, kết bạn với mình nhé!");
                 let _ = self.add_friend_local_or_request(&uid, name, "", msg, true);
             }

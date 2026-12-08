@@ -322,15 +322,25 @@ impl ServiceEndpoints {
         out
     }
 
-    pub fn candidate_urls_for(&self, domain: ServiceDomain, path: &str) -> Vec<String> {
-        let mut out = vec![self.url_for(domain, path)];
+    pub fn hosts_for(&self, domain: ServiceDomain) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.base_for(domain).trim().trim_end_matches('/');
+        if !primary.is_empty() {
+            out.push(primary.to_string());
+        }
         for base in self.override_urls_for(domain) {
-            let full = format!("{base}{path}");
-            if !out.iter().any(|u| u == &full) {
-                out.push(full);
+            if !out.iter().any(|u| u == &base) {
+                out.push(base);
             }
         }
         out
+    }
+
+    pub fn candidate_urls_for(&self, domain: ServiceDomain, path: &str) -> Vec<String> {
+        self.hosts_for(domain)
+            .into_iter()
+            .map(|base| format!("{base}{path}"))
+            .collect()
     }
 }
 
@@ -951,6 +961,14 @@ mod tests {
         );
         assert_eq!(
             ep.override_urls_for(ServiceDomain::Chat),
+            vec![
+                "https://tt-chat1.zalo.me",
+                "https://tt-chat2.zalo.me",
+                "https://tt-chat3.zalo.me",
+            ]
+        );
+        assert_eq!(
+            ep.hosts_for(ServiceDomain::Chat),
             vec![
                 "https://tt-chat1.zalo.me",
                 "https://tt-chat2.zalo.me",

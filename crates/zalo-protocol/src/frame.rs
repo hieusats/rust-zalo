@@ -149,7 +149,10 @@ impl WireFrame {
             if let Some(obj) = decrypted_val.as_object() {
                 if let Some(inner_ec) = obj
                     .get("error_code")
-                    .and_then(|v| v.as_i64())
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    })
                     .map(|n| n as i32)
                 {
                     let inner_msg = obj
@@ -169,16 +172,29 @@ impl WireFrame {
                             "data": inner_data,
                         })
                     } else if let Some(inner_data) = obj.get("data") {
-                        let only_envelope_keys = obj.keys().all(|k| {
-                            matches!(
-                                k.as_str(),
-                                "error_code" | "error_message" | "data" | "eventId" | "encrypt" | "key"
-                            )
-                        });
-                        if only_envelope_keys {
+                        if inner_data.is_object() || inner_data.is_array() {
                             inner_data.clone()
                         } else {
-                            decrypted_val
+                            let only_envelope_keys = obj.keys().all(|k| {
+                                matches!(
+                                    k.as_str(),
+                                    "error_code"
+                                        | "error_message"
+                                        | "error_data"
+                                        | "data"
+                                        | "eventId"
+                                        | "encrypt"
+                                        | "key"
+                                        | "ts"
+                                        | "version"
+                                        | "queueStatus"
+                                )
+                            });
+                            if only_envelope_keys {
+                                inner_data.clone()
+                            } else {
+                                decrypted_val
+                            }
                         }
                     } else {
                         decrypted_val

@@ -106,6 +106,257 @@ pub fn fold_vietnamese(input: &str) -> String {
     out
 }
 
+const VI_P_A: u16 = 0x0100;
+const VI_P_AW: u16 = 0x0101;
+const VI_P_AA: u16 = 0x0102;
+const VI_P_B: u16 = 0x0103;
+const VI_P_C: u16 = 0x0104;
+const VI_P_D: u16 = 0x0105;
+const VI_P_DD: u16 = 0x0106;
+const VI_P_E: u16 = 0x0107;
+const VI_P_EE: u16 = 0x0108;
+const VI_P_F: u16 = 0x0109;
+const VI_P_G: u16 = 0x010A;
+const VI_P_H: u16 = 0x010B;
+const VI_P_I: u16 = 0x010C;
+const VI_P_J: u16 = 0x010D;
+const VI_P_K: u16 = 0x010E;
+const VI_P_L: u16 = 0x010F;
+const VI_P_M: u16 = 0x0110;
+const VI_P_N: u16 = 0x0111;
+const VI_P_O: u16 = 0x0112;
+const VI_P_OO: u16 = 0x0113;
+const VI_P_OW: u16 = 0x0114;
+const VI_P_P: u16 = 0x0115;
+const VI_P_Q: u16 = 0x0116;
+const VI_P_R: u16 = 0x0117;
+const VI_P_S: u16 = 0x0118;
+const VI_P_T: u16 = 0x0119;
+const VI_P_U: u16 = 0x011A;
+const VI_P_UW: u16 = 0x011B;
+const VI_P_V: u16 = 0x011C;
+const VI_P_W: u16 = 0x011D;
+const VI_P_X: u16 = 0x011E;
+const VI_P_Y: u16 = 0x011F;
+const VI_P_Z: u16 = 0x0120;
+
+#[inline]
+fn vietnamese_letter_weight(ch: char) -> Option<(u16, u16)> {
+    match ch {
+        'a' | 'A' => Some((VI_P_A, 0)),
+        'à' | 'À' => Some((VI_P_A, 1)),
+        'ả' | 'Ả' => Some((VI_P_A, 2)),
+        'ã' | 'Ã' => Some((VI_P_A, 3)),
+        'á' | 'Á' => Some((VI_P_A, 4)),
+        'ạ' | 'Ạ' => Some((VI_P_A, 5)),
+
+        'ă' | 'Ă' => Some((VI_P_AW, 0)),
+        'ằ' | 'Ằ' => Some((VI_P_AW, 1)),
+        'ẳ' | 'Ẳ' => Some((VI_P_AW, 2)),
+        'ẵ' | 'Ẵ' => Some((VI_P_AW, 3)),
+        'ắ' | 'Ắ' => Some((VI_P_AW, 4)),
+        'ặ' | 'Ặ' => Some((VI_P_AW, 5)),
+
+        'â' | 'Â' => Some((VI_P_AA, 0)),
+        'ầ' | 'Ầ' => Some((VI_P_AA, 1)),
+        'ẩ' | 'Ẩ' => Some((VI_P_AA, 2)),
+        'ẫ' | 'Ẫ' => Some((VI_P_AA, 3)),
+        'ấ' | 'Ấ' => Some((VI_P_AA, 4)),
+        'ậ' | 'Ậ' => Some((VI_P_AA, 5)),
+
+        'b' | 'B' => Some((VI_P_B, 0)),
+        'c' | 'C' => Some((VI_P_C, 0)),
+        'd' | 'D' => Some((VI_P_D, 0)),
+        'đ' | 'Đ' => Some((VI_P_DD, 0)),
+
+        'e' | 'E' => Some((VI_P_E, 0)),
+        'è' | 'È' => Some((VI_P_E, 1)),
+        'ẻ' | 'Ẻ' => Some((VI_P_E, 2)),
+        'ẽ' | 'Ẽ' => Some((VI_P_E, 3)),
+        'é' | 'É' => Some((VI_P_E, 4)),
+        'ẹ' | 'Ẹ' => Some((VI_P_E, 5)),
+
+        'ê' | 'Ê' => Some((VI_P_EE, 0)),
+        'ề' | 'Ề' => Some((VI_P_EE, 1)),
+        'ể' | 'Ể' => Some((VI_P_EE, 2)),
+        'ễ' | 'Ễ' => Some((VI_P_EE, 3)),
+        'ế' | 'Ế' => Some((VI_P_EE, 4)),
+        'ệ' | 'Ệ' => Some((VI_P_EE, 5)),
+
+        'f' | 'F' => Some((VI_P_F, 0)),
+        'g' | 'G' => Some((VI_P_G, 0)),
+        'h' | 'H' => Some((VI_P_H, 0)),
+
+        'i' | 'I' => Some((VI_P_I, 0)),
+        'ì' | 'Ì' => Some((VI_P_I, 1)),
+        'ỉ' | 'Ỉ' => Some((VI_P_I, 2)),
+        'ĩ' | 'Ĩ' => Some((VI_P_I, 3)),
+        'í' | 'Í' => Some((VI_P_I, 4)),
+        'ị' | 'Ị' => Some((VI_P_I, 5)),
+
+        'j' | 'J' => Some((VI_P_J, 0)),
+        'k' | 'K' => Some((VI_P_K, 0)),
+        'l' | 'L' => Some((VI_P_L, 0)),
+        'm' | 'M' => Some((VI_P_M, 0)),
+        'n' | 'N' => Some((VI_P_N, 0)),
+
+        'o' | 'O' => Some((VI_P_O, 0)),
+        'ò' | 'Ò' => Some((VI_P_O, 1)),
+        'ỏ' | 'Ỏ' => Some((VI_P_O, 2)),
+        'õ' | 'Õ' => Some((VI_P_O, 3)),
+        'ó' | 'Ó' => Some((VI_P_O, 4)),
+        'ọ' | 'Ọ' => Some((VI_P_O, 5)),
+
+        'ô' | 'Ô' => Some((VI_P_OO, 0)),
+        'ồ' | 'Ồ' => Some((VI_P_OO, 1)),
+        'ổ' | 'Ổ' => Some((VI_P_OO, 2)),
+        'ỗ' | 'Ỗ' => Some((VI_P_OO, 3)),
+        'ố' | 'Ố' => Some((VI_P_OO, 4)),
+        'ộ' | 'Ộ' => Some((VI_P_OO, 5)),
+
+        'ơ' | 'Ơ' => Some((VI_P_OW, 0)),
+        'ờ' | 'Ờ' => Some((VI_P_OW, 1)),
+        'ở' | 'Ở' => Some((VI_P_OW, 2)),
+        'ỡ' | 'Ỡ' => Some((VI_P_OW, 3)),
+        'ớ' | 'Ớ' => Some((VI_P_OW, 4)),
+        'ợ' | 'Ợ' => Some((VI_P_OW, 5)),
+
+        'p' | 'P' => Some((VI_P_P, 0)),
+        'q' | 'Q' => Some((VI_P_Q, 0)),
+        'r' | 'R' => Some((VI_P_R, 0)),
+        's' | 'S' => Some((VI_P_S, 0)),
+        't' | 'T' => Some((VI_P_T, 0)),
+
+        'u' | 'U' => Some((VI_P_U, 0)),
+        'ù' | 'Ù' => Some((VI_P_U, 1)),
+        'ủ' | 'Ủ' => Some((VI_P_U, 2)),
+        'ũ' | 'Ũ' => Some((VI_P_U, 3)),
+        'ú' | 'Ú' => Some((VI_P_U, 4)),
+        'ụ' | 'Ụ' => Some((VI_P_U, 5)),
+
+        'ư' | 'Ư' => Some((VI_P_UW, 0)),
+        'ừ' | 'Ừ' => Some((VI_P_UW, 1)),
+        'ử' | 'Ử' => Some((VI_P_UW, 2)),
+        'ữ' | 'Ữ' => Some((VI_P_UW, 3)),
+        'ứ' | 'Ứ' => Some((VI_P_UW, 4)),
+        'ự' | 'Ự' => Some((VI_P_UW, 5)),
+
+        'v' | 'V' => Some((VI_P_V, 0)),
+        'w' | 'W' => Some((VI_P_W, 0)),
+        'x' | 'X' => Some((VI_P_X, 0)),
+
+        'y' | 'Y' => Some((VI_P_Y, 0)),
+        'ỳ' | 'Ỳ' => Some((VI_P_Y, 1)),
+        'ỷ' | 'Ỷ' => Some((VI_P_Y, 2)),
+        'ỹ' | 'Ỹ' => Some((VI_P_Y, 3)),
+        'ý' | 'Ý' => Some((VI_P_Y, 4)),
+        'ỵ' | 'Ỵ' => Some((VI_P_Y, 5)),
+
+        'z' | 'Z' => Some((VI_P_Z, 0)),
+        _ => None,
+    }
+}
+
+/// Multi-level Vietnamese collation sort key matching `localeCompare("vi", { sensitivity: "accent" })`.
+pub fn vietnamese_sort_key(input: &str) -> Vec<u16> {
+    let mut primary = Vec::with_capacity(input.len() + 1);
+    let mut secondary = Vec::with_capacity(input.len());
+
+    for ch in input.chars() {
+        if is_combining_diacritic(ch) {
+            match ch {
+                '\u{0306}' => {
+                    if let Some(last) = primary.last_mut() {
+                        if *last == VI_P_A {
+                            *last = VI_P_AW;
+                        }
+                    }
+                }
+                '\u{0302}' => {
+                    if let Some(last) = primary.last_mut() {
+                        match *last {
+                            VI_P_A => *last = VI_P_AA,
+                            VI_P_E => *last = VI_P_EE,
+                            VI_P_O => *last = VI_P_OO,
+                            _ => {}
+                        }
+                    }
+                }
+                '\u{031B}' => {
+                    if let Some(last) = primary.last_mut() {
+                        match *last {
+                            VI_P_O => *last = VI_P_OW,
+                            VI_P_U => *last = VI_P_UW,
+                            _ => {}
+                        }
+                    }
+                }
+                '\u{0300}' => {
+                    if let Some(last) = secondary.last_mut() {
+                        *last = 1;
+                    }
+                }
+                '\u{0309}' => {
+                    if let Some(last) = secondary.last_mut() {
+                        *last = 2;
+                    }
+                }
+                '\u{0303}' => {
+                    if let Some(last) = secondary.last_mut() {
+                        *last = 3;
+                    }
+                }
+                '\u{0301}' => {
+                    if let Some(last) = secondary.last_mut() {
+                        *last = 4;
+                    }
+                }
+                '\u{0323}' => {
+                    if let Some(last) = secondary.last_mut() {
+                        *last = 5;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if let Some((p, s)) = vietnamese_letter_weight(ch) {
+            primary.push(p);
+            secondary.push(s);
+        } else if ch.is_whitespace() {
+            primary.push(0x0001);
+            secondary.push(0);
+        } else if ch.is_ascii_digit() {
+            primary.push(0x00A0 + (ch as u16 - b'0' as u16));
+            secondary.push(0);
+        } else if ch.is_ascii() {
+            primary.push(0x0010 + (ch as u16));
+            secondary.push(0);
+        } else {
+            for lc in ch.to_lowercase() {
+                if let Some((p, s)) = vietnamese_letter_weight(lc) {
+                    primary.push(p);
+                    secondary.push(s);
+                } else {
+                    let cp = lc as u32;
+                    if cp <= 0xFBFF {
+                        primary.push(0x0200 + cp as u16);
+                    } else {
+                        primary.push(0xFE00 + (cp >> 16) as u16);
+                        primary.push((cp & 0xFFFF) as u16);
+                    }
+                    secondary.push(0);
+                }
+            }
+        }
+    }
+
+    primary.push(0);
+    primary.extend_from_slice(&secondary);
+    primary
+}
+
 /// Insert a space before CamelCase uppercase transitions so compound identifiers and handles
 /// match word-prefix search queries (e.g. `"ZaloRust"` -> `"Zalo Rust"`, `"XMLParser"` -> `"XML Parser"`).
 pub fn split_camel_case(s: &str) -> String {
@@ -720,5 +971,44 @@ mod tests {
         )
         .unwrap();
         assert!(s_recent > s_old);
+    }
+
+    #[test]
+    fn test_vietnamese_sort_key_collation_and_nfd() {
+        fn sort_vi<'a>(items: &[&'a str]) -> Vec<&'a str> {
+            let mut v = items.to_vec();
+            v.sort_by_cached_key(|s| vietnamese_sort_key(s));
+            v
+        }
+
+        assert_eq!(
+            sort_vi(&["Bạ", "Bá", "Bã", "Bả", "Bà", "Ba"]),
+            vec!["Ba", "Bà", "Bả", "Bã", "Bá", "Bạ"]
+        );
+        assert_eq!(
+            sort_vi(&["Ân", "Ăn", "Ánh Tuyết", "An Nhiên", "Án", "An"]),
+            vec!["An", "Án", "An Nhiên", "Ánh Tuyết", "Ăn", "Ân"]
+        );
+        assert_eq!(
+            sort_vi(&["Đức", "Đan", "Dương", "Dũng"]),
+            vec!["Dũng", "Dương", "Đan", "Đức"]
+        );
+        assert_eq!(
+            sort_vi(&["Ở", "Ơ", "Ồ", "Ô", "Ó", "O"]),
+            vec!["O", "Ó", "Ô", "Ồ", "Ơ", "Ở"]
+        );
+        assert_eq!(
+            sort_vi(&["Ừ", "Ư", "Ú", "U"]),
+            vec!["U", "Ú", "Ư", "Ừ"]
+        );
+        assert_eq!(
+            sort_vi(&["Ề", "Ê", "É", "E"]),
+            vec!["E", "É", "Ê", "Ề"]
+        );
+
+        assert_eq!(vietnamese_sort_key("a\u{0306}\u{0301}"), vietnamese_sort_key("ắ"));
+        assert_eq!(vietnamese_sort_key("e\u{0323}\u{0302}"), vietnamese_sort_key("ệ"));
+        assert_eq!(vietnamese_sort_key("u\u{031B}\u{0300}"), vietnamese_sort_key("ừ"));
+        assert!(vietnamese_sort_key("Dũng") < vietnamese_sort_key("Đức"));
     }
 }

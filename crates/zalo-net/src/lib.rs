@@ -2931,14 +2931,24 @@ mod tests {
         let warn_count = Arc::new(AtomicUsize::new(0));
         let sub = WarnCounter(warn_count.clone());
         tracing::subscriber::with_default(sub, || {
-            let _ = client.decrypt_if_needed(
-                "/api/bad/cipher",
-                json!({ "error_code": 0, "data": "not_valid_base64!!!" }),
+            assert!(
+                client
+                    .decrypt_if_needed(
+                        "/api/bad/cipher",
+                        json!({ "error_code": 0, "data": "not_valid_base64!!!" }),
+                    )
+                    .is_err(),
+                "decrypt_if_needed must return Err on corrupt ciphertext"
             );
             let bad_json_ct = client.encode_sek_str("not-json-at-all").unwrap();
-            let _ = client.decrypt_if_needed(
-                "/api/bad/json",
-                json!({ "error_code": 0, "data": bad_json_ct }),
+            assert!(
+                client
+                    .decrypt_if_needed(
+                        "/api/bad/json",
+                        json!({ "error_code": 0, "data": bad_json_ct }),
+                    )
+                    .is_err(),
+                "decrypt_if_needed must return Err on invalid decrypted JSON"
             );
         });
         assert!(
@@ -3780,5 +3790,183 @@ mod tests {
             hdrs.get("origin").is_none(),
             "CDN download_bytes must NOT send Origin: https://chat.zalo.me: {hdrs:?}"
         );
+        assert_eq!(
+            client.current_ws_urls(),
+            vec![
+                "wss://fresh-ws-1.zalo.me".to_string(),
+                "wss://fresh-ws-2.zalo.me".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_group_visibility_send_helpers_and_e2ee_v2_and_transfer_sync_with_data() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::constants::msg_type;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::models::QuoteRef;
+
+        let enk = B64.encode([0x74u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+        let recorded: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((method, path_q, _hdrs, body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                let q = parse_kv_pairs(qs);
+                let form = parse_kv_pairs(&body);
+                let enc = form.get("params").or_else(|| q.get("params"));
+                let dec = enc
+                    .and_then(|ep| cipher_srv.decode_aes(ep).ok())
+                    .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                    .unwrap_or(Value::Null);
+                rec_srv.lock().unwrap().push((method, path.to_string(), dec));
+                let ok_body = r#"{"error_code":0,"data":{"msgId":"vis_ok"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-vis".into(), "Linux".into()).unwrap();
+        client
+            .set_session_credentials(
+                "222135".into(),
+                "sek_v".into(),
+                enk,
+                Some(all_endpoints_to(&base)),
+                None,
+            )
+            .unwrap();
+
+        let q = QuoteRef {
+            msg_id: "q1".into(),
+            cli_msg_id: "cq1".into(),
+            from_uid: "333444".into(),
+            sender_name: "An".into(),
+            preview: "Hi".into(),
+            msg_type: msg_type::TEXT,
+            ts_ms: 1733600000000,
+        };
+        client
+            .send_text_with_options("g888001", true, "vis text", 1, 60_000, 2)
+            .await
+            .unwrap();
+        client
+            .send_quote_with_visibility("g888001", true, "vis quote", &q, 2, 2)
+            .await
+            .unwrap();
+        client
+            .send_mention_with_visibility("g888001", "@An hi", json!([]), 3, 2)
+            .await
+            .unwrap();
+        client
+            .send_link_with_visibility(
+                "g888001",
+                true,
+                "https://rust-lang.org",
+                "https://rust-lang.org",
+                "Rust",
+                "",
+                "",
+                4,
+                2,
+            )
+            .await
+            .unwrap();
+        client
+            .send_gif_with_visibility(
+                "g888001",
+                true,
+                "https://cdn/g.gif",
+                "https://cdn/t.jpg",
+                100,
+                100,
+                "",
+                5,
+                2,
+            )
+            .await
+            .unwrap();
+        client
+            .send_sticker_with_visibility("g888001", true, 10, 2, 3, 6, 2)
+            .await
+            .unwrap();
+        client
+            .send_e2ee_message_group_with_visibility("g888001", "GRP_CT", 7, 2)
+            .await
+            .unwrap();
+        client
+            .send_e2ee_message_1_1_v2(
+                "333444",
+                "E2EE_V2_CT",
+                2,
+                8,
+                30_000,
+                Some(&json!({"dev": 1})),
+            )
+            .await
+            .unwrap();
+        client
+            .request_transfer_sync_with_data(9999, "sync_payload")
+            .await
+            .unwrap();
+        srv.abort();
+
+        let logs = recorded.lock().unwrap().clone();
+        let find = |path: &str| {
+            logs.iter()
+                .find(|(_, p, _)| p == path)
+                .unwrap_or_else(|| panic!("missing {path}"))
+        };
+        for path in [
+            "/api/group/sendmsg",
+            "/api/group/quote",
+            "/api/group/mention",
+            "/api/group/sendlink",
+            "/api/group/gif",
+            "/api/group/sticker",
+            "/api/e2ee/pc/group/sms",
+        ] {
+            assert_eq!(
+                find(path).2["visibility"].as_i64(),
+                Some(2),
+                "{path} must forward group visibility"
+            );
+        }
+        assert_eq!(find("/api/group/sendmsg").2["ttl"].as_i64(), Some(60_000));
+        assert_eq!(find("/api/group/mention").2["language"].as_str(), Some("vi"));
+
+        let e2ee = &find("/api/e2ee/pc/message/sms").2;
+        assert_eq!(e2ee["toId"], "333444");
+        assert_eq!(e2ee["message"], "E2EE_V2_CT");
+        assert_eq!(e2ee["platform"], 2);
+        assert_eq!(e2ee["clientId"], 8);
+        assert_eq!(e2ee["imei"], "imei-vis");
+        assert_eq!(e2ee["ttl"], 30_000);
+        assert_eq!(e2ee["e2eeExt"], r#"{"dev":1}"#);
+
+        let tsync = find("/api/transfer-sync-v2/request-sync");
+        assert_eq!(tsync.0, "GET");
+        assert_eq!(tsync.2["reqId"], 9999);
+        assert_eq!(tsync.2["data"], "sync_payload");
     }
 }
