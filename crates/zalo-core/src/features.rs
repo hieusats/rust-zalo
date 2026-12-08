@@ -412,7 +412,7 @@ impl ZaloEngine {
 
             let fwd = Message {
                 msg_id: format!("fwd_{now}_{}", rand::random::<u16>()),
-                cli_msg_id: format!("cli_fwd_{now}_{idx}"),
+                cli_msg_id: now.to_string(),
                 conv_id: target_id.clone(),
                 from_uid: my_uid.clone(),
                 sender_name: my_name.clone(),
@@ -473,8 +473,6 @@ impl ZaloEngine {
         }
     }
 
-    /// Reconcile a locally-assigned message ID with the authoritative server `msgId` returned
-    /// after live HTTP send.
     pub fn update_sent_message_server_id(
         &mut self,
         conv_id: &str,
@@ -506,22 +504,75 @@ impl ZaloEngine {
         };
         let old_id = msg.msg_id.clone();
         if old_id == srv {
-            msg.status = msg_type::STATUS_SENT;
+            if matches!(msg.status, msg_type::STATUS_FAIL | msg_type::STATUS_LOCAL)
+                || msg.status < msg_type::STATUS_SENT
+            {
+                msg.status = msg_type::STATUS_SENT;
+            }
             self.storage.upsert_message(&msg)?;
+            if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
+                if let Some(slot) = list.iter_mut().find(|m| m.msg_id == srv) {
+                    *slot = msg;
+                }
+            }
             return Ok(true);
         }
 
-        msg.msg_id = srv.to_string();
-        msg.status = msg_type::STATUS_SENT;
-        for r in &mut msg.reactions {
-            r.msg_id = srv.to_string();
-        }
+        let existing_srv = self
+            .messages_by_conv
+            .get(conv_id)
+            .and_then(|list| list.iter().find(|m| m.msg_id == srv).cloned())
+            .or_else(|| self.storage.get_message_by_id(srv).ok().flatten());
+
+        let final_msg = if let Some(mut srv_msg) = existing_srv {
+            crate::sync_events::merge_reconciled_attachment(
+                msg.attachment.as_ref(),
+                &mut srv_msg.attachment,
+            );
+            if srv_msg.cli_msg_id.is_empty() {
+                srv_msg.cli_msg_id = msg.cli_msg_id;
+            }
+            srv_msg.is_starred |= msg.is_starred;
+            srv_msg.is_pinned |= msg.is_pinned;
+            if srv_msg.reactions.is_empty() && !msg.reactions.is_empty() {
+                srv_msg.reactions = msg.reactions;
+            }
+            for r in &mut srv_msg.reactions {
+                r.msg_id = srv.to_string();
+            }
+            if matches!(
+                srv_msg.status,
+                msg_type::STATUS_FAIL | msg_type::STATUS_LOCAL
+            ) || srv_msg.status < msg_type::STATUS_SENT
+            {
+                srv_msg.status = msg_type::STATUS_SENT;
+            }
+            srv_msg
+        } else {
+            msg.msg_id = srv.to_string();
+            if matches!(msg.status, msg_type::STATUS_FAIL | msg_type::STATUS_LOCAL)
+                || msg.status < msg_type::STATUS_SENT
+            {
+                msg.status = msg_type::STATUS_SENT;
+            }
+            for r in &mut msg.reactions {
+                r.msg_id = srv.to_string();
+            }
+            msg
+        };
+
         self.storage.delete_message(&old_id)?;
-        self.storage.upsert_message(&msg)?;
+        self.storage.upsert_message(&final_msg)?;
 
         if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
-            if let Some(slot) = list.iter_mut().find(|m| m.msg_id == old_id) {
-                *slot = msg;
+            if let Some(pos) = list.iter().position(|m| m.msg_id == srv || m.msg_id == old_id) {
+                list[pos] = final_msg;
+                let mut idx = 0usize;
+                list.retain(|m| {
+                    let keep = idx == pos || (m.msg_id != srv && m.msg_id != old_id);
+                    idx += 1;
+                    keep
+                });
             }
         }
 
@@ -698,7 +749,7 @@ impl ZaloEngine {
         let dur_label = format!("{}:{:02}", duration_secs / 60, duration_secs % 60);
         let msg = Message {
             msg_id: format!("voice_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -800,7 +851,7 @@ impl ZaloEngine {
             .unwrap_or(0);
         let msg = Message {
             msg_id: format!("card_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -877,7 +928,7 @@ impl ZaloEngine {
             .unwrap_or(0);
         let msg = Message {
             msg_id: format!("loc_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -1979,6 +2030,7 @@ impl ZaloEngine {
             }
             let _ = self.storage.save_session(sess);
         }
+        new_api.set_send2me_id(self.session_meta.send2me_id.clone());
         self.api = new_api;
         self.settings.domain = dom.to_string();
         self.save_settings()?;
@@ -2004,6 +2056,7 @@ impl ZaloEngine {
                 );
             }
         }
+        new_api.set_send2me_id(self.session_meta.send2me_id.clone());
         self.api = new_api;
         self.settings.proxy_url = trimmed.to_string();
         self.save_settings()?;
@@ -2204,9 +2257,13 @@ impl ZaloEngine {
                 .storage
                 .get_meta("session_send2me_id")
                 .ok()
-                .flatten();
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            self.api
+                .set_send2me_id(self.session_meta.send2me_id.clone());
             self.restore_or_init_e2ee_identity(&saved.uid)?;
             self.session = Some(saved);
+            self.ensure_cloud_conversation()?;
             self.hydrate_from_storage()?;
         } else {
             self.e2ee = E2eeEngine::new("local");
@@ -2241,6 +2298,7 @@ impl ZaloEngine {
         self.e2ee_conv_states.clear();
         self.last_prepared_e2ee = None;
         self.recent_sticker_ids.clear();
+        self.recent_emojis.clear();
         self.hidden_convs_unlocked = false;
         self.pending_request_phones.clear();
         self.status_banner = None;

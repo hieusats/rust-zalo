@@ -2314,7 +2314,7 @@ mod tests {
         client
             .set_session_credentials("222135".into(), "sek_u1".into(), enk, Some(ep), None)
             .unwrap();
-        client.state.write().send2me_id = Some("222135".into());
+        client.set_send2me_id(Some("222135".into()));
 
         client.get_cloud_old("222135", "0", 30).await.unwrap();
         srv.abort();
@@ -2571,5 +2571,192 @@ mod tests {
             .expect("PHOTO_GROUP must produce an image attachment");
         assert_eq!(gatt.mime_type, "image/jpeg");
         assert_eq!(gatt.url.as_deref(), Some("https://cdn.zalo.me/raw_grp.jpg"));
+    }
+
+    #[tokio::test]
+    async fn test_multipart_photo_voice_and_reaction_for_msg_wire_parity() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::constants::{cli_msg_type, msg_type};
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+
+        assert_eq!(canonical_reaction(""), ("", -1));
+        assert_eq!(canonical_reaction("❤️"), ("/-heart", 5));
+        assert_eq!(canonical_reaction("❤"), ("/-heart", 5));
+        assert_eq!(canonical_reaction("👍"), ("/-strong", 3));
+        assert_eq!(canonical_reaction("😄"), (":>", 0));
+        assert_eq!(canonical_reaction("😮"), (":o", 32));
+        assert_eq!(canonical_reaction("😢"), (":-((", 2));
+        assert_eq!(canonical_reaction("😡"), (":-h", 20));
+        assert_eq!(canonical_reaction("😠"), (":-h", 20));
+        assert_eq!(canonical_reaction("unknown"), ("/-heart", 5));
+
+        let enk = B64.encode([0x54u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+
+        let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_base = format!("http://{}", bad_listener.local_addr().unwrap());
+        let bad_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = bad_listener.accept().await else {
+                    break;
+                };
+                let _ = read_full_http_request(&mut sock).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+                    .await;
+            }
+        });
+
+        #[derive(Debug, Clone)]
+        struct Captured {
+            path: String,
+            query: std::collections::HashMap<String, String>,
+            params: Value,
+            body: String,
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((_method, path_q, _hdrs, body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                let q = parse_kv_pairs(qs);
+                let form = parse_kv_pairs(&body);
+                let enc_param = form.get("params").or_else(|| q.get("params"));
+                let dec = enc_param
+                    .and_then(|ep| cipher_srv.decode_aes(ep).ok())
+                    .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                    .unwrap_or(Value::Null);
+                rec_srv.lock().unwrap().push(Captured {
+                    path: path.to_string(),
+                    query: q,
+                    params: dec,
+                    body,
+                });
+
+                let ok_body = r#"{"error_code":0,"error_message":"Successful.","data":{"msgId":"999"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-mp-test".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.chat = bad_base.clone();
+        ep.group = bad_base;
+        ep.file = api_base.clone();
+        ep.reaction = api_base;
+        client
+            .set_session_credentials("222135".into(), "sek_mp".into(), enk, Some(ep), None)
+            .unwrap();
+
+        client
+            .send_photo_multipart("333444", false, "pic.jpg", b"JPEGDATA".to_vec(), 800, 600, "cap", 5001)
+            .await
+            .unwrap();
+        client
+            .send_photo_multipart("g888001", true, "gpic.jpg", b"GJPEG".to_vec(), 640, 480, "gcap", 5002)
+            .await
+            .unwrap();
+        client
+            .send_voice_multipart("333444", false, "v.mp3", b"MP3DATA".to_vec(), 5003)
+            .await
+            .unwrap();
+        client
+            .send_voice_multipart("g888001", true, "gv.mp3", b"GMP3".to_vec(), 5004)
+            .await
+            .unwrap();
+
+        client
+            .send_reaction_for_msg("333444", false, "7001", "1733600001", msg_type::PHOTO, "😡")
+            .await
+            .unwrap();
+        client
+            .send_reaction_for_msg("333444", false, "7001", "1733600001", msg_type::PHOTO, "")
+            .await
+            .unwrap();
+
+        bad_srv.abort();
+        srv.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        let find = |path: &str| {
+            reqs.iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("missing {path}"))
+        };
+
+        let ph1 = find("/api/message/photo");
+        assert_eq!(ph1.query.get("type").map(|s| s.as_str()), Some("2"));
+        assert!(ph1.body.contains("name=\"fileContent\""));
+        assert_eq!(ph1.params["toid"], "333444");
+        assert_eq!(ph1.params["width"], 800);
+        assert_eq!(ph1.params["height"], 600);
+        assert_eq!(ph1.params["desc"], "cap");
+        assert_eq!(ph1.params["clientId"], 5001);
+        assert_eq!(ph1.params["imei"], "imei-mp-test");
+        assert_eq!(ph1.params["ttl"], 0);
+
+        let phg = find("/api/group/sendpt");
+        assert_eq!(phg.query.get("type").map(|s| s.as_str()), Some("11"));
+        assert!(phg.body.contains("name=\"fileContent\""));
+        assert_eq!(phg.params["grid"], "888001");
+        assert_eq!(phg.params["visibility"], 0);
+        assert_eq!(phg.params["width"], 640);
+        assert_eq!(phg.params["height"], 480);
+
+        let v1 = find("/api/message/voicemp3");
+        assert_eq!(v1.query.get("type").map(|s| s.as_str()), Some("2"));
+        assert!(v1.body.contains("name=\"fileContent\""));
+        assert_eq!(v1.params["toid"], "333444");
+        assert_eq!(v1.params["clientId"], 5003);
+        assert_eq!(v1.params["imei"], "imei-mp-test");
+        assert_eq!(v1.params["ttl"], 0);
+
+        let vg = find("/api/group/sendmp3");
+        assert_eq!(vg.query.get("type").map(|s| s.as_str()), Some("11"));
+        assert!(vg.body.contains("name=\"fileContent\""));
+        assert_eq!(vg.params["grid"], "888001");
+        assert_eq!(vg.params["visibility"], 0);
+
+        let reacts: Vec<Value> = reqs
+            .iter()
+            .filter(|r| r.path == "/api/message/reaction")
+            .map(|r| {
+                let raw_inner = r.params["react_list"][0]["message"].as_str().unwrap();
+                serde_json::from_str::<Value>(raw_inner).unwrap()
+            })
+            .collect();
+        assert_eq!(reacts.len(), 2);
+        assert_eq!(reacts[0]["rIcon"].as_str(), Some(":-h"));
+        assert_eq!(reacts[0]["rType"].as_i64(), Some(20));
+        assert_eq!(
+            reacts[0]["rMsg"][0]["msgType"].as_i64(),
+            Some(cli_msg_type::from_msg_type(msg_type::PHOTO) as i64)
+        );
+        assert_eq!(reacts[1]["rIcon"].as_str(), Some(""));
+        assert_eq!(reacts[1]["rType"].as_i64(), Some(-1));
+        assert_eq!(
+            reacts[1]["rMsg"][0]["msgType"].as_i64(),
+            Some(cli_msg_type::from_msg_type(msg_type::PHOTO) as i64)
+        );
     }
 }

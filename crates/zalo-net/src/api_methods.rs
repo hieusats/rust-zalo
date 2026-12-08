@@ -264,24 +264,27 @@ impl ZaloApiClient {
             .await
     }
 
-    /// `GET /api/cm/getoldv2` (`ServiceDomain::Cloud`).
     pub async fn get_cloud_old(
         &self,
         conv_id: &str,
         global_msg_id: &str,
         count: usize,
     ) -> Result<Value> {
-        self.call_encrypted_get(
-            ServiceDomain::Cloud,
-            "/api/cm/getoldv2",
-            &json!({
-                "groupId": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
-                "globalMsgId": global_msg_id,
-                "count": count,
-                "src": -1,
-            }),
-        )
-        .await
+        let mut payload = json!({
+            "groupId": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
+            "globalMsgId": global_msg_id,
+            "count": count,
+            "src": -1,
+            "imei": self.imei(),
+        });
+        if !conv_id.starts_with(limits::GROUPID_PREFIX)
+            && (self.send2me_id().as_deref() == Some(conv_id)
+                || self.uid().as_deref() == Some(conv_id))
+        {
+            payload["isOA"] = json!(1);
+        }
+        self.call_encrypted_get(ServiceDomain::Cloud, "/api/cm/getoldv2", &payload)
+            .await
     }
 
     /// `POST /api/message/delete` (1:1) or `/api/group/deletemsg` (group).
@@ -542,7 +545,63 @@ impl ZaloApiClient {
         Ok(self.decrypt_if_needed(path, val))
     }
 
-    /// `POST /api/message/photo` (1:1) or `/api/group/sendpt` (group).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_photo_multipart(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        file_name: &str,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        desc: &str,
+        client_id: i64,
+    ) -> Result<Value> {
+        let (path, ftype, payload) = if is_group {
+            (
+                "/api/group/sendpt",
+                11,
+                json!({
+                    "clientId": client_id,
+                    "desc": desc,
+                    "width": width,
+                    "height": height,
+                    "grid": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
+                    "visibility": 0,
+                    "imei": self.imei(),
+                    "ttl": 0,
+                }),
+            )
+        } else {
+            (
+                "/api/message/photo",
+                2,
+                json!({
+                    "clientId": client_id,
+                    "desc": desc,
+                    "width": width,
+                    "height": height,
+                    "toid": conv_id,
+                    "imei": self.imei(),
+                    "ttl": 0,
+                }),
+            )
+        };
+        let enc_params = self.encode_sek(&payload)?;
+        let base = self.state.read().endpoints.url_for(ServiceDomain::File, path);
+        let url = format!(
+            "{base}?{}&params={}&type={ftype}",
+            self.common_query(),
+            urlencoding::encode(&enc_params)
+        );
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
+        let form = reqwest::multipart::Form::new().part("fileContent", part);
+        let resp = self.http.post(&url).multipart(form).send().await?;
+        self.record_response_cookies(&resp);
+        let val: Value = resp.json().await?;
+        Ok(self.decrypt_if_needed(path, val))
+    }
+
     pub async fn send_photo(
         &self,
         conv_id: &str,
@@ -563,13 +622,60 @@ impl ZaloApiClient {
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
             body["visibility"] = json!(0);
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/sendpt", &body)
+            self.call_encrypted_post(ServiceDomain::File, "/api/group/photo_original/send", &body)
                 .await
         } else {
             body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/photo", &body)
+            self.call_encrypted_post(ServiceDomain::File, "/api/message/photo_original/send", &body)
                 .await
         }
+    }
+
+    pub async fn send_voice_multipart(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        file_name: &str,
+        bytes: Vec<u8>,
+        client_id: i64,
+    ) -> Result<Value> {
+        let (path, ftype, payload) = if is_group {
+            (
+                "/api/group/sendmp3",
+                11,
+                json!({
+                    "clientId": client_id,
+                    "grid": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
+                    "visibility": 0,
+                    "imei": self.imei(),
+                    "ttl": 0,
+                }),
+            )
+        } else {
+            (
+                "/api/message/voicemp3",
+                2,
+                json!({
+                    "clientId": client_id,
+                    "toid": conv_id,
+                    "imei": self.imei(),
+                    "ttl": 0,
+                }),
+            )
+        };
+        let enc_params = self.encode_sek(&payload)?;
+        let base = self.state.read().endpoints.url_for(ServiceDomain::File, path);
+        let url = format!(
+            "{base}?{}&params={}&type={ftype}",
+            self.common_query(),
+            urlencoding::encode(&enc_params)
+        );
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
+        let form = reqwest::multipart::Form::new().part("fileContent", part);
+        let resp = self.http.post(&url).multipart(form).send().await?;
+        self.record_response_cookies(&resp);
+        let val: Value = resp.json().await?;
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     /// `POST /api/message/voice/upload` (1:1) or `/api/group/voice/upload` (group).
@@ -701,11 +807,11 @@ impl ZaloApiClient {
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
             body["visibility"] = json!(0);
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/asyncfile/msg", &body)
+            self.call_encrypted_post(ServiceDomain::File, "/api/group/asyncfile/msg", &body)
                 .await
         } else {
             body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/asyncfile/msg", &body)
+            self.call_encrypted_post(ServiceDomain::File, "/api/message/asyncfile/msg", &body)
                 .await
         }
     }

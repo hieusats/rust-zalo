@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use zalo_protocol::constants::msg_type;
@@ -190,6 +191,7 @@ pub struct ZaloStorage {
     cipher: RwLock<StorageCipher>,
     res_cache: Mutex<LruCache<String, Vec<u8>>>,
     db_path: PathBuf,
+    fts_recreated_on_open: AtomicBool,
 }
 
 impl ZaloStorage {
@@ -208,6 +210,7 @@ impl ZaloStorage {
             cipher: RwLock::new(StorageCipher::new(encryption_seed)),
             res_cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
             db_path,
+            fts_recreated_on_open: AtomicBool::new(fts_recreated),
         };
         if fts_recreated {
             store.rebuild_fts_index()?;
@@ -223,6 +226,7 @@ impl ZaloStorage {
             cipher: RwLock::new(StorageCipher::new(encryption_seed)),
             res_cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
             db_path: PathBuf::from(":memory:"),
+            fts_recreated_on_open: AtomicBool::new(fts_recreated),
         };
         if fts_recreated {
             store.rebuild_fts_index()?;
@@ -302,10 +306,11 @@ impl ZaloStorage {
         &self.db_path
     }
 
-    /// Switch the primary DB field encryption secret (e.g. from `imei` to `session.dkey`),
-    /// retaining prior keys as read fallbacks so previously encrypted rows stay readable.
     pub fn rekey_cipher(&self, secret: &str) {
         self.cipher.write().rekey(secret);
+        if !secret.trim().is_empty() && self.fts_recreated_on_open.swap(false, Ordering::AcqRel) {
+            let _ = self.rebuild_fts_index();
+        }
     }
 
     pub fn encrypt_field(&self, plaintext: &str) -> Result<String> {
@@ -361,6 +366,16 @@ impl ZaloStorage {
         Ok(())
     }
 
+    pub fn set_base_secret(&self, key: &str, plaintext: &str) -> Result<()> {
+        let enc = self.cipher.read().encrypt_base_field(plaintext)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"INSERT INTO "async-store"(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+            params![key, enc],
+        )?;
+        Ok(())
+    }
+
     pub fn set_secret(&self, key: &str, plaintext: &str) -> Result<()> {
         let enc = self.cipher.read().encrypt_field(plaintext)?;
         let conn = self.conn.lock();
@@ -388,7 +403,7 @@ impl ZaloStorage {
 
     pub fn save_session(&self, session: &LoginSession) -> Result<()> {
         let json = serde_json::to_string(session)?;
-        self.set_secret("login_session_v1", &json)
+        self.set_base_secret("login_session_v1", &json)
     }
 
     pub fn load_session(&self) -> Result<Option<LoginSession>> {
@@ -507,8 +522,14 @@ impl ZaloStorage {
         for tbl in tables_to_clear {
             tx.execute(&format!("DELETE FROM {tbl}"), [])?;
         }
+        tx.execute(
+            "DELETE FROM meta WHERE key IN ('session_send2me_id', 'recent_emojis_v1')",
+            [],
+        )?;
         tx.commit()?;
         self.res_cache.lock().clear();
+        self.cipher.write().reset_to_base();
+        self.fts_recreated_on_open.store(false, Ordering::Release);
         Ok(())
     }
 

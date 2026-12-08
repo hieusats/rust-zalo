@@ -54,6 +54,47 @@ fn is_placeholder_group_name(title: &str) -> bool {
     title.trim().is_empty() || title.starts_with("Nhóm Zalo #")
 }
 
+pub(crate) fn merge_reconciled_attachment(
+    prev: Option<&Attachment>,
+    incoming: &mut Option<Attachment>,
+) {
+    match (prev, incoming.as_mut()) {
+        (Some(p), Some(inc)) => {
+            if inc.local_path.is_none() {
+                inc.local_path = p.local_path.clone();
+            }
+            if inc.width.is_none() {
+                inc.width = p.width;
+            }
+            if inc.height.is_none() {
+                inc.height = p.height;
+            }
+            if inc.duration_secs.is_none() {
+                inc.duration_secs = p.duration_secs;
+            }
+            if inc.ocr_text.is_none() {
+                inc.ocr_text = p.ocr_text.clone();
+            }
+            if inc.url.is_none() {
+                inc.url = p.url.clone();
+            }
+            if inc.thumb_url.is_none() {
+                inc.thumb_url = p.thumb_url.clone();
+            }
+            if inc.size_bytes == 0 {
+                inc.size_bytes = p.size_bytes;
+            }
+            if inc.transfer_progress.is_none() {
+                inc.transfer_progress = p.transfer_progress;
+            }
+        }
+        (Some(p), None) => {
+            *incoming = Some(p.clone());
+        }
+        (None, _) => {}
+    }
+}
+
 impl ZaloEngine {
     /// Activate an authenticated live Zalo session:
     /// - Rekeys SQLite field cipher using `session.dkey` if present
@@ -94,6 +135,7 @@ impl ZaloEngine {
                     .filter(|s| !s.trim().is_empty())
             });
         self.session_meta.send2me_id = resolved_s2m.clone();
+        self.api.set_send2me_id(resolved_s2m.clone());
         if let Some(ref s2m) = resolved_s2m {
             let _ = self.storage.set_meta("session_send2me_id", s2m);
         }
@@ -123,29 +165,143 @@ impl ZaloEngine {
         "cloud_of_me".to_string()
     }
 
-    /// Ensure a Cloud of Me (`is_cloud = true`) conversation exists in SQLite and in memory
-    /// in BOTH live (using `send2me_id` / `uid`) and demo modes without clobbering existing metadata.
     pub fn ensure_cloud_conversation(&mut self) -> Result<String> {
+        let live_s2m = if self.is_demo_mode() {
+            None
+        } else {
+            self.session_meta
+                .send2me_id
+                .clone()
+                .filter(|s| !s.trim().is_empty() && s != "cloud_of_me")
+                .or_else(|| {
+                    let s = self
+                        .api
+                        .send2me_id()
+                        .filter(|s| !s.trim().is_empty() && s != "cloud_of_me");
+                    if let Some(ref v) = s {
+                        self.session_meta.send2me_id = Some(v.clone());
+                    }
+                    s
+                })
+        };
+
+        let existing_db = self.storage.list_conversations().unwrap_or_default();
+        if let Some(ref real_id) = live_s2m {
+            let stale_cloud = self
+                .conversations
+                .iter()
+                .find(|c| c.is_cloud && c.id == "cloud_of_me")
+                .cloned()
+                .or_else(|| {
+                    existing_db
+                        .iter()
+                        .find(|c| c.is_cloud && c.id == "cloud_of_me")
+                        .cloned()
+                });
+            if let Some(stale) = stale_cloud {
+                let mut migrated_msgs: Vec<Message> = Vec::new();
+                let mut seen_ids: HashSet<String> = HashSet::new();
+                let mut cursor_ts: Option<i64> = None;
+                let mut cursor_id: Option<String> = None;
+                loop {
+                    let (page, _) = self.storage.get_messages_before(
+                        "cloud_of_me",
+                        cursor_ts,
+                        cursor_id.as_deref(),
+                        500,
+                    )?;
+                    if page.is_empty() {
+                        break;
+                    }
+                    cursor_ts = page.first().map(|m| m.timestamp_ms);
+                    cursor_id = page.first().map(|m| m.msg_id.clone());
+                    let page_len = page.len();
+                    for mut m in page {
+                        if seen_ids.insert(m.msg_id.clone()) {
+                            m.conv_id = real_id.clone();
+                            migrated_msgs.push(m);
+                        }
+                    }
+                    if page_len < 500 {
+                        break;
+                    }
+                }
+                if let Some(ram_msgs) = self.messages_by_conv.remove("cloud_of_me") {
+                    for mut m in ram_msgs {
+                        if seen_ids.insert(m.msg_id.clone()) {
+                            m.conv_id = real_id.clone();
+                            migrated_msgs.push(m);
+                        }
+                    }
+                }
+                migrated_msgs.sort_by_key(|m| m.timestamp_ms);
+
+                let old_meta = self
+                    .conv_meta
+                    .remove("cloud_of_me")
+                    .or_else(|| self.storage.get_conversation_meta("cloud_of_me").ok());
+                let existing_real = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == *real_id)
+                    .cloned()
+                    .or_else(|| existing_db.iter().find(|c| c.id == *real_id).cloned());
+                let target_conv = if let Some(mut cur) = existing_real {
+                    cur.is_cloud = true;
+                    if stale.last_message_time_ms > cur.last_message_time_ms {
+                        cur.last_message_preview = stale.last_message_preview;
+                        cur.last_message_sender = stale.last_message_sender;
+                        cur.last_message_time_ms = stale.last_message_time_ms;
+                    }
+                    cur
+                } else {
+                    let mut moved = stale;
+                    moved.id = real_id.clone();
+                    moved.is_cloud = true;
+                    moved
+                };
+
+                self.storage.delete_conversation("cloud_of_me")?;
+                self.storage.upsert_conversation(&target_conv)?;
+                if let Some(meta) = old_meta {
+                    if !self.conv_meta.contains_key(real_id) {
+                        let _ = self.storage.save_conversation_meta(real_id, &meta);
+                        self.conv_meta.insert(real_id.clone(), meta);
+                    }
+                }
+                if !migrated_msgs.is_empty() {
+                    self.storage.upsert_messages_batch(&migrated_msgs)?;
+                }
+
+                self.conversations
+                    .retain(|c| c.id != "cloud_of_me" && c.id != *real_id);
+                self.conversations.push(target_conv);
+                self.sort_conversations();
+
+                if !migrated_msgs.is_empty() {
+                    let entry = self.messages_by_conv.entry(real_id.clone()).or_default();
+                    for m in migrated_msgs {
+                        if let Some(slot) = entry.iter_mut().find(|e| e.msg_id == m.msg_id) {
+                            *slot = m;
+                        } else {
+                            entry.push(m);
+                        }
+                    }
+                    entry.sort_by_key(|m| m.timestamp_ms);
+                }
+                if self.active_conv_id.as_deref() == Some("cloud_of_me") {
+                    self.active_conv_id = Some(real_id.clone());
+                }
+                return Ok(real_id.clone());
+            }
+        }
+
         if let Some(existing) = self.conversations.iter().find(|c| c.is_cloud) {
             return Ok(existing.id.clone());
         }
 
-        let target_id = if self.is_demo_mode() {
-            "cloud_of_me".to_string()
-        } else if let Some(ref s2m) = self.session_meta.send2me_id {
-            if !s2m.trim().is_empty() {
-                s2m.clone()
-            } else {
-                "cloud_of_me".to_string()
-            }
-        } else if let Some(s2m) = self.api.send2me_id().filter(|s| !s.trim().is_empty()) {
-            self.session_meta.send2me_id = Some(s2m.clone());
-            s2m
-        } else {
-            "cloud_of_me".to_string()
-        };
+        let target_id = live_s2m.unwrap_or_else(|| "cloud_of_me".to_string());
 
-        let existing_db = self.storage.list_conversations().unwrap_or_default();
         if let Some(mut found) = existing_db
             .into_iter()
             .find(|c| c.is_cloud || c.id == target_id)
@@ -645,14 +801,21 @@ impl ZaloEngine {
         Ok(updated)
     }
 
-    /// Ingest cloud messages returned by `/api/cm/getrecentv2`, `/api/cm/getoldv2`, or WS `CLOUD_PUSH`.
     pub fn ingest_cloud_messages(&mut self, raw: &Value) -> Result<usize> {
         let cloud_id = self.ensure_cloud_conversation()?;
         let my_uid = self.current_uid();
 
-        let data = raw.get("data").unwrap_or(raw);
+        let parsed_data: Value;
+        let raw_data = raw.get("data").unwrap_or(raw);
+        let data = if let Some(s) = raw_data.as_str() {
+            parsed_data = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+            &parsed_data
+        } else {
+            raw_data
+        };
         let items: Vec<&Value> = if let Some(arr) = data
-            .get("msgs")
+            .get("groupMsgs")
+            .or_else(|| data.get("msgs"))
             .or_else(|| data.get("cloudMsgs"))
             .or_else(|| data.get("items"))
             .and_then(|v| v.as_array())
@@ -705,45 +868,88 @@ impl ZaloEngine {
                 .get("msgType")
                 .map(msg_type::from_json_value)
                 .unwrap_or(msg_type::TEXT);
-            let content = item["content"]
-                .as_str()
-                .or_else(|| item["message"].as_str())
-                .or_else(|| item["title"].as_str())
-                .or_else(|| item["content"]["title"].as_str())
-                .unwrap_or_default()
-                .to_string();
+            let raw_content = item
+                .get("content")
+                .or_else(|| item.get("message"))
+                .or_else(|| item.get("title"));
+            let (mut content, mut attachment, poll, sticker_id) =
+                zalo_net::socket::parse_structured_content(
+                    mtype,
+                    raw_content,
+                    &cloud_id,
+                    &msg_id,
+                    &my_uid,
+                    "Bạn",
+                    ts,
+                );
+            if content.is_empty() {
+                if let Some(t) = item["title"].as_str().filter(|s| !s.is_empty()) {
+                    content = t.to_string();
+                }
+            }
 
-            let file_url = item["href"]
+            let top_url = item["href"]
                 .as_str()
                 .or_else(|| item["url"].as_str())
-                .or_else(|| item["content"]["href"].as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            let attachment = file_url.as_ref().map(|url| Attachment {
-                id: format!("zcloud_{msg_id}"),
-                name: if content.is_empty() {
-                    url.clone()
-                } else {
-                    content.clone()
-                },
-                mime_type: item["mimeType"]
-                    .as_str()
-                    .unwrap_or("application/octet-stream")
-                    .to_string(),
-                size_bytes: json_i64(&item["size"]).unwrap_or(0).max(0) as u64,
-                url: Some(url.clone()),
-                thumb_url: item["thumb"].as_str().map(|s| s.to_string()),
-                local_path: None,
-                width: None,
-                height: None,
-                duration_secs: None,
-                ocr_text: None,
-                transfer_progress: Some(1.0),
-            });
+            let top_thumb = item["thumb"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let top_mime = item["mimeType"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let top_size = json_i64(&item["size"]).unwrap_or(0).max(0) as u64;
 
-            if content.is_empty() && attachment.is_none() {
+            if let Some(ref mut att) = attachment {
+                if att.url.is_none() {
+                    att.url = top_url;
+                }
+                if att.thumb_url.is_none() {
+                    att.thumb_url = top_thumb;
+                }
+                if att.size_bytes == 0 && top_size > 0 {
+                    att.size_bytes = top_size;
+                }
+                if let Some(mime) = top_mime {
+                    att.mime_type = mime;
+                }
+                if att.transfer_progress.is_none() {
+                    att.transfer_progress = Some(1.0);
+                }
+            } else if let Some(url) = top_url {
+                attachment = Some(Attachment {
+                    id: format!("zcloud_{msg_id}"),
+                    name: if content.is_empty() {
+                        url.clone()
+                    } else {
+                        content.clone()
+                    },
+                    mime_type: top_mime.unwrap_or_else(|| "application/octet-stream".to_string()),
+                    size_bytes: top_size,
+                    url: Some(url),
+                    thumb_url: top_thumb,
+                    local_path: None,
+                    width: None,
+                    height: None,
+                    duration_secs: None,
+                    ocr_text: None,
+                    transfer_progress: Some(1.0),
+                });
+            }
+
+            if content.is_empty()
+                && attachment.is_none()
+                && poll.is_none()
+                && sticker_id.is_none()
+            {
                 continue;
             }
+
+            let quote = zalo_net::socket::parse_quote(item);
+            let mentions = zalo_net::socket::parse_mentions(item);
 
             let msg = Message {
                 msg_id: msg_id.clone(),
@@ -760,12 +966,12 @@ impl ZaloEngine {
                 is_starred: false,
                 is_pinned: false,
                 e2ee_status: 0,
-                quote: None,
-                mentions: vec![],
+                quote,
+                mentions,
                 reactions: vec![],
                 attachment: attachment.clone(),
-                poll: None,
-                sticker_id: None,
+                poll,
+                sticker_id,
                 ttl_secs: 0,
             };
 
@@ -783,6 +989,7 @@ impl ZaloEngine {
                 });
             }
 
+            let preview = Self::message_preview_text(&msg);
             let list = self.messages_by_conv.entry(cloud_id.clone()).or_default();
             if let Some(existing) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
                 *existing = msg;
@@ -793,8 +1000,8 @@ impl ZaloEngine {
 
             if ts >= latest_ts {
                 latest_ts = ts;
-                latest_preview = Some(if !content.is_empty() {
-                    content
+                latest_preview = Some(if !preview.is_empty() {
+                    preview
                 } else {
                     "[Tệp Cloud]".into()
                 });
@@ -1130,14 +1337,67 @@ impl ZaloEngine {
         expired.len()
     }
 
-    pub fn ingest_incoming_message(&mut self, msg: Message) -> Result<()> {
+    pub fn ingest_incoming_message(&mut self, mut msg: Message) -> Result<()> {
         let conv_id = msg.conv_id.clone();
-        let already_in_db = self
-            .storage
-            .get_message_by_id(&msg.msg_id)
-            .ok()
-            .flatten()
-            .is_some();
+        let valid_cli = !msg.cli_msg_id.is_empty() && msg.cli_msg_id != "0";
+
+        let matched_by_cli = if valid_cli {
+            self.messages_by_conv
+                .get(&conv_id)
+                .and_then(|list| list.iter().find(|m| m.cli_msg_id == msg.cli_msg_id).cloned())
+                .or_else(|| {
+                    self.storage
+                        .get_message_by_cli_msg_id(&msg.cli_msg_id)
+                        .ok()
+                        .flatten()
+                        .filter(|m| m.conv_id == conv_id)
+                })
+        } else {
+            None
+        };
+        let matched_by_id = self
+            .messages_by_conv
+            .get(&conv_id)
+            .and_then(|list| list.iter().find(|m| m.msg_id == msg.msg_id).cloned())
+            .or_else(|| self.storage.get_message_by_id(&msg.msg_id).ok().flatten());
+
+        let prev = matched_by_cli.or(matched_by_id);
+        let already_known = prev.is_some();
+        let mut old_id: Option<String> = None;
+
+        if let Some(prev_msg) = prev {
+            merge_reconciled_attachment(prev_msg.attachment.as_ref(), &mut msg.attachment);
+            msg.is_starred |= prev_msg.is_starred;
+            msg.is_pinned |= prev_msg.is_pinned;
+            if msg.reactions.is_empty() && !prev_msg.reactions.is_empty() {
+                msg.reactions = prev_msg.reactions;
+            }
+            for r in &mut msg.reactions {
+                r.msg_id = msg.msg_id.clone();
+            }
+            if prev_msg.msg_id != msg.msg_id {
+                self.storage.delete_message(&prev_msg.msg_id)?;
+                if let Some(meta) = self.conv_meta.get_mut(&conv_id) {
+                    let mut changed = false;
+                    for pid in &mut meta.pinned_msg_ids {
+                        if *pid == prev_msg.msg_id {
+                            *pid = msg.msg_id.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = self.storage.save_conversation_meta(&conv_id, meta);
+                    }
+                }
+                if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+                    if c.pinned_msg_id.as_deref() == Some(prev_msg.msg_id.as_str()) {
+                        c.pinned_msg_id = Some(msg.msg_id.clone());
+                    }
+                }
+                old_id = Some(prev_msg.msg_id);
+            }
+        }
+
         self.storage.upsert_message(&msg)?;
         let is_active = self.active_conv_id.as_deref() == Some(conv_id.as_str());
 
@@ -1157,7 +1417,7 @@ impl ZaloEngine {
                 };
                 conv.last_message_time_ms = msg.timestamp_ms;
             }
-            if !is_active && !msg.is_outgoing && !already_in_db {
+            if !is_active && !msg.is_outgoing && !already_known {
                 conv.unread_count += 1;
             }
             let _ = self.storage.upsert_conversation(conv);
@@ -1176,7 +1436,11 @@ impl ZaloEngine {
                 archived: false,
                 e2ee_enabled: msg.e2ee_status == msg_type::E2EE
                     || self.settings.e2ee_default_new_chats,
-                unread_count: if is_active || msg.is_outgoing { 0 } else { 1 },
+                unread_count: if is_active || msg.is_outgoing || already_known {
+                    0
+                } else {
+                    1
+                },
                 label_id: None,
                 last_message_preview: Self::message_preview_text(&msg),
                 last_message_sender: if msg.is_outgoing {
@@ -1198,7 +1462,7 @@ impl ZaloEngine {
             && !msg.is_outgoing
             && !is_active
             && !is_muted
-            && !already_in_db
+            && !already_known
         {
             let body = if self.settings.notification_preview {
                 msg.content.as_str()
@@ -1219,8 +1483,23 @@ impl ZaloEngine {
         }
 
         let list = self.messages_by_conv.entry(conv_id).or_default();
-        if let Some(existing) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
-            *existing = msg;
+        if let Some(first_pos) = list.iter().position(|m| {
+            m.msg_id == msg.msg_id
+                || old_id.as_deref() == Some(m.msg_id.as_str())
+                || (valid_cli && m.cli_msg_id == msg.cli_msg_id)
+        }) {
+            let keep_id = msg.msg_id.clone();
+            let keep_cli = msg.cli_msg_id.clone();
+            list[first_pos] = msg;
+            let mut idx = 0usize;
+            list.retain(|m| {
+                let keep = idx == first_pos
+                    || (m.msg_id != keep_id
+                        && old_id.as_deref() != Some(m.msg_id.as_str())
+                        && !(valid_cli && m.cli_msg_id == keep_cli));
+                idx += 1;
+                keep
+            });
         } else {
             list.push(msg);
             list.sort_by_key(|m| m.timestamp_ms);

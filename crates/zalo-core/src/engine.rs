@@ -196,6 +196,9 @@ impl ZaloEngine {
                 .ok()
                 .flatten()
                 .filter(|s| !s.trim().is_empty());
+            engine
+                .api
+                .set_send2me_id(engine.session_meta.send2me_id.clone());
             engine.restore_or_init_e2ee_identity(&saved.uid)?;
             engine.session = Some(saved);
             engine.ensure_cloud_conversation()?;
@@ -510,7 +513,7 @@ impl ZaloEngine {
 
         let msg = Message {
             msg_id: format!("msg_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: my_uid,
             sender_name: my_name,
@@ -590,7 +593,7 @@ impl ZaloEngine {
             .unwrap_or(0);
         let msg = Message {
             msg_id: format!("stk_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -720,7 +723,7 @@ impl ZaloEngine {
 
         let msg = Message {
             msg_id: format!("att_{now}_{}", rand::random::<u16>()),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: self.current_uid(),
             sender_name: self.current_display_name(),
@@ -817,7 +820,7 @@ impl ZaloEngine {
         };
         let msg = Message {
             msg_id: format!("pollmsg_{now}"),
-            cli_msg_id: format!("cli_{now}"),
+            cli_msg_id: now.to_string(),
             conv_id: conv_id.to_string(),
             from_uid: my_uid,
             sender_name: my_name,
