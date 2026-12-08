@@ -1,0 +1,116 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/zalo-protocol",
+    "crates/zalo-e2ee",
+    "crates/zalo-storage",
+    "crates/zalo-native",
+    "crates/zalo-net",
+    "crates/zalo-core",
+]
+
+[workspace.package]
+version = "26.11.12"
+edition = "2021"
+
+[workspace.dependencies]
+# Async runtime & concurrency
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+parking_lot = "0.12"
+bytes = "1"
+
+# Serialization & Error handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+urlencoding = "2"
+
+# Cryptography (Zalo wire crypto + Signal E2EE + DB AES)
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+aes-gcm = "0.10"
+cipher = "0.4"
+md-5 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+flate2 = "1"
+zstd = "0.13"
+prost = "0.13"
+
+# Networking
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "multipart", "gzip", "brotli", "deflate", "stream", "rustls-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-native-roots"] }
+
+# Storage & Cache
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+lru = "0.12"
+
+# Native Linux & Media
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+walkdir = "2"
+dirs = "5"
+notify-rust = "4"
+arboard = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+# Native Linux GUI (CPUI: CPU-rendered, zero GPU bloat, ultra-low memory, Wayland + X11 + native IME)
+cpui = { version = "0.1.4", features = ["png", "jpeg", "webp"] }
+
+# Internal workspace crates
+zalo-protocol = { path = "crates/zalo-protocol" }
+zalo-e2ee = { path = "crates/zalo-e2ee" }
+zalo-storage = { path = "crates/zalo-storage" }
+zalo-native = { path = "crates/zalo-native" }
+zalo-net = { path = "crates/zalo-net" }
+zalo-core = { path = "crates/zalo-core" }
+
+[package]
+name = "zalo-rust"
+version.workspace = true
+edition.workspace = true
+description = "High-performance native Linux rewrite of Zalo PC 26.11.12 in pure Rust"
+
+[[bin]]
+name = "zalo-rust"
+path = "src/main.rs"
+
+[dependencies]
+zalo-protocol.workspace = true
+zalo-e2ee.workspace = true
+zalo-storage.workspace = true
+zalo-native.workspace = true
+zalo-net.workspace = true
+zalo-core.workspace = true
+
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+base64.workspace = true
+image.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+cpui.workspace = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

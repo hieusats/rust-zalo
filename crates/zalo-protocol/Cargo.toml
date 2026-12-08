@@ -1,0 +1,21 @@
+[package]
+name = "zalo-protocol"
+version.workspace = true
+edition.workspace = true
+description = "Zalo PC 26.11.12 protocol constants, 454-endpoint registry, wire cryptography, and domain models"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+aes = { workspace = true }
+cbc.workspace = true
+aes-gcm.workspace = true
+cipher.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+flate2.workspace = true
+urlencoding.workspace = true

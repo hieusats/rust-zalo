@@ -1,0 +1,19 @@
+[package]
+name = "zalo-e2ee"
+version.workspace = true
+edition.workspace = true
+description = "Pure Rust Signal Protocol E2EE implementation matching Zalo MessageProtocol.proto"
+
+[dependencies]
+serde.workspace = true
+anyhow.workspace = true
+prost.workspace = true
+aes.workspace = true
+cbc.workspace = true
+cipher.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true

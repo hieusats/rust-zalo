@@ -1,0 +1,23 @@
+[package]
+name = "zalo-net"
+version.workspace = true
+edition.workspace = true
+description = "Zalo PC HTTP API client (with cookie jar, AES encryption, signing, chunked upload) and realtime WebSocket engine"
+
+[dependencies]
+zalo-protocol.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+base64.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+rand.workspace = true
