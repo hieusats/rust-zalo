@@ -291,3 +291,52 @@ impl DoodleState {
         Ok(path)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "zalo_rust_doodle_{label}_{}_{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_repro_doodle_single_point_stroke_rasterizes_visible_dot() {
+        let dir = TempDirGuard::new("single_point");
+        let mut state = DoodleState::default();
+        state.dark_bg = false;
+        state.strokes.push((
+            Some(Color::hex(0xEF4444)),
+            8.0,
+            vec![(40.0, 40.0)],
+        ));
+
+        let png_path = state.rasterize_to_png(80, 80, &dir.0).unwrap();
+        let bytes = std::fs::read(&png_path).unwrap();
+        let dec = zalo_native::zimage::decode_bytes_rgba(&bytes).unwrap();
+        assert_eq!((dec.width, dec.height), (80, 80));
+
+        let idx = ((40 * 80 + 40) * 4) as usize;
+        let (r, g, b) = (dec.rgba[idx], dec.rgba[idx + 1], dec.rgba[idx + 2]);
+        assert!(
+            r > 200 && g < 100 && b < 100,
+            "expected red dot pixel at (40,40) for 1-point stroke, got rgb=({r},{g},{b})"
+        );
+    }
+}

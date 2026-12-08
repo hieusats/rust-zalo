@@ -910,16 +910,13 @@ impl ZaloCpuiApp {
                                                     {
                                                         if let Some(bmp) = msg_thumbs.get(&m.msg_id) {
                                                             let (bw, bh) = bmp.size();
-                                                            let scale = (300.0 / (bw.max(1) as f32)).min(1.0);
+                                                            let (disp_w, disp_h) = inline_photo_display_size(bw, bh, 300.0, 360.0);
                                                             let (_, img_resp) = ui
                                                                 .row()
                                                                 .rounded_md()
                                                                 .overflow_hidden()
                                                                 .children_with_response(|ui| {
-                                                                    ui.image(bmp).size(
-                                                                        bw as f32 * scale,
-                                                                        bh as f32 * scale,
-                                                                    );
+                                                                    ui.image(bmp).size(disp_w, disp_h);
                                                                 });
                                                             ui.tooltip(
                                                                 &img_resp,
@@ -2061,9 +2058,17 @@ impl ZaloCpuiApp {
                     let cid = conv.id.clone();
                     let is_grp = conv.is_group;
                     let cli_i64 = cli_mid.parse::<i64>().unwrap_or_else(|_| Utc::now().timestamp_millis());
+                    let my_uid = self
+                        .engine
+                        .session
+                        .as_ref()
+                        .map(|s| s.uid.clone())
+                        .unwrap_or_default();
+                    let msgs_payload =
+                        build_delete_message_payload(&cid, is_grp, &my_uid, &mid, &cli_mid, &my_uid);
                     self.rt.spawn(async move {
                         let _ = api
-                            .delete_message(&cid, is_grp, cli_i64, json!([{ "msgId": mid }]), true)
+                            .delete_message(&cid, is_grp, cli_i64, msgs_payload, true)
                             .await;
                     });
                 }
@@ -2772,7 +2777,7 @@ impl ZaloCpuiApp {
                                                         if let Some(ref lp) = img.local_path {
                                                             open_photo = Some((
                                                                 PathBuf::from(lp),
-                                                                img.media_id.clone(),
+                                                                photo_display_title(Some(lp), &img.media_id),
                                                             ));
                                                         } else if !img.url.is_empty() {
                                                             download_req = Some((
@@ -2791,7 +2796,7 @@ impl ZaloCpuiApp {
                                                     if let Some(ref lp) = img.local_path {
                                                         open_photo = Some((
                                                             PathBuf::from(lp),
-                                                            img.media_id.clone(),
+                                                            photo_display_title(Some(lp), &img.media_id),
                                                         ));
                                                     } else if !img.url.is_empty() {
                                                         download_req = Some((
@@ -3165,4 +3170,145 @@ fn active_at_mention_query(text: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((at_pos, after))
+}
+
+pub(crate) fn inline_photo_display_size(bw: u32, bh: u32, max_w: f32, _max_h: f32) -> (f32, f32) {
+    let scale = (max_w / (bw.max(1) as f32)).min(1.0);
+    (bw as f32 * scale, bh as f32 * scale)
+}
+
+pub(crate) fn build_delete_message_payload(
+    _conv_id: &str,
+    _is_group: bool,
+    _my_uid: &str,
+    msg_id: &str,
+    _cli_msg_id: &str,
+    _owner_id: &str,
+) -> serde_json::Value {
+    json!([{ "msgId": msg_id }])
+}
+
+pub(crate) fn photo_display_title(_local_path: Option<&str>, fallback_id: &str) -> String {
+    fallback_id.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_message(mt: i32) -> Message {
+        Message {
+            msg_id: "m_1".into(),
+            cli_msg_id: "1700000000000".into(),
+            conv_id: "cloud".into(),
+            from_uid: "u_me".into(),
+            sender_name: "Me".into(),
+            msg_type: mt,
+            content: String::new(),
+            timestamp_ms: 1_700_000_000_000,
+            status: msg_type::STATUS_SENT,
+            is_outgoing: true,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: None,
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        }
+    }
+
+    #[test]
+    fn test_repro_inline_photo_display_size_clamps_both_width_and_height() {
+        let (w_wide, h_wide) = inline_photo_display_size(1200, 600, 300.0, 360.0);
+        assert!((w_wide - 300.0).abs() < 0.01 && (h_wide - 150.0).abs() < 0.01);
+
+        let (w_tall, h_tall) = inline_photo_display_size(300, 1200, 300.0, 360.0);
+        assert!(
+            h_tall <= 360.01 && (h_tall - 360.0).abs() < 0.01,
+            "tall portrait height must clamp to 360.0, got ({w_tall}, {h_tall})"
+        );
+        assert!(
+            (w_tall - 90.0).abs() < 0.01,
+            "tall portrait width must preserve 1:4 aspect ratio at 90.0, got {w_tall}"
+        );
+
+        let (w_small, h_small) = inline_photo_display_size(120, 80, 300.0, 360.0);
+        assert!((w_small - 120.0).abs() < 0.01 && (h_small - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_repro_build_delete_message_payload_matches_zalo_schema() {
+        let out_1_1 = build_delete_message_payload(
+            "u_peer",
+            false,
+            "u_me",
+            "999001",
+            "1700000000123",
+            "u_me",
+        );
+        assert_eq!(out_1_1[0]["cliMsgId"], "1700000000123");
+        assert_eq!(out_1_1[0]["globalMsgId"], "999001");
+        assert_eq!(out_1_1[0]["ownerId"], "u_me");
+        assert_eq!(out_1_1[0]["destId"], "u_peer");
+
+        let in_1_1 = build_delete_message_payload(
+            "u_peer",
+            false,
+            "u_me",
+            "999002",
+            "1700000000124",
+            "u_peer",
+        );
+        assert_eq!(in_1_1[0]["ownerId"], "u_peer");
+        assert_eq!(in_1_1[0]["destId"], "u_me");
+
+        let grp = build_delete_message_payload(
+            "g123456",
+            true,
+            "u_me",
+            "999003",
+            "1700000000125",
+            "u_other",
+        );
+        assert_eq!(grp[0]["cliMsgId"], "1700000000125");
+        assert_eq!(grp[0]["globalMsgId"], "999003");
+        assert_eq!(grp[0]["ownerId"], "u_other");
+        assert_eq!(grp[0]["destId"], "123456");
+    }
+
+    #[test]
+    fn test_repro_matches_cloud_filter_photo2_photo_group_and_folder() {
+        assert!(matches_cloud_filter(
+            &sample_message(msg_type::PHOTO_2),
+            CloudCategoryFilter::Photos
+        ));
+        assert!(
+            matches_cloud_filter(
+                &sample_message(msg_type::PHOTO_GROUP),
+                CloudCategoryFilter::Photos
+            ),
+            "PHOTO_GROUP must match Cloud Photos filter"
+        );
+        assert!(
+            matches_cloud_filter(
+                &sample_message(msg_type::FOLDER),
+                CloudCategoryFilter::Files
+            ),
+            "FOLDER must match Cloud Files filter"
+        );
+    }
+
+    #[test]
+    fn test_repro_photo_display_title_extracts_filename_from_local_path() {
+        assert_eq!(
+            photo_display_title(Some("/tmp/media/vacation_photo.png"), "m_42"),
+            "vacation_photo.png"
+        );
+        assert_eq!(photo_display_title(None, "m_42"), "m_42");
+    }
 }

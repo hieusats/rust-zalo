@@ -481,8 +481,8 @@ impl ZaloCpuiApp {
             .conversations
             .iter()
             .find(|c| c.id == conv_id)
-            .map(|c| (c.unread_count, c.is_group))
-            .unwrap_or((0, false));
+            .map(|c| (c.unread_count, c.is_group, c.is_cloud))
+            .unwrap_or((0, false, false));
 
         if self.engine.select_conversation(conv_id).is_ok() {
             self.composer_text = self
@@ -505,21 +505,25 @@ impl ZaloCpuiApp {
                 if let Some(last_msg) = self.engine.active_messages().last().cloned() {
                     let api = self.engine.api.clone();
                     let is_group = prev_unread.1;
+                    let is_cloud = prev_unread.2;
                     let target_id = self
                         .engine
                         .active_conv_id
                         .clone()
                         .unwrap_or_else(|| conv_id.to_string());
-                    let msg_infos = json!({
-                        "data": [{
-                            "cMsgId": last_msg.cli_msg_id,
-                            "gMsgId": last_msg.msg_id,
-                            "idTo": target_id,
-                        }]
-                    });
-                    self.rt.spawn(async move {
-                        let _ = api.send_seen_v2(is_group, msg_infos).await;
-                    });
+                    let my_uid = self
+                        .engine
+                        .session
+                        .as_ref()
+                        .map(|s| s.uid.clone())
+                        .unwrap_or_default();
+                    if let Some(msg_infos) =
+                        build_seen_v2_payload(&target_id, is_group, is_cloud, &my_uid, &last_msg)
+                    {
+                        self.rt.spawn(async move {
+                            let _ = api.send_seen_v2(is_group, msg_infos).await;
+                        });
+                    }
                 }
             }
         }
@@ -4055,5 +4059,138 @@ impl ZaloCpuiApp {
                 self.modals.open_hidden_pin(ui, HiddenPinMode::UnlockHidden);
             }
         }
+    }
+}
+
+pub(crate) fn build_seen_v2_payload(
+    conv_id: &str,
+    _is_group: bool,
+    _is_cloud: bool,
+    _my_uid: &str,
+    last_msg: &Message,
+) -> Option<Value> {
+    Some(json!({
+        "data": [{
+            "cMsgId": last_msg.cli_msg_id,
+            "gMsgId": last_msg.msg_id,
+            "idTo": conv_id,
+        }]
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "zalo_rust_app_{label}_{}_{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_repro_initial_cloud_tab_selects_cloud_conversation() {
+        let dir = TempDirGuard::new("tab_cloud");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        engine.enter_demo_workspace().unwrap();
+        let expected_cloud_id = engine.cloud_conversation_id();
+        assert_ne!(
+            engine.active_conv_id.as_deref(),
+            Some(expected_cloud_id.as_str()),
+            "demo workspace starts on first chat, not Cloud"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Cloud,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            app.engine.active_conv_id.as_deref(),
+            Some(expected_cloud_id.as_str()),
+            "--tab cloud must select Cloud conversation at startup"
+        );
+    }
+
+    #[test]
+    fn test_repro_build_seen_v2_payload_uses_msginfos_and_skips_cloud() {
+        let msg = Message {
+            msg_id: "888001".into(),
+            cli_msg_id: "1700000000555".into(),
+            conv_id: "u_peer".into(),
+            from_uid: "u_peer".into(),
+            sender_name: "Peer".into(),
+            msg_type: msg_type::TEXT,
+            content: "hello".into(),
+            timestamp_ms: 1_700_000_000_555,
+            status: msg_type::STATUS_DELIVERED,
+            is_outgoing: false,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: None,
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        };
+
+        assert!(
+            build_seen_v2_payload("s2m_1", false, true, "u_me", &msg).is_none(),
+            "send_seen_v2 must skip Cloud conversations"
+        );
+
+        let one_to_one = build_seen_v2_payload("u_peer", false, false, "u_me", &msg)
+            .expect("1:1 seen payload");
+        let infos_str = one_to_one["msgInfos"]
+            .as_str()
+            .expect("1:1 payload must contain JSON string msgInfos");
+        let inner: Value = serde_json::from_str(infos_str).unwrap();
+        assert_eq!(inner["senderId"], "u_peer");
+        assert_eq!(inner["data"][0]["cmi"], "1700000000555");
+        assert_eq!(inner["data"][0]["gmi"], "888001");
+        assert_eq!(inner["data"][0]["si"], "u_peer");
+        assert_eq!(inner["data"][0]["di"], "u_me");
+        assert_eq!(inner["data"][0]["mt"], "1");
+        assert_eq!(inner["data"][0]["st"], 0);
+        assert_eq!(inner["data"][0]["at"], 0);
+        assert_eq!(inner["data"][0]["cmd"], 0);
+        assert_eq!(inner["data"][0]["ts"], 1_700_000_000_555_i64);
+
+        let group = build_seen_v2_payload("g777888", true, false, "u_me", &msg)
+            .expect("group seen payload");
+        let g_str = group["msgInfos"]
+            .as_str()
+            .expect("group payload must contain JSON string msgInfos");
+        let g_inner: Value = serde_json::from_str(g_str).unwrap();
+        assert_eq!(g_inner["grid"], "777888");
+        assert_eq!(g_inner["data"][0]["di"], "777888");
     }
 }
