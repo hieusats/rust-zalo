@@ -5117,7 +5117,7 @@ name = "zalo-core"
 version = "26.11.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dirs",
  "parking_lot 0.13.0",
@@ -5140,7 +5140,7 @@ version = "26.11.12"
 dependencies = [
  "aes",
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cbc",
  "cipher",
  "curve25519-dalek",
@@ -5160,7 +5160,7 @@ version = "26.11.12"
 dependencies = [
  "anyhow",
  "arboard",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dirs",
  "flate2",
@@ -5183,7 +5183,7 @@ name = "zalo-net"
 version = "26.11.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "futures-util",
@@ -5207,7 +5207,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cbc",
  "cipher",
  "flate2",
@@ -5227,7 +5227,7 @@ name = "zalo-rust"
 version = "26.11.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "cpui",
@@ -5251,7 +5251,7 @@ name = "zalo-storage"
 version = "26.11.12"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hex",
  "lru",
