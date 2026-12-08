@@ -39,6 +39,7 @@ use crate::theme::{
 };
 
 const THUMB_CACHE_MAX: usize = 128;
+pub(crate) const AVATAR_CACHE_MAX: usize = THUMB_CACHE_MAX;
 const IMAGE_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 pub(crate) const CLOUD_MAX_MSG_ID: &str = "9223372036854775808";
 
@@ -4212,6 +4213,59 @@ pub(crate) fn apply_initial_tab_selection(engine: &mut ZaloEngine, tab: NavTab) 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetrySendKind {
+    Text,
+    Photo,
+    File,
+    Voice,
+    Gif,
+    Sticker,
+}
+
+pub(crate) fn classify_retry_kind(_msg: &Message) -> RetrySendKind {
+    RetrySendKind::Text
+}
+
+pub(crate) fn parse_api_error_code(v: &Value) -> i64 {
+    v["error_code"].as_i64().unwrap_or(0)
+}
+
+pub(crate) fn avatar_disk_cache_path(_data_dir: &Path, _url: &str) -> PathBuf {
+    PathBuf::new()
+}
+
+pub(crate) fn select_visible_sidebar_conversations(
+    convs: &[Conversation],
+    conv_meta: &HashMap<String, ConversationMeta>,
+    filter: ConversationFilter,
+    hidden_unlocked: bool,
+    _stub_limit: usize,
+) -> (Vec<Conversation>, usize) {
+    let visible = convs
+        .iter()
+        .filter(|c| {
+            let meta = conv_meta.get(&c.id).cloned().unwrap_or_default();
+            match filter {
+                ConversationFilter::All => !c.archived && !meta.hidden,
+                ConversationFilter::Focused => !c.archived && !meta.hidden && !meta.is_other_tab,
+                ConversationFilter::Other => !c.archived && !meta.hidden && meta.is_other_tab,
+                ConversationFilter::Unread => {
+                    !meta.hidden && (c.unread_count > 0 || meta.unread_marked)
+                }
+                ConversationFilter::Groups => !meta.hidden && c.is_group,
+                ConversationFilter::Archived => !meta.hidden && c.archived,
+                ConversationFilter::Hidden => hidden_unlocked && meta.hidden,
+                ConversationFilter::Label(lid) => {
+                    !meta.hidden && (c.label_id == Some(lid) || meta.label_ids.contains(&lid))
+                }
+            }
+        })
+        .cloned()
+        .collect();
+    (visible, 0)
+}
+
 pub(crate) fn emit_live_send_result(
     tx: &mpsc::UnboundedSender<AsyncEvent>,
     conv_id: String,
@@ -4219,7 +4273,7 @@ pub(crate) fn emit_live_send_result(
     res: anyhow::Result<Value>,
 ) {
     match res {
-        Ok(v) if v["error_code"].as_i64().unwrap_or(0) == 0 => {
+        Ok(v) if parse_api_error_code(&v) == 0 => {
             let srv_id = v["data"]["msgId"]
                 .as_str()
                 .map(|s| s.to_string())
@@ -4505,5 +4559,210 @@ mod tests {
         let g_inner: Value = serde_json::from_str(g_str).unwrap();
         assert_eq!(g_inner["grid"], "777888");
         assert_eq!(g_inner["data"][0]["di"], "777888");
+    }
+
+    #[test]
+    fn test_repro_parse_api_error_code_and_emit_live_send_result_failures() {
+        assert_eq!(parse_api_error_code(&json!({ "error_code": 0 })), 0);
+        assert_eq!(parse_api_error_code(&json!({ "error_code": "0" })), 0);
+        assert_eq!(parse_api_error_code(&json!({ "error_code": "215" })), 215);
+        assert_eq!(parse_api_error_code(&json!({ "data": {} })), -1);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        emit_live_send_result(
+            &tx,
+            "u_1".into(),
+            "m_str".into(),
+            Ok(json!({ "error_code": "215", "error_message": "Rate limited" })),
+        );
+        match rx.try_recv() {
+            Ok(AsyncEvent::MessageSendFailed { conv_id, msg_id, reason }) => {
+                assert_eq!(conv_id, "u_1");
+                assert_eq!(msg_id, "m_str");
+                assert!(
+                    reason.contains("error_code=215"),
+                    "expected error_code=215 in reason, got: {reason}"
+                );
+            }
+            _ => panic!("string error_code \"215\" must emit MessageSendFailed"),
+        }
+
+        emit_live_send_result(
+            &tx,
+            "u_1".into(),
+            "m_missing".into(),
+            Ok(json!({ "data": { "msgId": "999" } })),
+        );
+        match rx.try_recv() {
+            Ok(AsyncEvent::MessageSendFailed { msg_id, reason, .. }) => {
+                assert_eq!(msg_id, "m_missing");
+                assert!(
+                    reason.contains("error_code=-1"),
+                    "expected error_code=-1 in reason, got: {reason}"
+                );
+            }
+            _ => panic!("missing error_code must emit MessageSendFailed"),
+        }
+
+        emit_live_send_result(
+            &tx,
+            "u_1".into(),
+            "m_num".into(),
+            Ok(json!({ "error_code": 500, "error_message": "Server busy" })),
+        );
+        match rx.try_recv() {
+            Ok(AsyncEvent::MessageSendFailed { reason, .. }) => {
+                assert!(
+                    reason.contains("error_code=500"),
+                    "expected error_code=500 in reason, got: {reason}"
+                );
+            }
+            _ => panic!("numeric non-zero error_code must emit MessageSendFailed"),
+        }
+    }
+
+    #[test]
+    fn test_repro_classify_retry_kind_routes_non_text_messages() {
+        let make_msg = |mtype: i32| Message {
+            msg_id: "m1".into(),
+            cli_msg_id: "1".into(),
+            conv_id: "u1".into(),
+            from_uid: "u_me".into(),
+            sender_name: "Me".into(),
+            msg_type: mtype,
+            content: String::new(),
+            timestamp_ms: 1,
+            status: msg_type::STATUS_FAIL,
+            is_outgoing: true,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: None,
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        };
+
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::PHOTO)), RetrySendKind::Photo);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::DOODLE)), RetrySendKind::Photo);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::PHOTO_2)), RetrySendKind::Photo);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::FILE)), RetrySendKind::File);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::VOICE)), RetrySendKind::Voice);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::GIF)), RetrySendKind::Gif);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::STICKER)), RetrySendKind::Sticker);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::STICKER_2)), RetrySendKind::Sticker);
+        assert_eq!(classify_retry_kind(&make_msg(msg_type::TEXT)), RetrySendKind::Text);
+    }
+
+    #[test]
+    fn test_repro_select_visible_sidebar_conversations_keeps_active_and_bounds_stubs() {
+        let make_conv = |id: &str, pinned: bool, is_cloud: bool, ts: i64, preview: &str, unread: u32, draft: &str| {
+            Conversation {
+                id: id.into(),
+                title: id.into(),
+                avatar_url: String::new(),
+                is_group: false,
+                is_cloud,
+                is_online: false,
+                pinned,
+                muted: false,
+                archived: false,
+                e2ee_enabled: false,
+                unread_count: unread,
+                label_id: None,
+                last_message_preview: preview.into(),
+                last_message_sender: String::new(),
+                last_message_time_ms: ts,
+                pinned_msg_id: None,
+                typing_users: vec![],
+                draft_text: draft.into(),
+                auto_delete_ttl_secs: 0,
+            }
+        };
+
+        let mut convs = Vec::new();
+        for i in 0..30 {
+            convs.push(make_conv(&format!("stub_early_{i:02}"), false, false, 0, "", 0, ""));
+        }
+        convs.push(make_conv("cloud", false, true, 0, "", 0, ""));
+        convs.push(make_conv("pinned", true, false, 0, "", 0, ""));
+        convs.push(make_conv("unread", false, false, 0, "", 2, ""));
+        convs.push(make_conv("draft", false, false, 0, "", 0, "hello draft"));
+        for i in 0..46 {
+            convs.push(make_conv(
+                &format!("active_{i:02}"),
+                false,
+                false,
+                1_700_000_000_000 + i,
+                "hi",
+                0,
+                "",
+            ));
+        }
+        for i in 30..120 {
+            convs.push(make_conv(&format!("stub_late_{i:03}"), false, false, 0, "", 0, ""));
+        }
+
+        let (visible, hidden_stubs) = select_visible_sidebar_conversations(
+            &convs,
+            &HashMap::new(),
+            ConversationFilter::All,
+            false,
+            40,
+        );
+        assert_eq!(hidden_stubs, 80, "120 stubs with cap 40 must hide 80 stubs");
+        assert_eq!(visible.len(), 90, "50 active + 40 stubs must be visible");
+        assert!(
+            visible.iter().take(50).all(|c| {
+                c.is_cloud
+                    || c.pinned
+                    || c.last_message_time_ms > 0
+                    || !c.last_message_preview.is_empty()
+                    || !c.draft_text.trim().is_empty()
+                    || c.unread_count > 0
+            }),
+            "all 50 active conversations must appear before zero-activity stubs"
+        );
+    }
+
+    #[test]
+    fn test_repro_avatar_cache_capacity_and_deterministic_disk_path() {
+        assert!(
+            AVATAR_CACHE_MAX >= 512,
+            "AVATAR_CACHE_MAX must be >= 512 to prevent sidebar/contacts avatar churn, got {AVATAR_CACHE_MAX}"
+        );
+
+        let mut cache = LruBitmapCache::new(AVATAR_CACHE_MAX);
+        for i in 0..512 {
+            let bmp = Bitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap();
+            cache.insert(format!("https://ava.example/{i}.jpg"), bmp);
+        }
+        assert!(
+            cache.get("https://ava.example/0.jpg").is_some(),
+            "avatar cache must retain at least 512 avatars without eviction"
+        );
+
+        let base = Path::new("/tmp/zalo-cache-test");
+        let url_a = "https://s120-ava-talk.zadn.vn/avatar_a.jpg";
+        let url_b = "https://s120-ava-talk.zadn.vn/avatar_b.jpg";
+        let path_a1 = avatar_disk_cache_path(base, url_a);
+        let path_a2 = avatar_disk_cache_path(base, "  https://s120-ava-talk.zadn.vn/avatar_a.jpg  ");
+        let path_b = avatar_disk_cache_path(base, url_b);
+        assert_eq!(path_a1, path_a2, "avatar disk path must be deterministic and trim whitespace");
+        assert_ne!(path_a1, path_b, "distinct avatar URLs must map to distinct cache files");
+        assert!(
+            path_a1.starts_with(base.join("cache").join("avatars")),
+            "avatar disk path must live under data_dir/cache/avatars, got {}",
+            path_a1.display()
+        );
+        let fname = path_a1.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        assert!(
+            fname.len() == 36 && fname.ends_with(".bin"),
+            "avatar cache filename must be <32-hex>.bin, got {fname}"
+        );
     }
 }

@@ -194,7 +194,7 @@ impl ZaloCpuiApp {
                                                         .muted();
                                                 }
                                             });
-                                            ui.text(format_args!("{} • {}", f.phone, f.status_text))
+                                            ui.text(format_contact_subtitle(&f.phone, &f.status_text))
                                                 .text_sm()
                                                 .muted();
                                         });
@@ -282,11 +282,10 @@ impl ZaloCpuiApp {
                                         );
                                         ui.column().w_fill().gap(2).children(|ui| {
                                             ui.text(&g.name).font_semibold();
-                                            ui.text(format_args!(
-                                                "{} {} • {}",
+                                            ui.text(format_group_subtitle(
                                                 g.member_count.max(g.members.len()),
                                                 self.engine.i18n.t(lang, "MEMBERS"),
-                                                g.description
+                                                &g.description,
                                             ))
                                             .text_sm()
                                             .muted();
@@ -1054,5 +1053,41 @@ impl ZaloCpuiApp {
                 });
             }
         }
+    }
+}
+
+pub(crate) fn format_contact_subtitle(phone: &str, status: &str) -> String {
+    format!("{phone} • {status}")
+}
+
+pub(crate) fn format_group_subtitle(
+    member_count: usize,
+    members_label: &str,
+    description: &str,
+) -> String {
+    format!("{member_count} {members_label} • {description}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_repro_contact_and_group_subtitles_omit_stray_bullet() {
+        assert_eq!(format_contact_subtitle("", ""), "");
+        assert_eq!(format_contact_subtitle("0901234567", ""), "0901234567");
+        assert_eq!(format_contact_subtitle("", "Đang bận"), "Đang bận");
+        assert_eq!(
+            format_contact_subtitle("0901234567", "Đang bận"),
+            "0901234567 • Đang bận"
+        );
+        assert_eq!(
+            format_group_subtitle(12, "thành viên", ""),
+            "12 thành viên"
+        );
+        assert_eq!(
+            format_group_subtitle(12, "thành viên", "Nhóm kỹ thuật"),
+            "12 thành viên • Nhóm kỹ thuật"
+        );
     }
 }
