@@ -14,7 +14,7 @@ use cpui::{
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -87,6 +87,17 @@ impl LruBitmapCache {
             }
         }
         self.map.insert(key, (bmp, self.tick));
+    }
+
+    pub(crate) fn insert_with_rgba(
+        &mut self,
+        key: String,
+        bmp: Bitmap,
+        _rgba: Arc<[u8]>,
+        _w: u32,
+        _h: u32,
+    ) {
+        self.insert(key, bmp);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -509,6 +520,18 @@ impl ZaloCpuiApp {
             auto_exit_ms,
             launch_instant: Instant::now(),
         }
+    }
+
+    pub(crate) fn set_conv_filter(&mut self, filter: ConversationFilter) {
+        self.conv_filter = filter;
+    }
+
+    pub(crate) fn group_visibility_for(&self, _conv_id: &str) -> i32 {
+        0
+    }
+
+    pub(crate) fn build_group_composite_avatar(&mut self, _group_id: &str) -> Option<Bitmap> {
+        None
     }
 
     pub(crate) fn is_live_session(&self) -> bool {
@@ -5156,6 +5179,114 @@ pub(crate) fn select_visible_sidebar_conversations(
     (active, hidden_stub_count)
 }
 
+pub(crate) fn first_non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for &key in keys {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            return (!s.trim().is_empty()).then_some(s.trim());
+        }
+    }
+    None
+}
+
+pub(crate) fn format_pinned_conv_wire_id(conv_id: &str, _is_group: bool) -> String {
+    conv_id.to_string()
+}
+
+pub(crate) fn normalize_remote_media_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn image_retry_delay(_failures: u8) -> Option<Duration> {
+    Some(IMAGE_RETRY_COOLDOWN)
+}
+
+pub(crate) fn should_skip_failed_image(
+    failed_images: &HashMap<String, (Instant, u8)>,
+    key: &str,
+    now: Instant,
+) -> bool {
+    failed_images
+        .get(key)
+        .is_some_and(|&(failed_at, _)| now.saturating_duration_since(failed_at) < IMAGE_RETRY_COOLDOWN)
+}
+
+pub(crate) fn claim_coalesced_wake(_pending: &AtomicBool) -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncToastKind {
+    Success,
+    Warning,
+    Error,
+}
+
+pub(crate) fn format_live_sync_loaded_toast(
+    _friends_ok: bool,
+    _groups_ok: bool,
+    fc: usize,
+    gc: usize,
+    lang: Language,
+) -> Option<(String, SyncToastKind)> {
+    Some((
+        format!(
+            "{} {fc} {} & {gc} {}!",
+            bi(lang, "Đã đồng bộ", "Synced"),
+            bi(lang, "bạn bè", "friends"),
+            bi(lang, "nhóm", "groups")
+        ),
+        SyncToastKind::Success,
+    ))
+}
+
+pub(crate) fn format_sync_completed_toast(
+    _succeeded: usize,
+    _failed: usize,
+    _manual: bool,
+    _summary: &str,
+    _lang: Language,
+) -> Option<(String, SyncToastKind)> {
+    None
+}
+
+pub(crate) fn build_preload_thread_msg_ids(
+    conversations: &[Conversation],
+    _db_latest: &[(String, String)],
+    mem_msgs: &HashMap<String, Vec<Message>>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for c in conversations {
+        if c.is_cloud {
+            continue;
+        }
+        if let Some(latest_id) = mem_msgs.get(&c.id).and_then(|msgs| {
+            msgs.iter()
+                .rev()
+                .find(|m| !m.msg_id.is_empty() && m.msg_id.chars().all(|ch| ch.is_ascii_digit()))
+                .map(|m| m.msg_id.clone())
+        }) {
+            let key = if c.is_group {
+                format!("{}_1", c.id.trim_start_matches(limits::GROUPID_PREFIX))
+            } else {
+                format!("{}_0", c.id)
+            };
+            out.insert(key, latest_id);
+        }
+    }
+    out
+}
+
+pub(crate) fn group_needs_hydration(g: &Group) -> bool {
+    g.name.trim().is_empty()
+        || g.name.starts_with("Nhóm Zalo #")
+        || g.name.starts_with("Group ")
+}
+
 pub(crate) fn build_stale_group_ver_batches(
     server_grid_ver_map: &HashMap<String, i64>,
     local_groups: &HashMap<String, (i64, bool)>,
@@ -5929,5 +6060,452 @@ mod tests {
         let g200 = split.iter().find(|(g, _)| g == "200").unwrap();
         assert!(g200.1["data"]["profiles"].get("u3").is_some());
         assert!(g200.1["data"]["profiles"].get("u1").is_none());
+    }
+
+    #[test]
+    fn test_repro_collect_group_mem_ver_tokens_emits_zero_ver_and_prioritizes_per_group_fairness() {
+        let group_a: Vec<String> = (0..20).map(|i| format!("a{i}_{}", i + 5)).collect();
+        let group_b: Vec<String> = (0..5).map(|i| format!("b{i}_{}", i + 7)).collect();
+        let details = json!({
+            "data": {
+                "gridInfoMap": {
+                    "100": { "memVerList": group_a },
+                    "200": { "memVerList": group_b }
+                }
+            }
+        });
+        let mut seen = HashSet::new();
+        let mut tokens = Vec::new();
+        let mut uid_to_groups = HashMap::new();
+        collect_group_mem_ver_tokens(&details, 10, &mut seen, &mut tokens, &mut uid_to_groups);
+
+        assert_eq!(tokens.len(), 10);
+        assert!(
+            tokens.iter().all(|t| t.ends_with("_0")),
+            "all member profile tokens must request version 0, got: {tokens:?}"
+        );
+        for i in 0..4 {
+            let expected = format!("b{i}_0");
+            assert!(
+                tokens.contains(&expected),
+                "group 200 top-4 member {expected} must be prioritized fairly, got: {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_repro_stale_group_batches_hydrates_placeholder_empty_and_uid_only_members() {
+        let make_group = |id: &str, name: &str, members: Vec<GroupMember>| Group {
+            group_id: id.into(),
+            name: name.into(),
+            avatar_url: String::new(),
+            description: String::new(),
+            creator_id: String::new(),
+            member_count: members.len(),
+            members,
+            invite_link: None,
+            version: 10,
+            visibility: 0,
+            is_e2ee: false,
+        };
+
+        let empty_mems = make_group("g100", "Real Team", vec![]);
+        let uid_only_mems = make_group(
+            "g200",
+            "Nhóm (2 thành viên)",
+            vec![
+                GroupMember {
+                    user_id: "111222".into(),
+                    display_name: "111222".into(),
+                    avatar_url: String::new(),
+                    is_admin: false,
+                    is_creator: false,
+                    is_online: false,
+                },
+                GroupMember {
+                    user_id: "333444".into(),
+                    display_name: "333444".into(),
+                    avatar_url: String::new(),
+                    is_admin: false,
+                    is_creator: false,
+                    is_online: false,
+                },
+            ],
+        );
+        let hydrated = make_group(
+            "g300",
+            "Rust Team",
+            vec![GroupMember {
+                user_id: "555666".into(),
+                display_name: "Minh Anh".into(),
+                avatar_url: String::new(),
+                is_admin: true,
+                is_creator: true,
+                is_online: false,
+            }],
+        );
+
+        assert!(group_needs_hydration(&empty_mems));
+        assert!(group_needs_hydration(&uid_only_mems));
+        assert!(!group_needs_hydration(&hydrated));
+    }
+
+    #[test]
+    fn test_repro_first_non_empty_str_and_empty_string_shadowing_in_friend_requests_and_send() {
+        let sample = json!({
+            "displayName": "",
+            "zaloName": "Trần Bình",
+            "avatar": "   ",
+            "avt": "https://ava.example/binh.jpg"
+        });
+        assert_eq!(
+            first_non_empty_str(&sample, &["displayName", "zaloName"]),
+            Some("Trần Bình")
+        );
+        assert_eq!(
+            first_non_empty_str(&sample, &["avatar", "avt"]),
+            Some("https://ava.example/binh.jpg")
+        );
+
+        let dir = TempDirGuard::new("freq_shadow");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+        app.ingest_friend_requests_value(
+            &json!({
+                "data": {
+                    "recommItems": [{
+                        "recommType": 2,
+                        "dataInfo": {
+                            "userId": "u_binh",
+                            "displayName": "",
+                            "zaloName": "Trần Bình",
+                            "avatar": "",
+                            "avt": "https://ava.example/binh.jpg",
+                            "fReqMessage": "",
+                            "message": "Chào bạn"
+                        }
+                    }]
+                }
+            }),
+            true,
+        );
+        let req = app
+            .engine
+            .friend_requests
+            .iter()
+            .find(|r| r.user_id == "u_binh")
+            .expect("ingested friend request");
+        assert_eq!(req.display_name, "Trần Bình");
+        assert_eq!(req.avatar_url, "https://ava.example/binh.jpg");
+        assert_eq!(req.message, "Chào bạn");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        emit_live_send_result(
+            &tx,
+            "u_1".into(),
+            "m_err".into(),
+            Ok(json!({
+                "error_code": 215,
+                "error_message": "",
+                "error_message_localize": "Bạn không thể gửi tin nhắn"
+            })),
+        );
+        match rx.try_recv() {
+            Ok(AsyncEvent::MessageSendFailed { reason, .. }) => {
+                assert!(
+                    reason.contains("Bạn không thể gửi tin nhắn"),
+                    "localized error must not be shadowed by empty error_message, got: {reason}"
+                );
+            }
+            _ => panic!("expected MessageSendFailed"),
+        }
+
+        emit_live_send_result(
+            &tx,
+            "u_1".into(),
+            "m_global".into(),
+            Ok(json!({ "error_code": 0, "data": { "globalMsgId": 987654321_i64 } })),
+        );
+        match rx.try_recv() {
+            Ok(AsyncEvent::MessageSendConfirmed { server_msg_id, .. }) => {
+                assert_eq!(server_msg_id, "987654321");
+            }
+            _ => panic!("data.globalMsgId must emit MessageSendConfirmed"),
+        }
+
+        emit_live_send_result(
+            &tx,
+            "u_1".into(),
+            "m_snake".into(),
+            Ok(json!({ "error_code": 0, "data": { "msg_id": "555666" } })),
+        );
+        match rx.try_recv() {
+            Ok(AsyncEvent::MessageSendConfirmed { server_msg_id, .. }) => {
+                assert_eq!(server_msg_id, "555666");
+            }
+            _ => panic!("data.msg_id must emit MessageSendConfirmed"),
+        }
+    }
+
+    #[test]
+    fn test_repro_pinned_conv_wire_id_prefixes_one_to_one_with_u() {
+        assert_eq!(format_pinned_conv_wire_id("123456", false), "u123456");
+        assert_eq!(format_pinned_conv_wire_id("u123456", false), "u123456");
+        assert_eq!(format_pinned_conv_wire_id("g98765", true), "g98765");
+        assert_eq!(format_pinned_conv_wire_id("98765", true), "g98765");
+    }
+
+    #[test]
+    fn test_repro_avatar_cache_capacity_4096_protocol_relative_url_and_backoff() {
+        assert!(
+            AVATAR_CACHE_MAX >= 4096,
+            "AVATAR_CACHE_MAX must be >= 4096, got {AVATAR_CACHE_MAX}"
+        );
+        assert_eq!(
+            normalize_remote_media_url("//s120-ava-talk.zadn.vn/a.jpg"),
+            Some("https://s120-ava-talk.zadn.vn/a.jpg".to_string())
+        );
+        assert_eq!(
+            normalize_remote_media_url("https://s120-ava-talk.zadn.vn/b.jpg"),
+            Some("https://s120-ava-talk.zadn.vn/b.jpg".to_string())
+        );
+        assert_eq!(normalize_remote_media_url("   "), None);
+
+        assert_eq!(image_retry_delay(1), Some(Duration::from_secs(15)));
+        assert_eq!(image_retry_delay(2), Some(Duration::from_secs(60)));
+        assert_eq!(image_retry_delay(3), Some(Duration::from_secs(300)));
+        assert_eq!(image_retry_delay(4), None);
+
+        let now = Instant::now();
+        let mut failed = HashMap::new();
+        failed.insert("https://dead.example/x.jpg".to_string(), (now - Duration::from_secs(3600), 4));
+        assert!(
+            should_skip_failed_image(&failed, "https://dead.example/x.jpg", now),
+            "permanently failed URL (>3 failures) must never retry again in session"
+        );
+    }
+
+    #[test]
+    fn test_repro_group_composite_avatar_caches_from_member_avatars() {
+        let dir = TempDirGuard::new("grp_comp");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let mut members = Vec::new();
+        for (i, rgb) in [
+            [220u8, 40, 40],
+            [40, 220, 40],
+            [40, 40, 220],
+            [220, 220, 40],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let url = format!("https://ava.example/m{i}.jpg");
+            let mut rgba = vec![0u8; (96 * 96 * 4) as usize];
+            for px in rgba.chunks_exact_mut(4) {
+                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            let arc: Arc<[u8]> = rgba.into();
+            let bmp = Bitmap::from_rgba(96, 96, Arc::clone(&arc)).unwrap();
+            app.avatar_cache.insert_with_rgba(url.clone(), bmp, arc, 96, 96);
+            members.push(GroupMember {
+                user_id: format!("u{i}"),
+                display_name: format!("Member {i}"),
+                avatar_url: url,
+                is_admin: false,
+                is_creator: i == 0,
+                is_online: false,
+            });
+        }
+        app.engine.groups.push(Group {
+            group_id: "g_comp".into(),
+            name: "No Avatar Group".into(),
+            avatar_url: String::new(),
+            description: String::new(),
+            creator_id: "u0".into(),
+            member_count: 4,
+            members,
+            invite_link: None,
+            version: 1,
+            visibility: 0,
+            is_e2ee: false,
+        });
+
+        let bmp = app
+            .build_group_composite_avatar("g_comp")
+            .expect("composite group avatar must be built from cached member avatars");
+        assert_eq!(bmp.size(), (96, 96));
+    }
+
+    #[test]
+    fn test_repro_sync_honesty_toasts_and_preload_thread_ids_from_sqlite() {
+        let both_failed = format_live_sync_loaded_toast(false, false, 0, 0, Language::Vietnamese);
+        assert_eq!(
+            both_failed.as_ref().map(|(_, k)| *k),
+            Some(SyncToastKind::Error),
+            "total sync failure must emit Error toast, never green 0 friends & 0 groups"
+        );
+        assert!(
+            format_live_sync_loaded_toast(true, true, 0, 0, Language::Vietnamese).is_none(),
+            "0 friends & 0 groups must not emit misleading green toast"
+        );
+
+        let partial = format_sync_completed_toast(10, 2, true, "done", Language::English);
+        assert_eq!(partial.as_ref().map(|(_, k)| *k), Some(SyncToastKind::Warning));
+        let all_fail = format_sync_completed_toast(0, 5, false, "err", Language::English);
+        assert_eq!(all_fail.as_ref().map(|(_, k)| *k), Some(SyncToastKind::Error));
+        let manual_ok = format_sync_completed_toast(12, 0, true, "Sync complete", Language::English);
+        assert_eq!(manual_ok.as_ref().map(|(_, k)| *k), Some(SyncToastKind::Success));
+
+        let convs = vec![
+            Conversation {
+                id: "u_db_only".into(),
+                title: "DB Only".into(),
+                avatar_url: String::new(),
+                is_group: false,
+                is_cloud: false,
+                is_online: false,
+                pinned: false,
+                muted: false,
+                archived: false,
+                e2ee_enabled: false,
+                unread_count: 0,
+                label_id: None,
+                last_message_preview: String::new(),
+                last_message_sender: String::new(),
+                last_message_time_ms: 0,
+                pinned_msg_id: None,
+                typing_users: vec![],
+                draft_text: String::new(),
+                auto_delete_ttl_secs: 0,
+            },
+            Conversation {
+                id: "g888002".into(),
+                title: "DB Group".into(),
+                avatar_url: String::new(),
+                is_group: true,
+                is_cloud: false,
+                is_online: false,
+                pinned: false,
+                muted: false,
+                archived: false,
+                e2ee_enabled: false,
+                unread_count: 0,
+                label_id: None,
+                last_message_preview: String::new(),
+                last_message_sender: String::new(),
+                last_message_time_ms: 0,
+                pinned_msg_id: None,
+                typing_users: vec![],
+                draft_text: String::new(),
+                auto_delete_ttl_secs: 0,
+            },
+        ];
+        let db_latest = vec![
+            ("u_db_only".into(), "777001".into()),
+            ("g888002".into(), "888002".into()),
+            ("cloud_of_me".into(), "999003".into()),
+            ("u_local_only".into(), "local_temp_1".into()),
+        ];
+        let map = build_preload_thread_msg_ids(&convs, &db_latest, &HashMap::new());
+        assert_eq!(map.get("u_db_only_0").map(String::as_str), Some("777001"));
+        assert_eq!(map.get("888002_1").map(String::as_str), Some("888002"));
+        assert!(!map.contains_key("cloud_of_me_0"));
+        assert!(!map.contains_key("u_local_only_0"));
+    }
+
+    #[test]
+    fn test_repro_conv_filter_change_resets_sidebar_stub_limit() {
+        let dir = TempDirGuard::new("filter_reset");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+        app.sidebar_stub_limit = 160;
+        app.set_conv_filter(ConversationFilter::Groups);
+        assert_eq!(app.sidebar_stub_limit, 40);
+    }
+
+    #[test]
+    fn test_repro_group_visibility_lookup_and_wake_coalescing() {
+        let dir = TempDirGuard::new("vis_wake");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+        app.engine.groups.push(Group {
+            group_id: "g_vis".into(),
+            name: "Hidden History Group".into(),
+            avatar_url: String::new(),
+            description: String::new(),
+            creator_id: "u1".into(),
+            member_count: 2,
+            members: vec![],
+            invite_link: None,
+            version: 1,
+            visibility: 1,
+            is_e2ee: false,
+        });
+        assert_eq!(app.group_visibility_for("g_vis"), 1);
+        assert_eq!(app.group_visibility_for("g_unknown"), 0);
+
+        let pending = AtomicBool::new(false);
+        assert!(claim_coalesced_wake(&pending));
+        assert!(!claim_coalesced_wake(&pending));
+        pending.store(false, Ordering::Release);
+        assert!(claim_coalesced_wake(&pending));
     }
 }

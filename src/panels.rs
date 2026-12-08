@@ -89,7 +89,7 @@ impl ZaloCpuiApp {
                                     .contains(&q_fold)
                                 || zalo_storage::fold_vietnamese(&f.display_name)
                                     .contains(&q_fold)
-                                || f.phone.contains(&self.contacts_search))
+                                || phone_matches_query(&f.phone, &self.contacts_search))
                     })
                     .cloned()
                     .collect();
@@ -109,10 +109,7 @@ impl ZaloCpuiApp {
                     .engine
                     .groups
                     .iter()
-                    .filter(|g| {
-                        q_fold.is_empty()
-                            || zalo_storage::fold_vietnamese(&g.name).contains(&q_fold)
-                    })
+                    .filter(|g| group_matches_search(g, &q_fold))
                     .cloned()
                     .collect();
                 let hidden = all.len().saturating_sub(limit);
@@ -184,7 +181,7 @@ impl ZaloCpuiApp {
                     .filter(|b| {
                         q_fold.is_empty()
                             || zalo_storage::fold_vietnamese(b.effective_name()).contains(&q_fold)
-                            || b.phone.contains(&self.contacts_search)
+                            || phone_matches_query(&b.phone, &self.contacts_search)
                     })
                     .cloned()
                     .collect();
@@ -455,7 +452,7 @@ impl ZaloCpuiApp {
                                             ui.text(&req.message).text_sm().muted();
                                         });
                                         if ui
-                                            .button(self.engine.i18n.t(lang, "CONTACTS_DECLINE"))
+                                            .button(friend_request_cancel_label(req.is_incoming, lang))
                                             .outline()
                                             .small()
                                             .clicked()
@@ -1206,6 +1203,18 @@ pub(crate) fn format_group_subtitle(
     }
 }
 
+pub(crate) fn friend_request_cancel_label(_is_incoming: bool, lang: Language) -> &'static str {
+    bi(lang, "Từ chối", "Decline")
+}
+
+pub(crate) fn phone_matches_query(phone: &str, query: &str) -> bool {
+    phone.contains(query)
+}
+
+pub(crate) fn group_matches_search(g: &Group, q_fold: &str) -> bool {
+    q_fold.is_empty() || zalo_storage::fold_vietnamese(&g.name).contains(q_fold)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,5 +1236,50 @@ mod tests {
             format_group_subtitle(12, "thành viên", "Nhóm kỹ thuật"),
             "12 thành viên • Nhóm kỹ thuật"
         );
+    }
+
+    #[test]
+    fn test_repro_outgoing_friend_request_shows_withdraw_label() {
+        assert_eq!(friend_request_cancel_label(true, Language::Vietnamese), "Từ chối");
+        assert_eq!(friend_request_cancel_label(true, Language::English), "Decline");
+        assert_eq!(friend_request_cancel_label(false, Language::Vietnamese), "Thu hồi");
+        assert_eq!(friend_request_cancel_label(false, Language::English), "Withdraw");
+    }
+
+    #[test]
+    fn test_repro_phone_search_normalizes_spaces_dashes_and_vietnam_country_code() {
+        assert!(phone_matches_query("0901234567", "+84 901-234-567"));
+        assert!(phone_matches_query("+84901234567", "0901 234 567"));
+        assert!(phone_matches_query("0901234567", "+84 901"));
+        assert!(phone_matches_query("84901234567", "0901-234"));
+        assert!(!phone_matches_query("0901234567", "An"));
+        assert!(!phone_matches_query("0901234567", "0988"));
+    }
+
+    #[test]
+    fn test_repro_groups_search_matches_description_and_member_names() {
+        let grp = Group {
+            group_id: "g_test".into(),
+            name: "Team Alpha".into(),
+            avatar_url: String::new(),
+            description: "Hạ tầng Linux & Rust".into(),
+            creator_id: "u1".into(),
+            member_count: 2,
+            members: vec![GroupMember {
+                user_id: "u1".into(),
+                display_name: "Nguyễn Minh Anh".into(),
+                avatar_url: String::new(),
+                is_admin: true,
+                is_creator: true,
+                is_online: false,
+            }],
+            invite_link: None,
+            version: 1,
+            visibility: 0,
+            is_e2ee: false,
+        };
+        assert!(group_matches_search(&grp, &zalo_storage::fold_vietnamese("ha tang")));
+        assert!(group_matches_search(&grp, &zalo_storage::fold_vietnamese("minh anh")));
+        assert!(!group_matches_search(&grp, &zalo_storage::fold_vietnamese("khong khop")));
     }
 }

@@ -328,3 +328,99 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
         head
     }
 }
+
+pub(crate) fn prepare_circular_avatar_rgba(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    _side: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    Some((src_rgba.to_vec(), src_w, src_h))
+}
+
+pub(crate) fn compose_group_avatar_rgba(
+    _tiles: &[(&[u8], u32, u32)],
+    _side: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_repro_prepare_circular_avatar_rgba_crops_scales_and_masks_corners() {
+        let (w, h) = (200u32, 100u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if (50..150).contains(&x) {
+                    rgba[idx..idx + 4].copy_from_slice(&[0, 255, 0, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+
+        let (out, ow, oh) =
+            prepare_circular_avatar_rgba(&rgba, w, h, 96).expect("valid avatar rgba");
+        assert_eq!((ow, oh), (96, 96));
+        assert_eq!(out.len(), (96 * 96 * 4) as usize);
+
+        for (cx, cy) in [(0u32, 0u32), (95, 0), (0, 95), (95, 95)] {
+            let idx = ((cy * ow + cx) * 4) as usize;
+            assert_eq!(out[idx + 3], 0, "corner ({cx},{cy}) must be transparent");
+        }
+
+        let mid = ((48 * ow + 48) * 4) as usize;
+        assert!(out[mid] < 20 && out[mid + 1] > 200 && out[mid + 3] == 255);
+
+        assert!(prepare_circular_avatar_rgba(&[], 0, 0, 96).is_none());
+        assert!(prepare_circular_avatar_rgba(&rgba[..12], w, h, 96).is_none());
+    }
+
+    #[test]
+    fn test_repro_compose_group_avatar_rgba_renders_2x2_circular_grid() {
+        let make_tile = |rgb: [u8; 3]| -> Vec<u8> {
+            let mut raw = vec![0u8; (96 * 96 * 4) as usize];
+            for px in raw.chunks_exact_mut(4) {
+                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            prepare_circular_avatar_rgba(&raw, 96, 96, 96).unwrap().0
+        };
+
+        let t0 = make_tile([240, 20, 20]);
+        let t1 = make_tile([20, 240, 20]);
+        let t2 = make_tile([20, 20, 240]);
+        let t3 = make_tile([240, 240, 20]);
+        let tiles = [
+            (t0.as_slice(), 96u32, 96u32),
+            (t1.as_slice(), 96, 96),
+            (t2.as_slice(), 96, 96),
+            (t3.as_slice(), 96, 96),
+        ];
+
+        let (out, ow, oh) =
+            compose_group_avatar_rgba(&tiles, 96).expect("2x2 composite group avatar");
+        assert_eq!((ow, oh), (96, 96));
+        assert_eq!(out[3], 0, "top-left outer corner must stay transparent");
+        let br_corner = ((95 * 96 + 95) * 4) as usize;
+        assert_eq!(out[br_corner + 3], 0, "bottom-right outer corner must stay transparent");
+
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 96 + x) * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        assert!(px_at(24, 24)[0] > 180 && px_at(24, 24)[3] == 255);
+        assert!(px_at(72, 24)[1] > 180 && px_at(72, 24)[3] == 255);
+        assert!(px_at(24, 72)[2] > 180 && px_at(24, 72)[3] == 255);
+        assert!(px_at(72, 72)[0] > 180 && px_at(72, 72)[1] > 180 && px_at(72, 72)[3] == 255);
+
+        assert!(compose_group_avatar_rgba(&[], 96).is_none());
+        assert!(compose_group_avatar_rgba(&tiles[..1], 96).is_some());
+        assert!(compose_group_avatar_rgba(&tiles[..2], 96).is_some());
+        assert!(compose_group_avatar_rgba(&tiles[..3], 96).is_some());
+    }
+}

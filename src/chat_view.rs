@@ -2088,9 +2088,11 @@ impl ZaloCpuiApp {
                     });
 
                     let shift_held = ui.input().shift;
+                    let ctrl_held = ui.input().command;
                     let enter_pressed = ui.key_pressed(Key::Enter);
                     let is_multiline = self.composer_text.contains('\n');
                     let multiline_rows = self.composer_text.lines().count().clamp(2, 4) as u32;
+                    let pre_input_text = self.composer_text.clone();
                     ui.key("composer_input_row", |ui| {
                     ui.row()
                         .w_fill()
@@ -2136,20 +2138,18 @@ impl ZaloCpuiApp {
                             }
                         }
 
-                        if is_multiline {
-                            if comp_resp.focused()
-                                && enter_pressed
-                                && !shift_held
-                                && self.engine.settings.enter_to_send
-                            {
-                                trigger_send_now = true;
-                            }
-                        } else if comp_resp.submitted() {
-                            if shift_held || !self.engine.settings.enter_to_send {
-                                self.composer_text.push('\n');
-                            } else {
-                                trigger_send_now = true;
-                            }
+                        if resolve_composer_enter_action(
+                            &mut self.composer_text,
+                            &pre_input_text,
+                            is_multiline,
+                            comp_resp.focused(),
+                            comp_resp.submitted(),
+                            enter_pressed,
+                            shift_held,
+                            ctrl_held,
+                            self.engine.settings.enter_to_send,
+                        ) {
+                            trigger_send_now = true;
                         }
 
                         let clicked = ui
@@ -3858,6 +3858,32 @@ pub(crate) fn photo_display_title(local_path: Option<&str>, fallback_id: &str) -
         .unwrap_or_else(|| fallback_id.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_composer_enter_action(
+    composer_text: &mut String,
+    _pre_input_text: &str,
+    is_multiline: bool,
+    focused: bool,
+    submitted: bool,
+    enter_pressed: bool,
+    shift_held: bool,
+    _ctrl_held: bool,
+    enter_to_send: bool,
+) -> bool {
+    if is_multiline {
+        focused && enter_pressed && !shift_held && enter_to_send
+    } else if submitted {
+        if shift_held || !enter_to_send {
+            composer_text.push('\n');
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3976,5 +4002,71 @@ mod tests {
             "vacation_photo.png"
         );
         assert_eq!(photo_display_title(None, "m_42"), "m_42");
+    }
+
+    #[test]
+    fn test_repro_multiline_enter_restores_pre_enter_text_without_stray_newline() {
+        let mut buf = "Dong 1\n\nDong 2".to_string();
+        let should_send = resolve_composer_enter_action(
+            &mut buf,
+            "Dong 1\nDong 2",
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert!(should_send);
+        assert_eq!(buf, "Dong 1\nDong 2");
+
+        let mut blank = "  \n  \n".to_string();
+        let should_send_blank = resolve_composer_enter_action(
+            &mut blank,
+            "  \n  ",
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert!(!should_send_blank);
+        assert!(blank.is_empty());
+    }
+
+    #[test]
+    fn test_repro_ctrl_enter_sends_when_enter_to_send_is_disabled() {
+        let mut single = "Hello".to_string();
+        let send_single = resolve_composer_enter_action(
+            &mut single,
+            "Hello",
+            false,
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(send_single);
+        assert_eq!(single, "Hello");
+
+        let mut multi = "A\nB\n".to_string();
+        let send_multi = resolve_composer_enter_action(
+            &mut multi,
+            "A\nB",
+            true,
+            true,
+            false,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(send_multi);
+        assert_eq!(multi, "A\nB");
     }
 }
