@@ -178,20 +178,8 @@ pub fn zalo_avatar_with_bitmap(
         avatar_color_for(seed)
     };
     ui.stack().size(diameter, diameter).children(|ui| {
-        if let Some(bmp) = avatar_bmp {
-            if !is_cloud {
-                ui.row()
-                    .size(diameter, diameter)
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(bg)
-                    .center()
-                    .children(|ui| {
-                        ui.image(bmp).size(diameter, diameter);
-                    });
-            } else {
-                render_initials_avatar(ui, title, diameter, bg, true);
-            }
+        if let Some(bmp) = avatar_bmp.filter(|_| !is_cloud) {
+            ui.image(bmp).size(diameter, diameter);
         } else {
             render_initials_avatar(ui, title, diameter, bg, is_cloud);
         }
@@ -333,16 +321,122 @@ pub(crate) fn prepare_circular_avatar_rgba(
     src_rgba: &[u8],
     src_w: u32,
     src_h: u32,
-    _side: u32,
+    side: u32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    Some((src_rgba.to_vec(), src_w, src_h))
+    if src_w == 0 || src_h == 0 || side == 0 {
+        return None;
+    }
+    let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if src_rgba.len() != expected {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(src_w, src_h, src_rgba.to_vec())?;
+    let crop_side = src_w.min(src_h);
+    let crop_x = (src_w - crop_side) / 2;
+    let crop_y = (src_h - crop_side) / 2;
+    let cropped = image::imageops::crop_imm(&img, crop_x, crop_y, crop_side, crop_side).to_image();
+    let mut scaled = if crop_side == side {
+        cropped
+    } else {
+        image::imageops::resize(&cropped, side, side, image::imageops::FilterType::Triangle)
+    };
+
+    let center = side as f32 * 0.5;
+    let radius = center;
+    for y in 0..side {
+        let dy = y as f32 + 0.5 - center;
+        for x in 0..side {
+            let dx = x as f32 + 0.5 - center;
+            let dist = dx.hypot(dy);
+            let coverage = (radius - dist).clamp(0.0, 1.0);
+            let px = scaled.get_pixel_mut(x, y);
+            let alpha = ((px[3] as f32) * coverage).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                px.0 = [0, 0, 0, 0];
+            } else {
+                px[3] = alpha;
+            }
+        }
+    }
+    Some((scaled.into_raw(), side, side))
 }
 
 pub(crate) fn compose_group_avatar_rgba(
-    _tiles: &[(&[u8], u32, u32)],
-    _side: u32,
+    tiles: &[(&[u8], u32, u32)],
+    side: u32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    None
+    if tiles.is_empty() || side == 0 {
+        return None;
+    }
+    let count = tiles.len().min(4);
+    if count == 1 {
+        let (raw, tw, th) = tiles[0];
+        return prepare_circular_avatar_rgba(raw, tw, th, side);
+    }
+
+    let (tile_side, positions): (u32, Vec<(u32, u32)>) = match count {
+        2 => {
+            let ts = (side * 56 / 100).max(2).min(side);
+            let pad = (side / 48).max(1);
+            let far = side.saturating_sub(ts + pad);
+            (ts, vec![(pad, pad), (far, far)])
+        }
+        3 => {
+            let ts = (side * 48 / 100).max(2).min(side);
+            let pad = (side / 48).max(1);
+            let top_x = (side.saturating_sub(ts)) / 2;
+            let bot_y = side.saturating_sub(ts + pad);
+            let right_x = side.saturating_sub(ts + pad);
+            (ts, vec![(top_x, pad), (pad, bot_y), (right_x, bot_y)])
+        }
+        _ => {
+            let gap = (side / 48).max(1);
+            let ts = (side.saturating_sub(gap * 3) / 2).max(2);
+            let second = gap * 2 + ts;
+            (
+                ts,
+                vec![(gap, gap), (second, gap), (gap, second), (second, second)],
+            )
+        }
+    };
+
+    let total_bytes = (side as usize).checked_mul(side as usize)?.checked_mul(4)?;
+    let mut canvas = vec![0u8; total_bytes];
+
+    for (&(raw, tw, th), &(ox, oy)) in tiles.iter().take(count).zip(positions.iter()) {
+        let (tile_rgba, _, _) = prepare_circular_avatar_rgba(raw, tw, th, tile_side)?;
+        for ty in 0..tile_side {
+            let dy = oy + ty;
+            if dy >= side {
+                continue;
+            }
+            for tx in 0..tile_side {
+                let dx = ox + tx;
+                if dx >= side {
+                    continue;
+                }
+                let si = ((ty * tile_side + tx) * 4) as usize;
+                let sa = tile_rgba[si + 3] as f32 / 255.0;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let di = ((dy * side + dx) * 4) as usize;
+                let da = canvas[di + 3] as f32 / 255.0;
+                let out_a = sa + da * (1.0 - sa);
+                if out_a > 0.0 {
+                    for ch in 0..3 {
+                        let sc = tile_rgba[si + ch] as f32;
+                        let dc = canvas[di + ch] as f32;
+                        let blended = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+                        canvas[di + ch] = blended.round().clamp(0.0, 255.0) as u8;
+                    }
+                    canvas[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    Some((canvas, side, side))
 }
 
 #[cfg(test)]

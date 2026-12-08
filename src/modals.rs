@@ -6,14 +6,17 @@
 //! - Floating Active VoIP/Video Call Overlay (Outgoing, Incoming Ringing Accept/Decline, Active, Hold)
 
 use chrono::{Local, TimeZone, Utc};
-use cpui::{Appearance, IconName, Place, Side, Ui};
+use cpui::{Appearance, Bitmap, IconName, Place, Side, Ui};
 use std::collections::HashSet;
 
 use zalo_core::{BenchmarkReport, E2eeConvState, ZaloEngine};
 use zalo_protocol::constants::settings_tab;
 use zalo_protocol::models::*;
 
-use crate::theme::{bi, color_from_rgb, format_full_time, truncate_str, zalo_avatar, ZaloColors};
+use crate::theme::{
+    bi, color_from_rgb, format_full_time, truncate_str, zalo_avatar, zalo_avatar_with_bitmap,
+    ZaloColors,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HiddenPinMode {
@@ -27,6 +30,13 @@ pub struct FoundUserCandidate {
     pub user_id: String,
     pub display_name: String,
     pub phone: String,
+    pub avatar_url: String,
+}
+
+#[derive(Default)]
+pub struct ModalAvatars {
+    pub profile: Option<Bitmap>,
+    pub add_friend: Option<Bitmap>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +334,7 @@ impl ModalsState {
         engine: &mut ZaloEngine,
         colors: &ZaloColors,
         sync_status: &SyncUiStatus<'_>,
+        avatars: &ModalAvatars,
     ) -> Vec<ModalAction> {
         let mut actions = Vec::new();
         self.show_settings_sheet(ui, engine, sync_status, &mut actions);
@@ -332,11 +343,11 @@ impl ModalsState {
         self.show_create_todo_dialog(ui, engine, &mut actions);
         self.show_e2ee_dialog(ui, engine, colors);
         self.show_forward_dialog(ui, engine, &mut actions);
-        self.show_profile_account_dialog(ui, engine, colors, &mut actions);
+        self.show_profile_account_dialog(ui, engine, colors, avatars.profile.as_ref(), &mut actions);
         self.show_label_manager_dialog(ui, engine, &mut actions);
         self.show_hidden_pin_dialog(ui, engine, &mut actions);
         self.show_starred_messages_dialog(ui, engine, colors, &mut actions);
-        self.show_add_friend_dialog(ui, engine, colors, &mut actions);
+        self.show_add_friend_dialog(ui, engine, colors, avatars.add_friend.as_ref(), &mut actions);
         self.show_rename_alias_dialog(ui, engine, &mut actions);
         self.show_poll_voters_dialog(ui, engine);
         self.show_card_location_dialog(ui, engine, &mut actions);
@@ -754,6 +765,7 @@ impl ModalsState {
                                                 ))
                                                 .icon(IconName::Sync)
                                                 .primary()
+                                                .disabled(sync_status.in_progress)
                                                 .clicked()
                                             {
                                                 actions.push(ModalAction::SyncMessagesNow);
@@ -766,6 +778,7 @@ impl ModalsState {
                                                 ))
                                                 .icon(IconName::Phone)
                                                 .outline()
+                                                .disabled(sync_status.in_progress)
                                                 .clicked()
                                             {
                                                 actions.push(ModalAction::RequestMobileSync);
@@ -1655,6 +1668,7 @@ impl ModalsState {
         ui: &mut Ui<'_>,
         engine: &ZaloEngine,
         colors: &ZaloColors,
+        profile_avatar: Option<&Bitmap>,
         actions: &mut Vec<ModalAction>,
     ) {
         let lang = engine.settings.language;
@@ -1673,7 +1687,16 @@ impl ModalsState {
             .children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
                     ui.row().w_fill().gap(12).items_center().children(|ui| {
-                        zalo_avatar(ui, &my_uid, &my_name, 52.0, true, false, colors);
+                        zalo_avatar_with_bitmap(
+                            ui,
+                            &my_uid,
+                            &my_name,
+                            52.0,
+                            true,
+                            false,
+                            profile_avatar,
+                            colors,
+                        );
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.text(&my_name).font_bold().text_size(16.0);
                             ui.text(format_args!("UID: {my_uid} • {my_domain}"))
@@ -2047,6 +2070,7 @@ impl ModalsState {
         ui: &mut Ui<'_>,
         engine: &ZaloEngine,
         colors: &ZaloColors,
+        candidate_avatar: Option<&Bitmap>,
         actions: &mut Vec<ModalAction>,
     ) {
         let lang = engine.settings.language;
@@ -2100,13 +2124,14 @@ impl ModalsState {
                     if let Some(cand) = self.add_friend_result.clone() {
                         ui.card().w_fill().p(10).gap(8).children(|ui| {
                             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                                zalo_avatar(
+                                zalo_avatar_with_bitmap(
                                     ui,
                                     &cand.user_id,
                                     &cand.display_name,
                                     40.0,
                                     false,
                                     false,
+                                    candidate_avatar,
                                     colors,
                                 );
                                 ui.column().w_fill().gap(2).children(|ui| {

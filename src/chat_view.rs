@@ -72,8 +72,10 @@ impl ZaloCpuiApp {
         let mut screenshot_req = false;
         let mut voice_record_toggle = false;
         let mut sync_empty_conv_req = false;
+        let mut trigger_sync_now = false;
 
-        let conv_ava_bmp = self.get_or_fetch_remote_avatar(&conv.avatar_url);
+        let conv_ava_bmp =
+            self.resolve_conv_avatar(&conv.id, &conv.avatar_url, conv.is_group, conv.is_cloud);
         let active_group = if conv.is_group {
             self.engine.groups.iter().find(|g| g.group_id == conv.id).cloned()
         } else {
@@ -485,6 +487,20 @@ impl ZaloCpuiApp {
                             ))
                             .text_size(11.5)
                             .muted();
+                            if ui
+                                .button(if self.sync_in_progress {
+                                    bi(lang, "Đang đồng bộ...", "Syncing...")
+                                } else {
+                                    bi(lang, "Đồng bộ tin nhắn", "Sync Messages")
+                                })
+                                .icon(IconName::Sync)
+                                .small()
+                                .outline()
+                                .disabled(self.sync_in_progress)
+                                .clicked()
+                            {
+                                trigger_sync_now = true;
+                            }
                         });
                     }
 
@@ -1276,9 +1292,32 @@ impl ZaloCpuiApp {
                                                 }
                                                 if m.is_outgoing {
                                                     if m.status == msg_type::STATUS_FAIL {
-                                                        ui.text(bi(lang, "Gửi lỗi", "Failed"))
+                                                        let err_label = match self
+                                                            .send_error_reasons
+                                                            .get(&m.msg_id)
+                                                        {
+                                                            Some(reason)
+                                                                if !reason.trim().is_empty() =>
+                                                            {
+                                                                format!(
+                                                                    "{}: {}",
+                                                                    bi(lang, "Gửi lỗi", "Failed"),
+                                                                    truncate_str(reason.trim(), 48)
+                                                                )
+                                                            }
+                                                            _ => bi(lang, "Gửi lỗi", "Failed")
+                                                                .to_string(),
+                                                        };
+                                                        let fail_resp = ui
+                                                            .text(err_label)
                                                             .text_size(10.5)
-                                                            .text_color(colors.danger);
+                                                            .text_color(colors.danger)
+                                                            .response();
+                                                        if let Some(full_reason) =
+                                                            self.send_error_reasons.get(&m.msg_id)
+                                                        {
+                                                            ui.tooltip(&fail_resp, full_reason);
+                                                        }
                                                         if ui
                                                             .button(self.engine.i18n.t(lang, "RETRY"))
                                                             .icon(IconName::Refresh)
@@ -1482,14 +1521,15 @@ impl ZaloCpuiApp {
                                             .text_sm()
                                             .muted();
                                             if ui
-                                                .button(bi(
-                                                    lang,
-                                                    "Đồng bộ tin nhắn",
-                                                    "Sync Messages",
-                                                ))
+                                                .button(if self.sync_in_progress {
+                                                    bi(lang, "Đang đồng bộ...", "Syncing...")
+                                                } else {
+                                                    bi(lang, "Đồng bộ tin nhắn", "Sync Messages")
+                                                })
                                                 .icon(IconName::Sync)
                                                 .small()
                                                 .outline()
+                                                .disabled(self.sync_in_progress)
                                                 .clicked()
                                             {
                                                 sync_empty_conv_req = true;
@@ -2206,8 +2246,13 @@ impl ZaloCpuiApp {
             if self.engine.voice_recorder.is_recording() {
                 match self.engine.stop_and_send_voice_recording(&conv.id) {
                     Ok(sent) => {
-                        ui.toast(bi(lang, "Đã gửi tin nhắn thoại!", "Voice message sent!")).success();
+                        self.jump_to_bottom_requested = true;
                         if self.is_live_session() {
+                            ui.toast(bi(
+                                lang,
+                                "Đang gửi tin nhắn thoại...",
+                                "Sending voice message...",
+                            ));
                             if let Some(lp) = sent.attachment.as_ref().and_then(|a| a.local_path.clone()) {
                                 let local_cid = conv.id.clone();
                                 let local_msg_id = sent.msg_id.clone();
@@ -2247,9 +2292,13 @@ impl ZaloCpuiApp {
                                             msg_id: local_msg_id,
                                             reason,
                                         });
+                                        ui.waker().wake();
                                     }
                                 }
                             }
+                        } else {
+                            ui.toast(bi(lang, "Đã gửi tin nhắn thoại!", "Voice message sent!"))
+                                .success();
                         }
                     }
                     Err(e) => {
@@ -2263,6 +2312,7 @@ impl ZaloCpuiApp {
         }
         if let Some(st) = send_sticker_req {
             if let Ok(sent) = self.engine.send_sticker_message(&conv.id, &st) {
+                self.jump_to_bottom_requested = true;
                 if self.is_live_session() {
                     if let Ok(sid) = st.id.parse::<i32>() {
                         let local_cid = conv.id.clone();
@@ -2273,6 +2323,11 @@ impl ZaloCpuiApp {
                                 let tx = self.async_tx.clone();
                                 let w = ui.waker();
                                 let is_grp = conv.is_group;
+                                let visibility = if is_grp {
+                                    self.group_visibility_for(&conv.id)
+                                } else {
+                                    0
+                                };
                                 let cate_id = st.cate_id;
                                 let stype = st.sticker_type;
                                 let client_id = sent
@@ -2281,7 +2336,15 @@ impl ZaloCpuiApp {
                                     .unwrap_or(sent.timestamp_ms);
                                 self.rt.spawn(async move {
                                     let res = api
-                                        .send_sticker(&target_cid, is_grp, sid, cate_id, stype, client_id)
+                                        .send_sticker_with_visibility(
+                                            &target_cid,
+                                            is_grp,
+                                            sid,
+                                            cate_id,
+                                            stype,
+                                            client_id,
+                                            visibility,
+                                        )
                                         .await;
                                     emit_live_send_result(&tx, local_cid, local_msg_id, res);
                                     w.wake();
@@ -2294,6 +2357,7 @@ impl ZaloCpuiApp {
                                     msg_id: local_msg_id,
                                     reason,
                                 });
+                                ui.waker().wake();
                             }
                         }
                     }
@@ -2374,9 +2438,24 @@ impl ZaloCpuiApp {
                         let tx = self.async_tx.clone();
                         let w = ui.waker();
                         let is_grp = conv.is_group;
+                        let visibility = if is_grp {
+                            self.group_visibility_for(&conv.id)
+                        } else {
+                            0
+                        };
                         self.rt.spawn(async move {
                             let res = api
-                                .send_gif(&target_cid, is_grp, &url, &url, 320, 240, &title, now)
+                                .send_gif_with_visibility(
+                                    &target_cid,
+                                    is_grp,
+                                    &url,
+                                    &url,
+                                    320,
+                                    240,
+                                    &title,
+                                    now,
+                                    visibility,
+                                )
                                 .await;
                             emit_live_send_result(&tx, local_cid, local_msg_id, res);
                             w.wake();
@@ -2389,9 +2468,13 @@ impl ZaloCpuiApp {
                             msg_id: local_msg_id,
                             reason,
                         });
+                        ui.waker().wake();
                     }
                 }
             }
+        }
+        if trigger_sync_now {
+            self.request_message_sync_action(ui);
         }
         if sync_empty_conv_req {
             if self.is_live_session() {
@@ -2412,15 +2495,16 @@ impl ZaloCpuiApp {
                                 }
                                 Err(e) => {
                                     warn!("empty-conv get_cloud_recent({target_cid}) failed: {e}");
+                                    let _ = tx.send(AsyncEvent::GroupCloudFetchFailed {
+                                        conv_id: local_cid,
+                                    });
+                                    w.wake();
                                 }
                             }
                         });
                     }
                 }
-                let w = ui.waker();
-                self.trigger_live_message_sync(w);
-                self.trigger_mobile_sync_wakeup();
-                ui.toast(bi(lang, "Đang đồng bộ tin nhắn...", "Syncing messages..."));
+                self.request_message_sync_action(ui);
             } else {
                 self.request_message_sync_action(ui);
             }
@@ -2794,7 +2878,8 @@ impl ZaloCpuiApp {
             return;
         };
         let lang = self.engine.settings.language;
-        let conv_ava_bmp = self.get_or_fetch_remote_avatar(&conv.avatar_url);
+        let conv_ava_bmp =
+            self.resolve_conv_avatar(&conv.id, &conv.avatar_url, conv.is_group, conv.is_cloud);
 
         let mut open_photo: Option<(PathBuf, String)> = None;
         let mut download_req: Option<(String, String, DownloadOpenMode, Option<String>)> = None;
@@ -3861,23 +3946,39 @@ pub(crate) fn photo_display_title(local_path: Option<&str>, fallback_id: &str) -
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_composer_enter_action(
     composer_text: &mut String,
-    _pre_input_text: &str,
+    pre_input_text: &str,
     is_multiline: bool,
     focused: bool,
     submitted: bool,
     enter_pressed: bool,
     shift_held: bool,
-    _ctrl_held: bool,
+    ctrl_held: bool,
     enter_to_send: bool,
 ) -> bool {
+    let should_send_key = (enter_to_send && !shift_held) || (!enter_to_send && ctrl_held);
     if is_multiline {
-        focused && enter_pressed && !shift_held && enter_to_send
+        if focused && enter_pressed && should_send_key {
+            *composer_text = pre_input_text.to_string();
+            if composer_text.trim().is_empty() {
+                composer_text.clear();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
     } else if submitted {
-        if shift_held || !enter_to_send {
+        if should_send_key {
+            if composer_text.trim().is_empty() {
+                composer_text.clear();
+                false
+            } else {
+                true
+            }
+        } else {
             composer_text.push('\n');
             false
-        } else {
-            true
         }
     } else {
         false

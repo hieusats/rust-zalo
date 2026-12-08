@@ -57,7 +57,7 @@ impl ZaloCpuiApp {
         let mut block_req: Option<String> = None;
         let mut remove_req: Option<String> = None;
         let mut accept_uid: Option<String> = None;
-        let mut reject_uid: Option<String> = None;
+        let mut reject_uid: Option<(String, bool)> = None;
         let mut open_add_friend = false;
         let mut load_more_contacts = false;
 
@@ -115,10 +115,8 @@ impl ZaloCpuiApp {
                 let hidden = all.len().saturating_sub(limit);
                 visible_groups = all.into_iter().take(limit).collect();
                 for g in &visible_groups {
-                    if !g.avatar_url.is_empty() {
-                        if let Some(bmp) = self.get_or_fetch_remote_avatar(&g.avatar_url) {
-                            visible_avatars.insert(g.group_id.clone(), bmp);
-                        }
+                    if let Some(bmp) = self.resolve_conv_avatar(&g.group_id, &g.avatar_url, true, false) {
+                        visible_avatars.insert(g.group_id.clone(), bmp);
                     }
                 }
                 hidden
@@ -457,7 +455,7 @@ impl ZaloCpuiApp {
                                             .small()
                                             .clicked()
                                         {
-                                            reject_uid = Some(req.user_id.clone());
+                                            reject_uid = Some((req.user_id.clone(), req.is_incoming));
                                         }
                                         if req.is_incoming
                                             && ui
@@ -649,9 +647,13 @@ impl ZaloCpuiApp {
                 }
             }
         }
-        if let Some(uid) = reject_uid {
+        if let Some((uid, is_incoming)) = reject_uid {
             if self.engine.reject_friend_request(&uid).is_ok() {
-                ui.toast(bi(lang, "Đã từ chối lời mời", "Request declined"));
+                ui.toast(if is_incoming {
+                    bi(lang, "Đã từ chối lời mời", "Request declined")
+                } else {
+                    bi(lang, "Đã thu hồi lời mời", "Request withdrawn")
+                });
                 if self.is_live_session() {
                     let api = self.engine.api.clone();
                     self.rt.spawn(async move {
@@ -876,6 +878,7 @@ impl ZaloCpuiApp {
 
         let mut add_qm_req: Option<(String, String)> = None;
         let mut del_qm_req: Option<String> = None;
+        let mut trigger_sync_now = false;
 
         ui.column().fill().p(20).gap(12).children(|ui| {
             ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -885,6 +888,21 @@ impl ZaloCpuiApp {
                     "Zalo Rust CPUI Linux — Hiệu suất & Hệ sinh thái Native",
                     "Zalo Rust CPUI Linux — Performance & Native Ecosystem",
                 ));
+                ui.spacer();
+                if ui
+                    .button(if self.sync_in_progress {
+                        bi(lang, "Đang đồng bộ...", "Syncing...")
+                    } else {
+                        bi(lang, "Đồng bộ tin nhắn", "Sync Messages")
+                    })
+                    .icon(IconName::Sync)
+                    .small()
+                    .outline()
+                    .disabled(self.sync_in_progress)
+                    .clicked()
+                {
+                    trigger_sync_now = true;
+                }
             });
             ui.text(format_args!(
                 "{} • Display: {} • {} CPU cores • Zero-GPU CPU Rendering • 454 API endpoints • 89 SQLite tables",
@@ -1155,6 +1173,9 @@ impl ZaloCpuiApp {
             });
         });
 
+        if trigger_sync_now {
+            self.request_message_sync_action(ui);
+        }
         if let Some((sc, content)) = add_qm_req {
             if self.engine.add_quick_message(&sc, &content).is_ok() {
                 if self.is_live_session() {
@@ -1203,16 +1224,53 @@ pub(crate) fn format_group_subtitle(
     }
 }
 
-pub(crate) fn friend_request_cancel_label(_is_incoming: bool, lang: Language) -> &'static str {
-    bi(lang, "Từ chối", "Decline")
+pub(crate) fn friend_request_cancel_label(is_incoming: bool, lang: Language) -> &'static str {
+    if is_incoming {
+        bi(lang, "Từ chối", "Decline")
+    } else {
+        bi(lang, "Thu hồi", "Withdraw")
+    }
+}
+
+fn normalize_phone_digits(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_digit() || (ch == '+' && out.is_empty()) {
+            out.push(ch);
+        }
+    }
+    if let Some(rest) = out.strip_prefix("+84") {
+        format!("0{rest}")
+    } else if out.len() >= 10 && out.starts_with("84") {
+        format!("0{}", &out[2..])
+    } else {
+        out
+    }
 }
 
 pub(crate) fn phone_matches_query(phone: &str, query: &str) -> bool {
-    phone.contains(query)
+    let trimmed_q = query.trim();
+    if trimmed_q.is_empty()
+        || !trimmed_q.chars().all(|c| {
+            c.is_ascii_digit()
+                || c.is_whitespace()
+                || matches!(c, '+' | '-' | '.' | '(' | ')')
+        })
+    {
+        return false;
+    }
+    let norm_q = normalize_phone_digits(trimmed_q);
+    let norm_p = normalize_phone_digits(phone);
+    !norm_q.is_empty() && !norm_p.is_empty() && norm_p.contains(&norm_q)
 }
 
 pub(crate) fn group_matches_search(g: &Group, q_fold: &str) -> bool {
-    q_fold.is_empty() || zalo_storage::fold_vietnamese(&g.name).contains(q_fold)
+    q_fold.is_empty()
+        || zalo_storage::fold_vietnamese(&g.name).contains(q_fold)
+        || zalo_storage::fold_vietnamese(&g.description).contains(q_fold)
+        || g.members
+            .iter()
+            .any(|m| zalo_storage::fold_vietnamese(&m.display_name).contains(q_fold))
 }
 
 #[cfg(test)]
