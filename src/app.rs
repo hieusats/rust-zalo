@@ -31,7 +31,7 @@ use zalo_protocol::endpoints::ServiceDomain;
 use zalo_protocol::models::*;
 
 use crate::doodle::DoodleState;
-use crate::modals::{FoundUserCandidate, HiddenPinMode, ModalAction, ModalsState};
+use crate::modals::{FoundUserCandidate, HiddenPinMode, ModalAction, ModalsState, SyncUiStatus};
 use crate::photo_viewer::{PhotoViewerAction, PhotoViewerState};
 use crate::theme::{
     bi, color_from_rgb, format_short_time, status_dot, truncate_str, zalo_avatar_with_bitmap,
@@ -39,7 +39,8 @@ use crate::theme::{
 };
 
 const THUMB_CACHE_MAX: usize = 128;
-pub(crate) const AVATAR_CACHE_MAX: usize = THUMB_CACHE_MAX;
+pub(crate) const AVATAR_CACHE_MAX: usize = 1024;
+const IMAGE_FETCH_CONCURRENCY: usize = 8;
 const IMAGE_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 pub(crate) const CLOUD_MAX_MSG_ID: &str = "9223372036854775808";
 
@@ -150,9 +151,24 @@ pub(crate) enum AsyncEvent {
         groups: Option<Value>,
     },
     GroupDetailsLoaded(Value),
+    GroupMembersProfilesLoaded {
+        group_id: String,
+        raw: Value,
+    },
     OnlineFriendsLoaded(Value),
     FriendRequestsLoaded(Value),
+    SentFriendRequestsLoaded(Value),
+    BlockedListLoaded(Value),
+    PreloadLastMsgsLoaded(Value),
+    CloudMgetLoaded(Value),
+    GroupCloudMessagesLoaded {
+        conv_id: String,
+        raw: Value,
+    },
     CloudRecentLoaded(Value),
+    SyncCompleted {
+        summary: String,
+    },
     PinnedConvsLoaded(Value),
     MutedConvsLoaded(Value),
     ArchivedConvsLoaded(Value),
@@ -178,6 +194,12 @@ pub(crate) enum AsyncEvent {
     AvDevicesRefreshed {
         devices: DeviceInventory,
         backend: AudioBackendInfo,
+    },
+    AvatarLoaded {
+        key: String,
+        rgba: Vec<u8>,
+        w: u32,
+        h: u32,
     },
     RemoteImageLoaded {
         key: String,
@@ -326,10 +348,20 @@ pub struct ZaloCpuiApp {
     pub(crate) ocr_tool_output: String,
 
     pub(crate) thumb_cache: LruBitmapCache,
+    pub(crate) avatar_cache: LruBitmapCache,
+    pub(crate) image_fetch_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) inflight_images: HashSet<String>,
     pub(crate) failed_images: HashMap<String, Instant>,
     pub(crate) sticker_url_cache: HashMap<String, String>,
     pub(crate) inflight_stickers: HashSet<String>,
+    pub(crate) fetched_cloud_convs: HashSet<String>,
+    pub(crate) sidebar_stub_limit: usize,
+    pub(crate) contacts_display_limit: usize,
+    pub(crate) last_contacts_sub: ContactsSubTab,
+    pub(crate) last_contacts_search: String,
+    pub(crate) sync_in_progress: bool,
+    pub(crate) last_sync_time_ms: Option<i64>,
+    pub(crate) last_sync_summary: String,
 
     // Modals & viewers
     pub(crate) doodle: DoodleState,
@@ -450,10 +482,20 @@ impl ZaloCpuiApp {
             ocr_tool_path: String::new(),
             ocr_tool_output: String::new(),
             thumb_cache: LruBitmapCache::new(THUMB_CACHE_MAX),
+            avatar_cache: LruBitmapCache::new(AVATAR_CACHE_MAX),
+            image_fetch_sem: Arc::new(tokio::sync::Semaphore::new(IMAGE_FETCH_CONCURRENCY)),
             inflight_images: HashSet::new(),
             failed_images: HashMap::new(),
             sticker_url_cache: HashMap::new(),
             inflight_stickers: HashSet::new(),
+            fetched_cloud_convs: HashSet::new(),
+            sidebar_stub_limit: 40,
+            contacts_display_limit: 60,
+            last_contacts_sub: ContactsSubTab::Friends,
+            last_contacts_search: String::new(),
+            sync_in_progress: false,
+            last_sync_time_ms: None,
+            last_sync_summary: String::new(),
             doodle: DoodleState::default(),
             photo_viewer: PhotoViewerState::default(),
             modals: ModalsState::new(),
@@ -522,19 +564,55 @@ impl ZaloCpuiApp {
             self.show_group_add_member = false;
             self.jump_to_bottom_requested = true;
 
+            let target_id = self
+                .engine
+                .active_conv_id
+                .clone()
+                .unwrap_or_else(|| conv_id.to_string());
+            let (is_group, is_cloud) = self
+                .engine
+                .conversations
+                .iter()
+                .find(|c| c.id == target_id)
+                .map(|c| (c.is_group, c.is_cloud))
+                .unwrap_or((prev_unread.1, prev_unread.2));
+
+            if self.is_live_session()
+                && (is_group || is_cloud)
+                && self.engine.active_messages().is_empty()
+                && !self.fetched_cloud_convs.contains(&target_id)
+            {
+                if let Ok(api_cid) = self.resolve_live_target_conv_id(&target_id) {
+                    self.fetched_cloud_convs.insert(target_id.clone());
+                    let api = self.engine.api.clone();
+                    let tx = self.async_tx.clone();
+                    let waker = self.waker();
+                    let local_cid = target_id.clone();
+                    self.rt.spawn(async move {
+                        match api.get_cloud_recent(&api_cid, CLOUD_MAX_MSG_ID, 30).await {
+                            Ok(raw) => {
+                                let _ = tx.send(AsyncEvent::GroupCloudMessagesLoaded {
+                                    conv_id: local_cid,
+                                    raw,
+                                });
+                                if let Some(w) = waker {
+                                    w.wake();
+                                }
+                            }
+                            Err(e) => {
+                                warn!("lazy get_cloud_recent({api_cid}) failed: {e}");
+                            }
+                        }
+                    });
+                }
+            }
+
             if self.is_live_session()
                 && self.engine.settings.send_seen_receipts
                 && prev_unread.0 > 0
             {
                 if let Some(last_msg) = self.engine.active_messages().last().cloned() {
                     let api = self.engine.api.clone();
-                    let is_group = prev_unread.1;
-                    let is_cloud = prev_unread.2;
-                    let target_id = self
-                        .engine
-                        .active_conv_id
-                        .clone()
-                        .unwrap_or_else(|| conv_id.to_string());
                     let my_uid = self
                         .engine
                         .session
@@ -709,22 +787,88 @@ impl ZaloCpuiApp {
                 }
             }));
         }
+        self.trigger_live_message_sync(waker);
+    }
+
+    pub(crate) fn trigger_live_message_sync(&mut self, waker: Waker) {
+        if !self.is_live_session() {
+            return;
+        }
+        if let Some(h) = self.sync_task.take() {
+            h.abort();
+        }
+        self.sync_in_progress = true;
 
         let api = self.engine.api.clone();
         let tx = self.async_tx.clone();
         let lang = self.engine.settings.language;
         let cloud_id = self.engine.cloud_conversation_id();
 
+        let local_groups: HashMap<String, (i64, bool)> = self
+            .engine
+            .groups
+            .iter()
+            .map(|g| {
+                let raw_gid = g
+                    .group_id
+                    .trim_start_matches(limits::GROUPID_PREFIX)
+                    .to_string();
+                let is_placeholder = g.name.trim().is_empty()
+                    || g.name.starts_with("Nhóm Zalo #")
+                    || g.name.starts_with("Group ");
+                (raw_gid, (g.version, is_placeholder))
+            })
+            .collect();
+
+        let known_raw_group_ids: Vec<String> = local_groups.keys().cloned().collect();
+
+        let mut thread_id_local_msg_id: HashMap<String, String> = HashMap::new();
+        for c in &self.engine.conversations {
+            if c.is_cloud {
+                continue;
+            }
+            if let Some(latest_id) = self.engine.messages_by_conv.get(&c.id).and_then(|msgs| {
+                msgs.iter()
+                    .rev()
+                    .find(|m| {
+                        !m.msg_id.is_empty() && m.msg_id.chars().all(|ch| ch.is_ascii_digit())
+                    })
+                    .map(|m| m.msg_id.clone())
+            }) {
+                let key = if c.is_group {
+                    format!("{}_1", c.id.trim_start_matches(limits::GROUPID_PREFIX))
+                } else {
+                    format!("{}_0", c.id)
+                };
+                thread_id_local_msg_id.insert(key, latest_id);
+            }
+        }
+
         self.sync_task = Some(self.rt.spawn(async move {
-            if let Ok(me) = api.get_me().await {
-                let _ = tx.send(AsyncEvent::ProfileMeLoaded(me));
-                waker.wake();
+            match api.get_me().await {
+                Ok(me) => {
+                    let _ = tx.send(AsyncEvent::ProfileMeLoaded(me));
+                    waker.wake();
+                }
+                Err(e) => warn!("get_me failed during sync: {e}"),
             }
 
-            let friends = api.get_friends_list().await.ok();
-            let groups = api.get_group_list_v4().await.ok();
+            let friends = match api.get_friends_list().await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warn!("get_friends_list failed during sync: {e}");
+                    None
+                }
+            };
+            let groups = match api.get_group_list_v4().await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warn!("get_group_list_v4 failed during sync: {e}");
+                    None
+                }
+            };
 
-            let mut grid_ver_map: HashMap<String, i64> = HashMap::new();
+            let mut server_grid_ver_map: HashMap<String, i64> = HashMap::new();
             if let Some(ref g) = groups {
                 if let Some(obj) = g
                     .get("data")
@@ -734,9 +878,10 @@ impl ZaloCpuiApp {
                     for (k, v) in obj {
                         let ver = v
                             .as_i64()
+                            .or_else(|| v.as_u64().map(|n| n as i64))
                             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                             .unwrap_or(0);
-                        grid_ver_map.insert(k.clone(), ver);
+                        server_grid_ver_map.insert(k.clone(), ver);
                     }
                 }
             }
@@ -744,27 +889,99 @@ impl ZaloCpuiApp {
             let _ = tx.send(AsyncEvent::LiveSyncLoaded { friends, groups });
             waker.wake();
 
-            if !grid_ver_map.is_empty() {
-                if let Ok(details) = api.get_group_info(&grid_ver_map).await {
-                    let _ = tx.send(AsyncEvent::GroupDetailsLoaded(details));
-                    waker.wake();
+            let stale_batches = build_stale_group_ver_batches(&server_grid_ver_map, &local_groups, 50);
+            let mut mem_ver_tokens: Vec<String> = Vec::new();
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            let mut uid_to_groups: HashMap<String, Vec<String>> = HashMap::new();
+            let mut hydrated_batches = 0usize;
+
+            for batch in stale_batches {
+                match api.get_group_info(&batch).await {
+                    Ok(details) => {
+                        hydrated_batches += 1;
+                        collect_group_mem_ver_tokens(
+                            &details,
+                            400,
+                            &mut seen_tokens,
+                            &mut mem_ver_tokens,
+                            &mut uid_to_groups,
+                        );
+                        let _ = tx.send(AsyncEvent::GroupDetailsLoaded(details));
+                        waker.wake();
+                    }
+                    Err(e) => {
+                        warn!("get_group_info batch ({} groups) failed: {e}", batch.len());
+                    }
                 }
             }
 
-            let (onl, reqs, pins, mutes, arch, lbls, todos, qms, cloud, sticker_cats_raw) = tokio::join!(
+            for chunk in mem_ver_tokens.chunks(100) {
+                match api.get_group_members_profiles(chunk).await {
+                    Ok(raw) => {
+                        for (group_id, filtered) in split_profiles_by_group(&raw, &uid_to_groups) {
+                            let _ = tx.send(AsyncEvent::GroupMembersProfilesLoaded {
+                                group_id,
+                                raw: filtered,
+                            });
+                        }
+                        waker.wake();
+                    }
+                    Err(e) => {
+                        warn!("get_group_members_profiles ({} tokens) failed: {e}", chunk.len());
+                    }
+                }
+            }
+
+            let mut all_raw_group_ids: Vec<String> = server_grid_ver_map
+                .keys()
+                .chain(known_raw_group_ids.iter())
+                .cloned()
+                .collect();
+            all_raw_group_ids.sort();
+            all_raw_group_ids.dedup();
+
+            let (
+                onl,
+                reqs_in,
+                reqs_out,
+                blocked,
+                pins,
+                mutes,
+                arch,
+                lbls,
+                todos,
+                qms,
+                preload,
+                mget_chunks,
+                cloud,
+                sticker_cats_raw,
+            ) = tokio::join!(
                 api.get_online_friends(),
                 api.get_friend_requests(false),
+                api.get_friend_requests(true),
+                api.get_blocked_list(1, 200),
                 api.get_pinned_convs(),
                 api.get_muted_convs(),
                 api.get_archived_convs(),
                 api.get_conv_labels(),
                 api.list_personal_todos("", 0, 50, json!({ "role": "all" })),
                 api.list_quick_messages(0, lang),
+                api.get_last_messages_for_preview(&thread_id_local_msg_id),
+                async {
+                    let mut out = Vec::new();
+                    for chunk in all_raw_group_ids.chunks(50) {
+                        match api.get_cloud_mget(chunk).await {
+                            Ok(v) => out.push(v),
+                            Err(e) => warn!("get_cloud_mget chunk ({} groups) failed: {e}", chunk.len()),
+                        }
+                    }
+                    out
+                },
                 async {
                     if cloud_id == "cloud_of_me" {
                         Ok(Value::Null)
                     } else {
-                        api.get_cloud_recent(&cloud_id, CLOUD_MAX_MSG_ID, 30).await
+                        api.get_cloud_recent(&cloud_id, CLOUD_MAX_MSG_ID, 50).await
                     }
                 },
                 api.get_sticker_categories(),
@@ -773,8 +990,14 @@ impl ZaloCpuiApp {
             if let Ok(v) = onl {
                 let _ = tx.send(AsyncEvent::OnlineFriendsLoaded(v));
             }
-            if let Ok(v) = reqs {
+            if let Ok(v) = reqs_in {
                 let _ = tx.send(AsyncEvent::FriendRequestsLoaded(v));
+            }
+            if let Ok(v) = reqs_out {
+                let _ = tx.send(AsyncEvent::SentFriendRequestsLoaded(v));
+            }
+            if let Ok(v) = blocked {
+                let _ = tx.send(AsyncEvent::BlockedListLoaded(v));
             }
             if let Ok(v) = pins {
                 let _ = tx.send(AsyncEvent::PinnedConvsLoaded(v));
@@ -794,10 +1017,21 @@ impl ZaloCpuiApp {
             if let Ok(v) = qms {
                 let _ = tx.send(AsyncEvent::QuickMessagesSynced(v));
             }
-            if let Ok(v) = cloud {
-                if !v.is_null() {
+            match preload {
+                Ok(v) => {
+                    let _ = tx.send(AsyncEvent::PreloadLastMsgsLoaded(v));
+                }
+                Err(e) => warn!("get_last_messages_for_preview failed: {e}"),
+            }
+            for v in mget_chunks {
+                let _ = tx.send(AsyncEvent::CloudMgetLoaded(v));
+            }
+            match cloud {
+                Ok(v) if !v.is_null() => {
                     let _ = tx.send(AsyncEvent::CloudRecentLoaded(v));
                 }
+                Ok(_) => {}
+                Err(e) => warn!("get_cloud_recent({cloud_id}) failed: {e}"),
             }
             if let Ok(v) = sticker_cats_raw {
                 let mut parsed = parse_sticker_categories_response(&v);
@@ -820,8 +1054,58 @@ impl ZaloCpuiApp {
                     let _ = tx.send(AsyncEvent::StickerCategoriesLoaded(parsed));
                 }
             }
+            let summary = format!(
+                "{} • {} {} ({} {})",
+                bi(lang, "Đồng bộ hoàn tất", "Sync complete"),
+                all_raw_group_ids.len(),
+                bi(lang, "nhóm", "groups"),
+                hydrated_batches,
+                bi(lang, "lô cập nhật", "batches")
+            );
+            let _ = tx.send(AsyncEvent::SyncCompleted { summary });
             waker.wake();
         }));
+    }
+
+    pub(crate) fn request_message_sync_action(&mut self, ui: &mut Ui<'_>) {
+        let lang = self.engine.settings.language;
+        if self.is_live_session() {
+            let w = ui.waker();
+            self.trigger_live_message_sync(w);
+            ui.toast(bi(lang, "Đang đồng bộ tin nhắn...", "Syncing messages..."));
+        } else {
+            self.sync_in_progress = false;
+            self.last_sync_time_ms = Some(chrono::Utc::now().timestamp_millis());
+            self.last_sync_summary = bi(
+                lang,
+                "Dữ liệu Demo cục bộ đã sẵn sàng",
+                "Local Demo workspace up to date",
+            )
+            .to_string();
+            ui.toast(bi(
+                lang,
+                "Đã làm mới trạng thái đồng bộ (Demo)",
+                "Sync status refreshed (Demo)",
+            ))
+            .success();
+        }
+    }
+
+    pub(crate) fn trigger_mobile_sync_wakeup(&self) {
+        if !self.is_live_session() {
+            return;
+        }
+        if let Some(ref handle) = self.engine.socket_handle {
+            if let Err(e) = handle.request_mobile_sync() {
+                warn!("request_mobile_sync WS send failed: {e}");
+            }
+        }
+        let api = self.engine.api.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = api.request_transfer_sync().await {
+                warn!("request_transfer_sync failed: {e}");
+            }
+        });
     }
 
     pub(crate) fn request_live_qr(&mut self, waker: Waker) {
@@ -1009,10 +1293,17 @@ impl ZaloCpuiApp {
             });
         }
         self.thumb_cache.clear();
+        self.avatar_cache.clear();
         self.inflight_images.clear();
         self.failed_images.clear();
         self.sticker_url_cache.clear();
         self.inflight_stickers.clear();
+        self.fetched_cloud_convs.clear();
+        self.sidebar_stub_limit = 40;
+        self.contacts_display_limit = 60;
+        self.sync_in_progress = false;
+        self.last_sync_time_ms = None;
+        self.last_sync_summary.clear();
         self.qr_bitmap = None;
         self.qr_loaded_at = None;
         self.composer_text.clear();
@@ -1046,8 +1337,97 @@ impl ZaloCpuiApp {
         Some(bmp)
     }
 
-    /// Return cached remote CDN bitmap if loaded, otherwise spawn a single non-blocking
-    /// off-thread download via `api.download_bytes` -> `AsyncEvent::RemoteImageLoaded`.
+    pub(crate) fn get_or_fetch_remote_avatar(&mut self, url: &str) -> Option<Bitmap> {
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        {
+            return None;
+        }
+        if let Some(bmp) = self.avatar_cache.get(trimmed) {
+            return Some(bmp);
+        }
+        if self.inflight_images.contains(trimmed) {
+            return None;
+        }
+        if let Some(failed_at) = self.failed_images.get(trimmed) {
+            if failed_at.elapsed() < IMAGE_RETRY_COOLDOWN {
+                return None;
+            }
+            self.failed_images.remove(trimmed);
+        }
+        self.inflight_images.insert(trimmed.to_string());
+        let api = self.engine.api.clone();
+        let tx = self.async_tx.clone();
+        let waker = self.waker();
+        let sem = self.image_fetch_sem.clone();
+        let disk_path = avatar_disk_cache_path(&self.engine.data_dir, trimmed);
+        let key = trimmed.to_string();
+        self.rt.spawn(async move {
+            if let Ok(cached_bytes) = tokio::fs::read(&disk_path).await {
+                if !cached_bytes.is_empty() {
+                    let dec_res = tokio::task::spawn_blocking(move || {
+                        zalo_native::zimage::decode_bytes_rgba(&cached_bytes)
+                    })
+                    .await;
+                    if let Ok(Ok(dec)) = dec_res {
+                        let _ = tx.send(AsyncEvent::AvatarLoaded {
+                            key,
+                            rgba: dec.rgba,
+                            w: dec.width,
+                            h: dec.height,
+                        });
+                        if let Some(w) = waker {
+                            w.wake();
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let _permit = sem.acquire_owned().await;
+            match api.download_bytes(&key).await {
+                Ok(bytes) => {
+                    let dec_res = tokio::task::spawn_blocking(move || {
+                        let dec = zalo_native::zimage::decode_bytes_rgba(&bytes);
+                        (bytes, dec)
+                    })
+                    .await;
+                    match dec_res {
+                        Ok((raw_bytes, Ok(dec))) => {
+                            if let Some(parent) = disk_path.parent() {
+                                let _ = tokio::fs::create_dir_all(parent).await;
+                            }
+                            let _ = tokio::fs::write(&disk_path, &raw_bytes).await;
+                            let _ = tx.send(AsyncEvent::AvatarLoaded {
+                                key,
+                                rgba: dec.rgba,
+                                w: dec.width,
+                                h: dec.height,
+                            });
+                        }
+                        Ok((_, Err(e))) => {
+                            warn!("remote avatar decode failed for {key}: {e}");
+                            let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
+                        }
+                        Err(e) => {
+                            warn!("remote avatar decode task failed for {key}: {e}");
+                            let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("remote avatar fetch failed for {key}: {e}");
+                    let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
+                }
+            }
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+        None
+    }
+
     pub(crate) fn get_or_fetch_remote_image(&mut self, url: &str) -> Option<Bitmap> {
         let trimmed = url.trim();
         if trimmed.is_empty()
@@ -1071,8 +1451,10 @@ impl ZaloCpuiApp {
         let api = self.engine.api.clone();
         let tx = self.async_tx.clone();
         let waker = self.waker();
+        let sem = self.image_fetch_sem.clone();
         let key = trimmed.to_string();
         self.rt.spawn(async move {
+            let _permit = sem.acquire_owned().await;
             match api.download_bytes(&key).await {
                 Ok(bytes) => {
                     let dec_res = tokio::task::spawn_blocking(move || {
@@ -1088,12 +1470,18 @@ impl ZaloCpuiApp {
                                 h: dec.height,
                             });
                         }
-                        _ => {
+                        Ok(Err(e)) => {
+                            warn!("remote image decode failed for {key}: {e}");
+                            let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
+                        }
+                        Err(e) => {
+                            warn!("remote image decode task failed for {key}: {e}");
                             let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    warn!("remote image fetch failed for {key}: {e}");
                     let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
                 }
             }
@@ -1235,6 +1623,26 @@ impl ZaloCpuiApp {
         );
     }
 
+    pub(crate) fn resolve_live_target_conv_id(&self, cid: &str) -> Result<String, String> {
+        if cid != "cloud_of_me" {
+            return Ok(cid.to_string());
+        }
+        self.engine
+            .session_meta
+            .send2me_id
+            .clone()
+            .filter(|s| !s.trim().is_empty() && s != "cloud_of_me")
+            .or_else(|| {
+                self.engine
+                    .api
+                    .send2me_id()
+                    .filter(|s| !s.trim().is_empty() && s != "cloud_of_me")
+            })
+            .ok_or_else(|| {
+                "Cloud of Me send2me_id unavailable; sync or sign in again".to_string()
+            })
+    }
+
     pub(crate) fn dispatch_live_message_send(
         &self,
         cid: &str,
@@ -1247,9 +1655,23 @@ impl ZaloCpuiApp {
         if !self.is_live_session() {
             return;
         }
+        let local_conv_id = cid.to_string();
+        let local_msg_id = msg.msg_id.clone();
+        let target_conv_id = match self.resolve_live_target_conv_id(cid) {
+            Ok(id) => id,
+            Err(reason) => {
+                warn!("Live send blocked for {local_conv_id} ({local_msg_id}): {reason}");
+                let _ = self.async_tx.send(AsyncEvent::MessageSendFailed {
+                    conv_id: local_conv_id,
+                    msg_id: local_msg_id,
+                    reason,
+                });
+                waker.wake();
+                return;
+            }
+        };
         let api = self.engine.api.clone();
         let tx = self.async_tx.clone();
-        let conv_id = cid.to_string();
         let is_group = self
             .engine
             .conversations
@@ -1257,9 +1679,11 @@ impl ZaloCpuiApp {
             .find(|c| c.id == cid)
             .map(|c| c.is_group)
             .unwrap_or(false);
-        let local_msg_id = msg.msg_id.clone();
         let content = msg.content.clone();
-        let client_id = msg.timestamp_ms;
+        let client_id = msg
+            .cli_msg_id
+            .parse::<i64>()
+            .unwrap_or(msg.timestamp_ms);
         let ttl = msg.ttl_secs;
         let quote = msg.quote.clone();
         let mentions = msg.mentions.clone();
@@ -1267,7 +1691,7 @@ impl ZaloCpuiApp {
         self.rt.spawn(async move {
             let res: anyhow::Result<Value> = if let Some(wire_b64) = e2ee_wire_b64 {
                 if is_group_e2ee {
-                    api.send_e2ee_message_group(&conv_id, &wire_b64, client_id)
+                    api.send_e2ee_message_group(&target_conv_id, &wire_b64, client_id)
                         .await
                 } else {
                     let entries: Vec<Value> = per_device_wire
@@ -1279,11 +1703,11 @@ impl ZaloCpuiApp {
                             })
                         })
                         .collect();
-                    api.send_e2ee_message_1_1(&conv_id, &entries, client_id)
+                    api.send_e2ee_message_1_1(&target_conv_id, &entries, client_id)
                         .await
                 }
             } else if let Some(ref q) = quote {
-                api.send_quote(&conv_id, is_group, &content, q, client_id)
+                api.send_quote(&target_conv_id, is_group, &content, q, client_id)
                     .await
             } else if is_group && !mentions.is_empty() {
                 let m_arr: Vec<Value> = mentions
@@ -1297,16 +1721,23 @@ impl ZaloCpuiApp {
                         })
                     })
                     .collect();
-                api.send_mention(&conv_id, &content, json!(m_arr), client_id)
+                api.send_mention(&target_conv_id, &content, json!(m_arr), client_id)
                     .await
             } else if ttl > 0 {
-                api.send_text_with_ttl(&conv_id, is_group, &content, client_id, ttl)
-                    .await
+                api.send_text_with_ttl(
+                    &target_conv_id,
+                    is_group,
+                    &content,
+                    client_id,
+                    ttl.saturating_mul(1000),
+                )
+                .await
             } else {
-                api.send_text(&conv_id, is_group, &content, client_id).await
+                api.send_text(&target_conv_id, is_group, &content, client_id)
+                    .await
             };
 
-            emit_live_send_result(&tx, conv_id, local_msg_id, res);
+            emit_live_send_result(&tx, local_conv_id, local_msg_id, res);
             waker.wake();
         });
     }
@@ -1326,16 +1757,212 @@ impl ZaloCpuiApp {
                 let _ = self.engine.storage.upsert_message(m);
             }
         }
-        let wire = if msg.e2ee_status == msg_type::E2EE {
-            self.engine.encrypt_outgoing_for_wire(conv_id, &msg.content).ok().flatten()
-        } else {
-            None
-        };
-        let (wire_b64, per_dev, is_grp) = match wire {
-            Some(w) => (Some(w.wire_b64), w.per_device_wire, w.is_group_e2ee),
-            None => (None, vec![], false),
-        };
-        self.dispatch_live_message_send(conv_id, &msg, wire_b64, per_dev, is_grp, ui.waker());
+        if !self.is_live_session() {
+            return;
+        }
+
+        let waker = ui.waker();
+        match classify_retry_kind(&msg) {
+            RetrySendKind::Text => {
+                let wire = if msg.e2ee_status == msg_type::E2EE {
+                    self.engine
+                        .encrypt_outgoing_for_wire(conv_id, &msg.content)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let (wire_b64, per_dev, is_grp) = match wire {
+                    Some(w) => (Some(w.wire_b64), w.per_device_wire, w.is_group_e2ee),
+                    None => (None, vec![], false),
+                };
+                self.dispatch_live_message_send(conv_id, &msg, wire_b64, per_dev, is_grp, waker);
+            }
+            kind => {
+                let local_cid = conv_id.to_string();
+                let local_msg_id = msg.msg_id.clone();
+                let target_cid = match self.resolve_live_target_conv_id(conv_id) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        warn!("Retry blocked for {local_cid} ({local_msg_id}): {reason}");
+                        let _ = self.async_tx.send(AsyncEvent::MessageSendFailed {
+                            conv_id: local_cid,
+                            msg_id: local_msg_id,
+                            reason,
+                        });
+                        waker.wake();
+                        return;
+                    }
+                };
+                let is_group = self
+                    .engine
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == conv_id)
+                    .is_some_and(|c| c.is_group);
+                let client_id = msg
+                    .cli_msg_id
+                    .parse::<i64>()
+                    .unwrap_or(msg.timestamp_ms);
+                let api = self.engine.api.clone();
+                let tx = self.async_tx.clone();
+
+                match kind {
+                    RetrySendKind::Photo => {
+                        let Some(lp) = msg.attachment.as_ref().and_then(|a| a.local_path.clone()) else {
+                            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason: "Missing local photo path for retry".into(),
+                            });
+                            waker.wake();
+                            return;
+                        };
+                        let img_dims = msg.attachment.as_ref().and_then(|a| a.width.zip(a.height));
+                        let fpath = PathBuf::from(lp);
+                        self.rt.spawn(async move {
+                            let res = match tokio::fs::read(&fpath).await {
+                                Ok(bytes) => {
+                                    let fname = fpath
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("photo.png")
+                                        .to_string();
+                                    let (img_w, img_h) = img_dims.unwrap_or_else(|| {
+                                        image::image_dimensions(&fpath).unwrap_or((0, 0))
+                                    });
+                                    api.send_photo_multipart(
+                                        &target_cid, is_group, &fname, bytes, img_w, img_h, "",
+                                        client_id,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(anyhow::anyhow!(e)),
+                            };
+                            emit_live_send_result(&tx, local_cid, local_msg_id, res);
+                            waker.wake();
+                        });
+                    }
+                    RetrySendKind::File => {
+                        let Some(lp) = msg.attachment.as_ref().and_then(|a| a.local_path.clone()) else {
+                            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason: "Missing local file path for retry".into(),
+                            });
+                            waker.wake();
+                            return;
+                        };
+                        let fpath = PathBuf::from(lp);
+                        self.rt.spawn(async move {
+                            let res = api
+                                .send_file_multipart(&target_cid, is_group, &fpath, client_id)
+                                .await;
+                            emit_live_send_result(&tx, local_cid, local_msg_id, res);
+                            waker.wake();
+                        });
+                    }
+                    RetrySendKind::Voice => {
+                        let Some(lp) = msg.attachment.as_ref().and_then(|a| a.local_path.clone()) else {
+                            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason: "Missing local voice path for retry".into(),
+                            });
+                            waker.wake();
+                            return;
+                        };
+                        let fname = Path::new(&lp)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("voice.wav")
+                            .to_string();
+                        self.rt.spawn(async move {
+                            let res = match tokio::fs::read(&lp).await {
+                                Ok(bytes) => {
+                                    api.send_voice_multipart(
+                                        &target_cid, is_group, &fname, bytes, client_id,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(anyhow::anyhow!(e)),
+                            };
+                            emit_live_send_result(&tx, local_cid, local_msg_id, res);
+                            waker.wake();
+                        });
+                    }
+                    RetrySendKind::Gif => {
+                        let url = msg
+                            .attachment
+                            .as_ref()
+                            .and_then(|a| a.url.clone().or_else(|| a.thumb_url.clone()));
+                        let thumb = msg
+                            .attachment
+                            .as_ref()
+                            .and_then(|a| a.thumb_url.clone().or_else(|| a.url.clone()));
+                        let Some(href) = url else {
+                            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason: "Missing GIF URL for retry".into(),
+                            });
+                            waker.wake();
+                            return;
+                        };
+                        let thumb_url = thumb.unwrap_or_else(|| href.clone());
+                        let w = msg.attachment.as_ref().and_then(|a| a.width).unwrap_or(320);
+                        let h = msg.attachment.as_ref().and_then(|a| a.height).unwrap_or(240);
+                        let title = msg.content.clone();
+                        self.rt.spawn(async move {
+                            let res = api
+                                .send_gif(
+                                    &target_cid, is_group, &href, &thumb_url, w, h, &title,
+                                    client_id,
+                                )
+                                .await;
+                            emit_live_send_result(&tx, local_cid, local_msg_id, res);
+                            waker.wake();
+                        });
+                    }
+                    RetrySendKind::Sticker => {
+                        let Some(sid_str) = msg.sticker_id.as_deref() else {
+                            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason: "Missing sticker ID for retry".into(),
+                            });
+                            waker.wake();
+                            return;
+                        };
+                        let Ok(sid) = sid_str.parse::<i32>() else {
+                            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason: format!("Invalid sticker ID '{sid_str}' for retry"),
+                            });
+                            waker.wake();
+                            return;
+                        };
+                        let (cate_id, stype) = self
+                            .engine
+                            .sticker_categories
+                            .iter()
+                            .flat_map(|c| c.stickers.iter())
+                            .find(|s| s.id == sid_str)
+                            .map(|s| (s.cate_id, s.sticker_type))
+                            .unwrap_or((0, 1));
+                        self.rt.spawn(async move {
+                            let res = api
+                                .send_sticker(&target_cid, is_group, sid, cate_id, stype, client_id)
+                                .await;
+                            emit_live_send_result(&tx, local_cid, local_msg_id, res);
+                            waker.wake();
+                        });
+                    }
+                    RetrySendKind::Text => unreachable!(),
+                }
+            }
+        }
     }
 
     pub(crate) fn send_attachment_and_sync(
@@ -1358,10 +1985,23 @@ impl ZaloCpuiApp {
                 .success();
 
                 if self.is_live_session() {
+                    let local_cid = conv_id.to_string();
+                    let local_msg_id = sent.msg_id.clone();
+                    let target_cid = match self.resolve_live_target_conv_id(conv_id) {
+                        Ok(id) => id,
+                        Err(reason) => {
+                            warn!("Live attachment send blocked for {local_cid}: {reason}");
+                            let _ = self.async_tx.send(AsyncEvent::MessageSendFailed {
+                                conv_id: local_cid,
+                                msg_id: local_msg_id,
+                                reason,
+                            });
+                            return;
+                        }
+                    };
                     let api = self.engine.api.clone();
                     let tx = self.async_tx.clone();
                     let w = ui.waker();
-                    let cid = conv_id.to_string();
                     let is_group = self
                         .engine
                         .conversations
@@ -1379,7 +2019,6 @@ impl ZaloCpuiApp {
                         .cli_msg_id
                         .parse::<i64>()
                         .unwrap_or(sent.timestamp_ms);
-                    let local_msg_id = sent.msg_id.clone();
 
                     self.rt.spawn(async move {
                         let res = if is_photo {
@@ -1394,17 +2033,18 @@ impl ZaloCpuiApp {
                                         image::image_dimensions(&fpath).unwrap_or((0, 0))
                                     });
                                     api.send_photo_multipart(
-                                        &cid, is_group, &fname, bytes, img_w, img_h, "", client_id,
+                                        &target_cid, is_group, &fname, bytes, img_w, img_h, "",
+                                        client_id,
                                     )
                                     .await
                                 }
                                 Err(e) => Err(anyhow::anyhow!(e)),
                             }
                         } else {
-                            api.send_file_multipart(&cid, is_group, &fpath, client_id)
+                            api.send_file_multipart(&target_cid, is_group, &fpath, client_id)
                                 .await
                         };
-                        emit_live_send_result(&tx, cid, local_msg_id, res);
+                        emit_live_send_result(&tx, local_cid, local_msg_id, res);
                         w.wake();
                     });
                 }
@@ -1603,6 +2243,58 @@ impl ZaloCpuiApp {
                         ui.toast(bi(lang, "Đã lưu cài đặt cục bộ (Demo mode)", "Saved locally (Demo mode)")).success();
                     }
                 }
+                ModalAction::SyncMessagesNow => {
+                    self.request_message_sync_action(ui);
+                }
+                ModalAction::RequestMobileSync => {
+                    if self.is_live_session() {
+                        if let Some(ref handle) = self.engine.socket_handle {
+                            if let Err(e) = handle.request_mobile_sync() {
+                                warn!("request_mobile_sync WS failed: {e}");
+                            }
+                        }
+                        let api = self.engine.api.clone();
+                        let tx = self.async_tx.clone();
+                        let w = ui.waker();
+                        self.rt.spawn(async move {
+                            let (text, is_err) = match api.request_transfer_sync().await {
+                                Ok(_) => (
+                                    bi(
+                                        lang,
+                                        "Đã gửi yêu cầu đồng bộ tin nhắn từ điện thoại!",
+                                        "Requested message sync from phone!",
+                                    )
+                                    .to_string(),
+                                    false,
+                                ),
+                                Err(e) => {
+                                    warn!("request_transfer_sync failed: {e}");
+                                    (
+                                        format!(
+                                            "{}: {e}",
+                                            bi(
+                                                lang,
+                                                "Lỗi yêu cầu đồng bộ điện thoại",
+                                                "Mobile sync request failed"
+                                            )
+                                        ),
+                                        true,
+                                    )
+                                }
+                            };
+                            let _ = tx.send(AsyncEvent::ToastNotice { text, is_err });
+                            w.wake();
+                        });
+                        let w2 = ui.waker();
+                        self.trigger_live_message_sync(w2);
+                    } else {
+                        ui.toast(bi(
+                            lang,
+                            "Chế độ Demo: đăng nhập Zalo live để đồng bộ từ điện thoại.",
+                            "Demo mode: sign in to live Zalo to sync from phone.",
+                        ));
+                    }
+                }
                 ModalAction::JumpToBlockedUsers => {
                     self.nav_tab = NavTab::Contacts;
                     self.contacts_sub = ContactsSubTab::Blocked;
@@ -1787,10 +2479,17 @@ impl ZaloCpuiApp {
                     match self.engine.switch_account(&uid) {
                         Ok(()) => {
                             self.thumb_cache.clear();
+                            self.avatar_cache.clear();
                             self.inflight_images.clear();
                             self.failed_images.clear();
                             self.sticker_url_cache.clear();
                             self.inflight_stickers.clear();
+                            self.fetched_cloud_convs.clear();
+                            self.sidebar_stub_limit = 40;
+                            self.contacts_display_limit = 60;
+                            self.sync_in_progress = false;
+                            self.last_sync_time_ms = None;
+                            self.last_sync_summary.clear();
                             apply_initial_tab_selection(&mut self.engine, self.nav_tab);
                             self.composer_text = self
                                 .engine
@@ -2080,7 +2779,7 @@ impl ZaloCpuiApp {
                         q.scanned_user_avatar = Some(avatar.clone());
                     }
                     if !avatar.is_empty() {
-                        let _ = self.get_or_fetch_remote_image(&avatar);
+                        let _ = self.get_or_fetch_remote_avatar(&avatar);
                     }
                     self.login_status = format!(
                         "{} {name} — {}",
@@ -2155,69 +2854,105 @@ impl ZaloCpuiApp {
                 AsyncEvent::GroupDetailsLoaded(raw) => {
                     let _ = self.engine.ingest_group_details(&raw);
                 }
+                AsyncEvent::GroupMembersProfilesLoaded { group_id, raw } => {
+                    if !group_id.is_empty() {
+                        if let Err(e) = self.engine.ingest_group_members_profiles(&group_id, &raw) {
+                            warn!("ingest_group_members_profiles({group_id}) failed: {e}");
+                        }
+                    }
+                }
                 AsyncEvent::OnlineFriendsLoaded(raw) => {
-                    if let Some(arr) = raw["data"]["onlines"].as_array().or_else(|| raw["data"].as_array()) {
+                    if let Some(arr) = raw["data"]["onlines"]
+                        .as_array()
+                        .or_else(|| raw["data"].as_array())
+                    {
                         let online_ids: HashSet<String> = arr
                             .iter()
                             .filter_map(|v| {
                                 v["userId"]
                                     .as_str()
-                                    .or_else(|| v.as_str())
-                                    .map(|s| s.to_string())
+                                    .map(str::to_string)
+                                    .or_else(|| v["userId"].as_i64().map(|n| n.to_string()))
+                                    .or_else(|| v["userId"].as_u64().map(|n| n.to_string()))
+                                    .or_else(|| v.as_str().map(str::to_string))
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
                             })
                             .collect();
                         for f in &mut self.engine.friends {
-                            f.is_online = online_ids.contains(&f.user_id);
+                            let next = online_ids.contains(&f.user_id);
+                            if f.is_online != next {
+                                f.is_online = next;
+                                let _ = self.engine.storage.upsert_friend(f);
+                            }
                         }
                         for c in &mut self.engine.conversations {
                             if !c.is_group && !c.is_cloud {
-                                c.is_online = online_ids.contains(&c.id);
+                                let next = online_ids.contains(&c.id);
+                                if c.is_online != next {
+                                    c.is_online = next;
+                                    let _ = self.engine.storage.upsert_conversation(c);
+                                }
                             }
                         }
+                        self.engine.sort_contacts_and_groups();
                     }
                 }
                 AsyncEvent::FriendRequestsLoaded(raw) => {
-                    if let Some(arr) = raw["data"]["recommItems"]
-                        .as_array()
-                        .or_else(|| raw["data"].as_array())
-                    {
-                        for item in arr {
-                            let info = item.get("dataInfo").unwrap_or(item);
-                            let recomm_type = item
-                                .get("recommType")
-                                .or_else(|| info.get("recommType"))
-                                .and_then(|v| v.as_i64());
-                            if recomm_type.is_some_and(|t| t != 2) {
-                                continue;
-                            }
-                            let uid = info["userId"]
-                                .as_str()
-                                .or_else(|| info["uid"].as_str())
-                                .unwrap_or_default();
-                            if !uid.is_empty() {
-                                let name = info["displayName"]
-                                    .as_str()
-                                    .or_else(|| info["zaloName"].as_str())
-                                    .unwrap_or(uid);
-                                let msg = info["fReqMessage"]
-                                    .as_str()
-                                    .or_else(|| info["message"].as_str())
-                                    .unwrap_or("Kết bạn Zalo!");
-                                let _ = self
-                                    .engine
-                                    .add_friend_local_or_request(uid, name, "", msg, true);
+                    self.ingest_friend_requests_value(&raw, true);
+                }
+                AsyncEvent::SentFriendRequestsLoaded(raw) => {
+                    self.ingest_friend_requests_value(&raw, false);
+                }
+                AsyncEvent::BlockedListLoaded(raw) => {
+                    if let Err(e) = self.engine.ingest_blocked_list(&raw) {
+                        warn!("ingest_blocked_list failed: {e}");
+                    }
+                }
+                AsyncEvent::PreloadLastMsgsLoaded(raw) => {
+                    if let Err(e) = self.engine.ingest_preload_last_msgs(&raw) {
+                        warn!("ingest_preload_last_msgs failed: {e}");
+                    }
+                }
+                AsyncEvent::CloudMgetLoaded(raw) => {
+                    let data = raw.get("data").unwrap_or(&raw);
+                    if let Some(gm_obj) = data.get("groupMsgs").and_then(|v| v.as_object()) {
+                        for (gid, val) in gm_obj {
+                            if let Err(e) = self.engine.ingest_group_cloud_messages(gid, val) {
+                                warn!("ingest_group_cloud_messages({gid}) failed: {e}");
                             }
                         }
+                    } else if let Err(e) = self.engine.ingest_group_cloud_messages("", &raw) {
+                        warn!("ingest_group_cloud_messages(mget) failed: {e}");
+                    }
+                }
+                AsyncEvent::GroupCloudMessagesLoaded { conv_id, raw } => {
+                    if let Err(e) = self.engine.ingest_group_cloud_messages(&conv_id, &raw) {
+                        warn!("ingest_group_cloud_messages({conv_id}) failed: {e}");
                     }
                 }
                 AsyncEvent::CloudRecentLoaded(raw) => {
                     let _ = self.engine.ingest_cloud_messages(&raw);
                 }
+                AsyncEvent::SyncCompleted { summary } => {
+                    self.sync_in_progress = false;
+                    self.last_sync_time_ms = Some(chrono::Utc::now().timestamp_millis());
+                    self.last_sync_summary = summary;
+                }
                 AsyncEvent::PinnedConvsLoaded(raw) => {
                     if let Some(arr) = raw["data"]["conversations"].as_array() {
                         for idv in arr {
-                            if let Some(cid) = idv.as_str() {
-                                if let Some(c) = self.engine.conversations.iter_mut().find(|c| c.id == cid) {
+                            let raw_id = idv
+                                .as_str()
+                                .map(str::to_string)
+                                .or_else(|| idv.as_i64().map(|n| n.to_string()))
+                                .or_else(|| idv.as_u64().map(|n| n.to_string()));
+                            if let Some(cid) = raw_id
+                                .as_deref()
+                                .and_then(zalo_core::normalize_pinned_conv_id)
+                            {
+                                if let Some(c) =
+                                    self.engine.conversations.iter_mut().find(|c| c.id == cid)
+                                {
                                     c.pinned = true;
                                     let _ = self.engine.storage.upsert_conversation(c);
                                 }
@@ -2273,15 +3008,17 @@ impl ZaloCpuiApp {
                     }
                 }
                 AsyncEvent::ArchivedConvsLoaded(raw) => {
-                    if let Some(arr) = raw["data"]["conversations"].as_array() {
-                        for item in arr {
-                            if let Some(cid) = item.as_str().or_else(|| item["id"].as_str()) {
-                                if let Some(c) = self.engine.conversations.iter_mut().find(|c| c.id == cid) {
-                                    c.archived = true;
-                                    let _ = self.engine.storage.upsert_conversation(c);
-                                }
+                    let archived_ids = zalo_core::parse_archived_conv_ids(&raw);
+                    if !archived_ids.is_empty() {
+                        for cid in archived_ids {
+                            if let Some(c) =
+                                self.engine.conversations.iter_mut().find(|c| c.id == cid)
+                            {
+                                c.archived = true;
+                                let _ = self.engine.storage.upsert_conversation(c);
                             }
                         }
+                        self.engine.sort_conversations();
                     }
                 }
                 AsyncEvent::ConvLabelsLoaded(raw) => {
@@ -2405,6 +3142,13 @@ impl ZaloCpuiApp {
                         "Audio/video devices refreshed",
                     ))
                     .success();
+                }
+                AsyncEvent::AvatarLoaded { key, rgba, w, h } => {
+                    self.inflight_images.remove(&key);
+                    self.failed_images.remove(&key);
+                    if let Some(bmp) = Bitmap::from_rgba(w, h, rgba) {
+                        self.avatar_cache.insert(key, bmp);
+                    }
                 }
                 AsyncEvent::RemoteImageLoaded { key, rgba, w, h } => {
                     self.inflight_images.remove(&key);
@@ -2538,6 +3282,10 @@ impl ZaloCpuiApp {
                     msg_id,
                     reason,
                 } => {
+                    self.log_info(
+                        LogChannel::Net,
+                        &format!("MessageSendFailed conv={conv_id} msg={msg_id}: {reason}"),
+                    );
                     self.engine.mark_message_send_failed(&conv_id, &msg_id);
                     ui.toast(format!("{}: {reason}", bi(lang, "Gửi thất bại", "Send failed")))
                         .danger();
@@ -2865,7 +3613,15 @@ impl App for ZaloCpuiApp {
             }
         }
 
-        let modal_actions = self.modals.show_all(ui, &mut self.engine, &colors);
+        let sync_status = SyncUiStatus {
+            in_progress: self.sync_in_progress,
+            last_sync_time_ms: self.last_sync_time_ms,
+            summary: &self.last_sync_summary,
+            is_live: self.is_live_session(),
+        };
+        let modal_actions = self
+            .modals
+            .show_all(ui, &mut self.engine, &colors, &sync_status);
         if !modal_actions.is_empty() {
             self.apply_modal_actions(modal_actions, ui);
         }
@@ -2888,7 +3644,7 @@ impl ZaloCpuiApp {
             .as_ref()
             .and_then(|q| q.scanned_user_avatar.clone())
             .unwrap_or_default();
-        let scanned_avatar_bmp = self.get_or_fetch_remote_image(&scanned_avatar_url);
+        let scanned_avatar_bmp = self.get_or_fetch_remote_avatar(&scanned_avatar_url);
 
         ui.column()
             .fill()
@@ -3377,7 +4133,7 @@ impl ZaloCpuiApp {
                 )
             })
             .unwrap_or_else(|| (String::new(), "Z".into(), String::new()));
-        let my_ava_bmp = self.get_or_fetch_remote_image(&my_ava);
+        let my_ava_bmp = self.get_or_fetch_remote_avatar(&my_ava);
         let ws_online = !self.is_live_session() || self.engine.perf.ws_connected;
         let mut open_profile = false;
 
@@ -3596,12 +4352,20 @@ impl ZaloCpuiApp {
         let mut label_assign_req: Option<(String, i32)> = None;
         let mut open_label_mgr = false;
         let mut open_unlock_hidden = false;
+        let mut trigger_sync_now = false;
+        let mut load_more_stubs = false;
 
-        let convs = self.engine.conversations.clone();
+        let (visible_convs, hidden_stub_count) = select_visible_sidebar_conversations(
+            &self.engine.conversations,
+            &self.engine.conv_meta,
+            self.conv_filter,
+            self.engine.hidden_convs_unlocked,
+            self.sidebar_stub_limit,
+        );
         let mut conv_avatars: HashMap<String, Bitmap> = HashMap::new();
-        for c in &convs {
+        for c in visible_convs.iter().take(120) {
             if !c.avatar_url.is_empty() {
-                if let Some(bmp) = self.get_or_fetch_remote_image(&c.avatar_url) {
+                if let Some(bmp) = self.get_or_fetch_remote_avatar(&c.avatar_url) {
                     conv_avatars.insert(c.id.clone(), bmp);
                 }
             }
@@ -3644,6 +4408,17 @@ impl ZaloCpuiApp {
                         .clicked()
                     {
                         ui.open_dialog("create_group");
+                    }
+                    if ui
+                        .button(bi(lang, "Đồng bộ tin nhắn", "Sync messages"))
+                        .icon(IconName::Sync)
+                        .icon_only()
+                        .small()
+                        .outline()
+                        .tooltip(bi(lang, "Đồng bộ tin nhắn", "Sync messages"))
+                        .clicked()
+                    {
+                        trigger_sync_now = true;
                     }
                 });
 
@@ -3872,32 +4647,8 @@ impl ZaloCpuiApp {
 
                 ui.scroll().fill().children(|ui| {
                     ui.column().w_fill().gap(3).children(|ui| {
-                        for c in convs {
+                        for c in visible_convs {
                             let meta = self.engine.conv_meta.get(&c.id).cloned().unwrap_or_default();
-                            let visible = match self.conv_filter {
-                                ConversationFilter::All => !c.archived && !meta.hidden,
-                                ConversationFilter::Focused => {
-                                    !c.archived && !meta.hidden && !meta.is_other_tab
-                                }
-                                ConversationFilter::Other => {
-                                    !c.archived && !meta.hidden && meta.is_other_tab
-                                }
-                                ConversationFilter::Unread => {
-                                    !meta.hidden && (c.unread_count > 0 || meta.unread_marked)
-                                }
-                                ConversationFilter::Groups => !meta.hidden && c.is_group,
-                                ConversationFilter::Archived => !meta.hidden && c.archived,
-                                ConversationFilter::Hidden => {
-                                    self.engine.hidden_convs_unlocked && meta.hidden
-                                }
-                                ConversationFilter::Label(lid) => {
-                                    !meta.hidden
-                                        && (c.label_id == Some(lid) || meta.label_ids.contains(&lid))
-                                }
-                            };
-                            if !visible {
-                                continue;
-                            }
                             let selected = active_id.as_deref() == Some(c.id.as_str());
                             let is_dark = self.engine.settings.theme == AppTheme::Dark;
                             let row_bg = if selected {
@@ -4135,9 +4886,31 @@ impl ZaloCpuiApp {
                                 });
                             });
                         }
+                        if hidden_stub_count > 0 {
+                            ui.row().w_fill().justify_center().py(4).children(|ui| {
+                                if ui
+                                    .button(format!(
+                                        "{} (+{hidden_stub_count})",
+                                        bi(lang, "Hiển thị thêm", "Show more")
+                                    ))
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    load_more_stubs = true;
+                                }
+                            });
+                        }
                     });
                 });
             });
+
+        if trigger_sync_now {
+            self.request_message_sync_action(ui);
+        }
+        if load_more_stubs {
+            self.sidebar_stub_limit += 60;
+        }
 
         if let Some((id, jump_mid)) = select_req {
             self.switch_conversation(&id);
@@ -4204,6 +4977,79 @@ impl ZaloCpuiApp {
             }
         }
     }
+
+    fn ingest_friend_requests_value(&mut self, raw: &Value, is_incoming: bool) {
+        let data = &raw["data"];
+        let arr = if is_incoming {
+            data["recommItems"].as_array().or_else(|| data.as_array())
+        } else {
+            data["requestedList"]
+                .as_array()
+                .or_else(|| data["list"].as_array())
+                .or_else(|| data["items"].as_array())
+                .or_else(|| data["recommItems"].as_array())
+                .or_else(|| data.as_array())
+        };
+        let Some(items) = arr else {
+            return;
+        };
+        for item in items {
+            let info = item.get("dataInfo").unwrap_or(item);
+            if is_incoming {
+                let recomm_type = item
+                    .get("recommType")
+                    .or_else(|| info.get("recommType"))
+                    .and_then(|v| v.as_i64());
+                if recomm_type.is_some_and(|t| t != 2) {
+                    continue;
+                }
+            }
+            let uid = info["userId"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| info["userId"].as_i64().map(|n| n.to_string()))
+                .or_else(|| info["uid"].as_str().map(str::to_string))
+                .or_else(|| info["uid"].as_i64().map(|n| n.to_string()))
+                .or_else(|| info["toUid"].as_str().map(str::to_string))
+                .or_else(|| info["toUid"].as_i64().map(|n| n.to_string()))
+                .unwrap_or_default();
+            if uid.is_empty() {
+                continue;
+            }
+            let name = info["displayName"]
+                .as_str()
+                .or_else(|| info["zaloName"].as_str())
+                .or_else(|| info["dName"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&uid);
+            let msg = info["fReqMessage"]
+                .as_str()
+                .or_else(|| info["message"].as_str())
+                .unwrap_or("Kết bạn Zalo!");
+            let avatar = info["avatar"]
+                .as_str()
+                .or_else(|| info["avt"].as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if self
+                .engine
+                .add_friend_local_or_request(&uid, name, "", msg, is_incoming)
+                .is_ok()
+                && !avatar.is_empty()
+            {
+                if let Some(req) = self
+                    .engine
+                    .friend_requests
+                    .iter_mut()
+                    .find(|r| r.user_id == uid)
+                {
+                    req.avatar_url = avatar;
+                    let _ = self.engine.storage.upsert_friend_request(req);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn apply_initial_tab_selection(engine: &mut ZaloEngine, tab: NavTab) {
@@ -4223,16 +5069,52 @@ pub(crate) enum RetrySendKind {
     Sticker,
 }
 
-pub(crate) fn classify_retry_kind(_msg: &Message) -> RetrySendKind {
-    RetrySendKind::Text
+pub(crate) fn classify_retry_kind(msg: &Message) -> RetrySendKind {
+    match msg.msg_type {
+        msg_type::PHOTO | msg_type::DOODLE | msg_type::PHOTO_2 | msg_type::PHOTO_GROUP => {
+            RetrySendKind::Photo
+        }
+        msg_type::FILE | msg_type::VIDEO | msg_type::FOLDER => RetrySendKind::File,
+        msg_type::VOICE => RetrySendKind::Voice,
+        msg_type::GIF => RetrySendKind::Gif,
+        msg_type::STICKER
+        | msg_type::STICKER_2
+        | msg_type::AI_STICKER
+        | msg_type::FSS_STICKER
+        | msg_type::NATIVE_STICKER
+        | msg_type::PHOTO_STICKER
+        | msg_type::STICKER_SET
+        | msg_type::STICKER_GROUP => RetrySendKind::Sticker,
+        _ => RetrySendKind::Text,
+    }
 }
 
 pub(crate) fn parse_api_error_code(v: &Value) -> i64 {
-    v["error_code"].as_i64().unwrap_or(0)
+    match v.get("error_code") {
+        Some(code) => code
+            .as_i64()
+            .or_else(|| code.as_u64().map(|n| n as i64))
+            .or_else(|| code.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            .unwrap_or(-1),
+        None => -1,
+    }
 }
 
-pub(crate) fn avatar_disk_cache_path(_data_dir: &Path, _url: &str) -> PathBuf {
-    PathBuf::new()
+pub(crate) fn avatar_disk_cache_path(data_dir: &Path, url: &str) -> PathBuf {
+    let digest = zalo_protocol::crypto::sha256_hex(url.trim().as_bytes());
+    data_dir
+        .join("cache")
+        .join("avatars")
+        .join(format!("{}.bin", &digest[..32]))
+}
+
+pub(crate) fn conversation_has_sidebar_activity(c: &Conversation) -> bool {
+    c.is_cloud
+        || c.pinned
+        || c.last_message_time_ms > 0
+        || !c.last_message_preview.is_empty()
+        || !c.draft_text.trim().is_empty()
+        || c.unread_count > 0
 }
 
 pub(crate) fn select_visible_sidebar_conversations(
@@ -4240,30 +5122,179 @@ pub(crate) fn select_visible_sidebar_conversations(
     conv_meta: &HashMap<String, ConversationMeta>,
     filter: ConversationFilter,
     hidden_unlocked: bool,
-    _stub_limit: usize,
+    stub_limit: usize,
 ) -> (Vec<Conversation>, usize) {
-    let visible = convs
-        .iter()
-        .filter(|c| {
-            let meta = conv_meta.get(&c.id).cloned().unwrap_or_default();
-            match filter {
-                ConversationFilter::All => !c.archived && !meta.hidden,
-                ConversationFilter::Focused => !c.archived && !meta.hidden && !meta.is_other_tab,
-                ConversationFilter::Other => !c.archived && !meta.hidden && meta.is_other_tab,
-                ConversationFilter::Unread => {
-                    !meta.hidden && (c.unread_count > 0 || meta.unread_marked)
-                }
-                ConversationFilter::Groups => !meta.hidden && c.is_group,
-                ConversationFilter::Archived => !meta.hidden && c.archived,
-                ConversationFilter::Hidden => hidden_unlocked && meta.hidden,
-                ConversationFilter::Label(lid) => {
-                    !meta.hidden && (c.label_id == Some(lid) || meta.label_ids.contains(&lid))
-                }
+    let mut active = Vec::new();
+    let mut stubs = Vec::new();
+    for c in convs {
+        let meta = conv_meta.get(&c.id).cloned().unwrap_or_default();
+        let matches = match filter {
+            ConversationFilter::All => !c.archived && !meta.hidden,
+            ConversationFilter::Focused => !c.archived && !meta.hidden && !meta.is_other_tab,
+            ConversationFilter::Other => !c.archived && !meta.hidden && meta.is_other_tab,
+            ConversationFilter::Unread => {
+                !meta.hidden && (c.unread_count > 0 || meta.unread_marked)
             }
+            ConversationFilter::Groups => !meta.hidden && c.is_group,
+            ConversationFilter::Archived => !meta.hidden && c.archived,
+            ConversationFilter::Hidden => hidden_unlocked && meta.hidden,
+            ConversationFilter::Label(lid) => {
+                !meta.hidden && (c.label_id == Some(lid) || meta.label_ids.contains(&lid))
+            }
+        };
+        if !matches {
+            continue;
+        }
+        if conversation_has_sidebar_activity(c) {
+            active.push(c.clone());
+        } else {
+            stubs.push(c.clone());
+        }
+    }
+    let hidden_stub_count = stubs.len().saturating_sub(stub_limit);
+    active.extend(stubs.into_iter().take(stub_limit));
+    (active, hidden_stub_count)
+}
+
+pub(crate) fn build_stale_group_ver_batches(
+    server_grid_ver_map: &HashMap<String, i64>,
+    local_groups: &HashMap<String, (i64, bool)>,
+    chunk_size: usize,
+) -> Vec<HashMap<String, i64>> {
+    let mut stale_ids: Vec<String> = server_grid_ver_map
+        .iter()
+        .filter_map(|(raw_gid, &server_ver)| {
+            let is_stale = match local_groups.get(raw_gid) {
+                None => true,
+                Some(&(local_ver, is_placeholder)) => is_placeholder || local_ver != server_ver,
+            };
+            is_stale.then(|| raw_gid.clone())
         })
-        .cloned()
         .collect();
-    (visible, 0)
+    stale_ids.sort();
+    let cap = chunk_size.clamp(1, 100);
+    stale_ids
+        .chunks(cap)
+        .map(|chunk| chunk.iter().map(|gid| (gid.clone(), 0i64)).collect())
+        .collect()
+}
+
+fn collect_group_mem_ver_tokens(
+    details: &Value,
+    max_tokens: usize,
+    seen_tokens: &mut HashSet<String>,
+    out_tokens: &mut Vec<String>,
+    uid_to_groups: &mut HashMap<String, Vec<String>>,
+) {
+    let Some(map) = details
+        .get("data")
+        .and_then(|d| d.get("gridInfoMap"))
+        .or_else(|| details.get("gridInfoMap"))
+        .and_then(|m| m.as_object())
+    else {
+        return;
+    };
+    for (raw_gid, info) in map {
+        let Some(arr) = info.get("memVerList").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for entry in arr {
+            let token = entry
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default();
+            if token.is_empty() {
+                continue;
+            }
+            let uid = match token.rsplit_once('_') {
+                Some((prefix, ver))
+                    if !prefix.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    prefix.to_string()
+                }
+                _ => token.clone(),
+            };
+            let gids = uid_to_groups.entry(uid).or_default();
+            if !gids.iter().any(|g| g == raw_gid) {
+                gids.push(raw_gid.clone());
+            }
+            if out_tokens.len() < max_tokens && seen_tokens.insert(token.clone()) {
+                out_tokens.push(token);
+            }
+        }
+    }
+}
+
+pub(crate) fn split_profiles_by_group(
+    raw: &Value,
+    uid_to_groups: &HashMap<String, Vec<String>>,
+) -> Vec<(String, Value)> {
+    let parsed_data: Value;
+    let raw_data = raw.get("data").unwrap_or(raw);
+    let data = if let Some(s) = raw_data.as_str() {
+        parsed_data = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+        &parsed_data
+    } else {
+        raw_data
+    };
+    let Some(profiles_val) = data.get("profiles").or_else(|| raw.get("profiles")) else {
+        return Vec::new();
+    };
+
+    let mut per_group: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    let mut assign = |uid: String, profile_val: &Value| {
+        if let Some(gids) = uid_to_groups.get(&uid) {
+            for gid in gids {
+                per_group
+                    .entry(gid.clone())
+                    .or_default()
+                    .insert(uid.clone(), profile_val.clone());
+            }
+        }
+    };
+
+    if let Some(obj) = profiles_val.as_object() {
+        for (k, v) in obj {
+            if !v.is_object() {
+                continue;
+            }
+            let uid = v["id"]
+                .as_str()
+                .or_else(|| v["uid"].as_str())
+                .or_else(|| v["userId"].as_str())
+                .map(str::to_string)
+                .or_else(|| v["id"].as_i64().map(|n| n.to_string()))
+                .or_else(|| v["uid"].as_i64().map(|n| n.to_string()))
+                .unwrap_or_else(|| k.clone());
+            assign(uid, v);
+        }
+    } else if let Some(arr) = profiles_val.as_array() {
+        for v in arr {
+            if !v.is_object() {
+                continue;
+            }
+            let uid = v["id"]
+                .as_str()
+                .or_else(|| v["uid"].as_str())
+                .or_else(|| v["userId"].as_str())
+                .map(str::to_string)
+                .or_else(|| v["id"].as_i64().map(|n| n.to_string()))
+                .or_else(|| v["uid"].as_i64().map(|n| n.to_string()))
+                .unwrap_or_default();
+            if !uid.is_empty() {
+                assign(uid, v);
+            }
+        }
+    }
+
+    let mut out: Vec<(String, Value)> = per_group
+        .into_iter()
+        .map(|(gid, profs)| (gid, json!({ "data": { "profiles": profs } })))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 pub(crate) fn emit_live_send_result(
@@ -4273,36 +5304,44 @@ pub(crate) fn emit_live_send_result(
     res: anyhow::Result<Value>,
 ) {
     match res {
-        Ok(v) if parse_api_error_code(&v) == 0 => {
-            let srv_id = v["data"]["msgId"]
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(|| v["data"]["msgId"].as_i64().map(|n| n.to_string()))
-                .unwrap_or_default();
-            if !srv_id.is_empty() {
-                let _ = tx.send(AsyncEvent::MessageSendConfirmed {
+        Ok(v) => {
+            let code = parse_api_error_code(&v);
+            if code == 0 {
+                let srv_id = v["data"]["msgId"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v["data"]["msgId"].as_i64().map(|n| n.to_string()))
+                    .or_else(|| v["data"]["msgId"].as_u64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                if !srv_id.is_empty() {
+                    let _ = tx.send(AsyncEvent::MessageSendConfirmed {
+                        conv_id,
+                        local_msg_id,
+                        server_msg_id: srv_id,
+                    });
+                }
+            } else {
+                let msg = v["error_message"]
+                    .as_str()
+                    .or_else(|| v["error_message_localize"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Send failed");
+                let reason = format!("{msg} (error_code={code})");
+                warn!("Live send failed (conv_id={conv_id}, msg_id={local_msg_id}): {reason}");
+                let _ = tx.send(AsyncEvent::MessageSendFailed {
                     conv_id,
-                    local_msg_id,
-                    server_msg_id: srv_id,
+                    msg_id: local_msg_id,
+                    reason,
                 });
             }
         }
-        Ok(v) => {
-            let reason = v["error_message"]
-                .as_str()
-                .unwrap_or("Send failed")
-                .to_string();
+        Err(e) => {
+            let reason = e.to_string();
+            warn!("Live send error (conv_id={conv_id}, msg_id={local_msg_id}): {reason}");
             let _ = tx.send(AsyncEvent::MessageSendFailed {
                 conv_id,
                 msg_id: local_msg_id,
                 reason,
-            });
-        }
-        Err(e) => {
-            let _ = tx.send(AsyncEvent::MessageSendFailed {
-                conv_id,
-                msg_id: local_msg_id,
-                reason: e.to_string(),
             });
         }
     }
@@ -4764,5 +5803,131 @@ mod tests {
             fname.len() == 36 && fname.ends_with(".bin"),
             "avatar cache filename must be <32-hex>.bin, got {fname}"
         );
+    }
+
+    #[test]
+    fn test_avatar_cache_isolated_from_thumb_cache_overflow() {
+        let dir = TempDirGuard::new("ava_iso");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        engine.enter_demo_workspace().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let ava_key = "https://ava.example/friend.jpg".to_string();
+        app.avatar_cache
+            .insert(ava_key.clone(), Bitmap::from_rgba(1, 1, vec![10, 20, 30, 255]).unwrap());
+        for i in 0..(THUMB_CACHE_MAX + 64) {
+            app.thumb_cache.insert(
+                format!("https://photo.example/{i}.jpg"),
+                Bitmap::from_rgba(1, 1, vec![200, 100, 50, 255]).unwrap(),
+            );
+        }
+        assert!(
+            app.avatar_cache.get(&ava_key).is_some(),
+            "overflowing thumb_cache must never evict cached avatars"
+        );
+    }
+
+    #[test]
+    fn test_resolve_live_target_conv_id_substitutes_send2me_id_or_errors() {
+        let dir = TempDirGuard::new("s2m_resolve");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert!(app.resolve_live_target_conv_id("cloud_of_me").is_err());
+        app.engine.session_meta.send2me_id = Some("99887766".into());
+        assert_eq!(
+            app.resolve_live_target_conv_id("cloud_of_me").unwrap(),
+            "99887766"
+        );
+        assert_eq!(
+            app.resolve_live_target_conv_id("g12345").unwrap(),
+            "g12345"
+        );
+    }
+
+    #[test]
+    fn test_build_stale_group_ver_batches_requests_zero_and_splits_profiles_safely() {
+        let mut server = HashMap::new();
+        for i in 0..75 {
+            server.insert(format!("{i:04}"), 50 + i);
+        }
+        server.insert("9999".into(), 10);
+
+        let mut local = HashMap::new();
+        local.insert("9999".into(), (10, false));
+        local.insert("0000".into(), (50, true));
+        local.insert("0001".into(), (49, false));
+
+        let batches = build_stale_group_ver_batches(&server, &local, 50);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 50);
+        assert_eq!(batches[1].len(), 25);
+        for batch in &batches {
+            assert!(!batch.contains_key("9999"), "up-to-date non-placeholder group skipped");
+            for (&ver, gid) in batch.values().zip(batch.keys()) {
+                assert_eq!(ver, 0, "stale group {gid} must request version 0, never server_ver");
+            }
+        }
+
+        let details = json!({
+            "data": {
+                "gridInfoMap": {
+                    "100": { "memVerList": ["u1_1", "u2_3"] },
+                    "200": { "memVerList": ["u3_2"] }
+                }
+            }
+        });
+        let mut seen = HashSet::new();
+        let mut tokens = Vec::new();
+        let mut uid_to_groups = HashMap::new();
+        collect_group_mem_ver_tokens(&details, 400, &mut seen, &mut tokens, &mut uid_to_groups);
+        assert_eq!(tokens.len(), 3);
+
+        let raw_profiles = json!({
+            "data": {
+                "profiles": {
+                    "u1": { "id": "u1", "dName": "An" },
+                    "u2": { "id": "u2", "dName": "Bình" },
+                    "u3": { "id": "u3", "dName": "Chi" }
+                }
+            }
+        });
+        let split = split_profiles_by_group(&raw_profiles, &uid_to_groups);
+        assert_eq!(split.len(), 2);
+        let g100 = split.iter().find(|(g, _)| g == "100").unwrap();
+        assert!(g100.1["data"]["profiles"].get("u1").is_some());
+        assert!(g100.1["data"]["profiles"].get("u2").is_some());
+        assert!(g100.1["data"]["profiles"].get("u3").is_none());
+        let g200 = split.iter().find(|(g, _)| g == "200").unwrap();
+        assert!(g200.1["data"]["profiles"].get("u3").is_some());
+        assert!(g200.1["data"]["profiles"].get("u1").is_none());
     }
 }

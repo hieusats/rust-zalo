@@ -43,6 +43,14 @@ impl ZaloCpuiApp {
             })
             .count();
 
+        if self.contacts_sub != self.last_contacts_sub
+            || self.contacts_search != self.last_contacts_search
+        {
+            self.contacts_display_limit = 60;
+            self.last_contacts_sub = self.contacts_sub;
+            self.last_contacts_search = self.contacts_search.clone();
+        }
+
         let mut msg_conv_req: Option<String> = None;
         let mut call_req: Option<(String, String)> = None;
         let mut alias_req: Option<Friend> = None;
@@ -51,15 +59,147 @@ impl ZaloCpuiApp {
         let mut accept_uid: Option<String> = None;
         let mut reject_uid: Option<String> = None;
         let mut open_add_friend = false;
+        let mut load_more_contacts = false;
 
-        let mut friend_avatars: HashMap<String, cpui::Bitmap> = HashMap::new();
-        for f in self.engine.friends.clone() {
-            if !f.avatar_url.is_empty() {
-                if let Some(bmp) = self.get_or_fetch_remote_image(&f.avatar_url) {
-                    friend_avatars.insert(f.user_id, bmp);
+        let q_fold = zalo_storage::fold_vietnamese(&self.contacts_search);
+        let limit = self.contacts_display_limit.max(60);
+
+        let mut visible_friends: Vec<Friend> = Vec::new();
+        let mut visible_groups: Vec<Group> = Vec::new();
+        let mut visible_requests: Vec<FriendRequest> = Vec::new();
+        let mut visible_oas: Vec<Friend> = Vec::new();
+        let mut visible_blocked: Vec<Friend> = Vec::new();
+        let mut visible_avatars: HashMap<String, cpui::Bitmap> = HashMap::new();
+
+        let hidden_count = match self.contacts_sub {
+            ContactsSubTab::Friends => {
+                let all: Vec<Friend> = self
+                    .engine
+                    .friends
+                    .iter()
+                    .filter(|f| {
+                        !f.is_blocked
+                            && !self
+                                .engine
+                                .friend_meta
+                                .get(&f.user_id)
+                                .is_some_and(|m| m.is_oa)
+                            && (q_fold.is_empty()
+                                || zalo_storage::fold_vietnamese(f.effective_name())
+                                    .contains(&q_fold)
+                                || zalo_storage::fold_vietnamese(&f.display_name)
+                                    .contains(&q_fold)
+                                || f.phone.contains(&self.contacts_search))
+                    })
+                    .cloned()
+                    .collect();
+                let hidden = all.len().saturating_sub(limit);
+                visible_friends = all.into_iter().take(limit).collect();
+                for f in &visible_friends {
+                    if !f.avatar_url.is_empty() {
+                        if let Some(bmp) = self.get_or_fetch_remote_avatar(&f.avatar_url) {
+                            visible_avatars.insert(f.user_id.clone(), bmp);
+                        }
+                    }
                 }
+                hidden
             }
-        }
+            ContactsSubTab::Groups => {
+                let all: Vec<Group> = self
+                    .engine
+                    .groups
+                    .iter()
+                    .filter(|g| {
+                        q_fold.is_empty()
+                            || zalo_storage::fold_vietnamese(&g.name).contains(&q_fold)
+                    })
+                    .cloned()
+                    .collect();
+                let hidden = all.len().saturating_sub(limit);
+                visible_groups = all.into_iter().take(limit).collect();
+                for g in &visible_groups {
+                    if !g.avatar_url.is_empty() {
+                        if let Some(bmp) = self.get_or_fetch_remote_avatar(&g.avatar_url) {
+                            visible_avatars.insert(g.group_id.clone(), bmp);
+                        }
+                    }
+                }
+                hidden
+            }
+            ContactsSubTab::Requests => {
+                let all: Vec<FriendRequest> = self
+                    .engine
+                    .friend_requests
+                    .iter()
+                    .filter(|r| {
+                        q_fold.is_empty()
+                            || zalo_storage::fold_vietnamese(&r.display_name).contains(&q_fold)
+                            || zalo_storage::fold_vietnamese(&r.message).contains(&q_fold)
+                    })
+                    .cloned()
+                    .collect();
+                let hidden = all.len().saturating_sub(limit);
+                visible_requests = all.into_iter().take(limit).collect();
+                for r in &visible_requests {
+                    if !r.avatar_url.is_empty() {
+                        if let Some(bmp) = self.get_or_fetch_remote_avatar(&r.avatar_url) {
+                            visible_avatars.insert(r.user_id.clone(), bmp);
+                        }
+                    }
+                }
+                hidden
+            }
+            ContactsSubTab::OfficialAccounts => {
+                let all: Vec<Friend> = self
+                    .engine
+                    .friends
+                    .iter()
+                    .filter(|f| {
+                        self.engine
+                            .friend_meta
+                            .get(&f.user_id)
+                            .is_some_and(|m| m.is_oa)
+                            && (q_fold.is_empty()
+                                || zalo_storage::fold_vietnamese(f.effective_name())
+                                    .contains(&q_fold))
+                    })
+                    .cloned()
+                    .collect();
+                let hidden = all.len().saturating_sub(limit);
+                visible_oas = all.into_iter().take(limit).collect();
+                for oa in &visible_oas {
+                    if !oa.avatar_url.is_empty() {
+                        if let Some(bmp) = self.get_or_fetch_remote_avatar(&oa.avatar_url) {
+                            visible_avatars.insert(oa.user_id.clone(), bmp);
+                        }
+                    }
+                }
+                hidden
+            }
+            ContactsSubTab::Blocked => {
+                let all: Vec<Friend> = self
+                    .engine
+                    .blocked_friends
+                    .iter()
+                    .filter(|b| {
+                        q_fold.is_empty()
+                            || zalo_storage::fold_vietnamese(b.effective_name()).contains(&q_fold)
+                            || b.phone.contains(&self.contacts_search)
+                    })
+                    .cloned()
+                    .collect();
+                let hidden = all.len().saturating_sub(limit);
+                visible_blocked = all.into_iter().take(limit).collect();
+                for b in &visible_blocked {
+                    if !b.avatar_url.is_empty() {
+                        if let Some(bmp) = self.get_or_fetch_remote_avatar(&b.avatar_url) {
+                            visible_avatars.insert(b.user_id.clone(), bmp);
+                        }
+                    }
+                }
+                hidden
+            }
+        };
 
         ui.column().fill().p(20).gap(12).children(|ui| {
             ui.row().w_fill().items_center().gap(10).flex_wrap().children(|ui| {
@@ -141,37 +281,17 @@ impl ZaloCpuiApp {
             });
             ui.separator();
 
-            let q_fold = zalo_storage::fold_vietnamese(&self.contacts_search);
-
             ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().gap(8).children(|ui| match self.contacts_sub {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    match self.contacts_sub {
                     ContactsSubTab::Friends => {
-                        let friends: Vec<Friend> = self
-                            .engine
-                            .friends
-                            .iter()
-                            .filter(|f| {
-                                !f.is_blocked
-                                    && !self
-                                        .engine
-                                        .friend_meta
-                                        .get(&f.user_id)
-                                        .is_some_and(|m| m.is_oa)
-                                    && (q_fold.is_empty()
-                                        || zalo_storage::fold_vietnamese(f.effective_name())
-                                            .contains(&q_fold)
-                                        || zalo_storage::fold_vietnamese(&f.display_name)
-                                            .contains(&q_fold)
-                                        || f.phone.contains(&self.contacts_search))
-                            })
-                            .cloned()
-                            .collect();
-                        if friends.is_empty() {
+                        if visible_friends.is_empty() {
                             ui.text(bi(lang, "Không có bạn bè phù hợp.", "No matching friends."))
                                 .muted();
                         }
-                        for f in friends {
-                            let ava_bmp = friend_avatars.get(&f.user_id);
+                        for f in visible_friends {
+                            let ava_bmp = visible_avatars.get(&f.user_id);
+                            let sub = format_contact_subtitle(&f.phone, &f.status_text);
                             ui.key(&f.user_id, |ui| {
                                 ui.card().w_fill().p(12).children(|ui| {
                                     ui.row().w_fill().gap(10).items_center().children(|ui| {
@@ -194,9 +314,9 @@ impl ZaloCpuiApp {
                                                         .muted();
                                                 }
                                             });
-                                            ui.text(format_contact_subtitle(&f.phone, &f.status_text))
-                                                .text_sm()
-                                                .muted();
+                                            if !sub.is_empty() {
+                                                ui.text(sub).text_sm().muted();
+                                            }
                                         });
                                         if ui
                                             .button(bi(lang, "Gọi", "Call"))
@@ -256,17 +376,12 @@ impl ZaloCpuiApp {
                         }
                     }
                     ContactsSubTab::Groups => {
-                        let groups: Vec<Group> = self
-                            .engine
-                            .groups
-                            .iter()
-                            .filter(|g| {
-                                q_fold.is_empty()
-                                    || zalo_storage::fold_vietnamese(&g.name).contains(&q_fold)
-                            })
-                            .cloned()
-                            .collect();
-                        for g in groups {
+                        if visible_groups.is_empty() {
+                            ui.text(bi(lang, "Không có nhóm phù hợp.", "No matching groups."))
+                                .muted();
+                        }
+                        for g in visible_groups {
+                            let ava_bmp = visible_avatars.get(&g.group_id);
                             ui.key(&g.group_id, |ui| {
                                 ui.card().w_fill().p(12).children(|ui| {
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -277,7 +392,7 @@ impl ZaloCpuiApp {
                                             42.0,
                                             false,
                                             false,
-                                            None,
+                                            ava_bmp,
                                             colors,
                                         );
                                         ui.column().w_fill().gap(2).children(|ui| {
@@ -305,8 +420,7 @@ impl ZaloCpuiApp {
                         }
                     }
                     ContactsSubTab::Requests => {
-                        let reqs = self.engine.friend_requests.clone();
-                        if reqs.is_empty() {
+                        if visible_requests.is_empty() {
                             ui.text(bi(
                                 lang,
                                 "Không có lời mời kết bạn nào.",
@@ -314,7 +428,8 @@ impl ZaloCpuiApp {
                             ))
                             .muted();
                         }
-                        for req in reqs {
+                        for req in visible_requests {
+                            let ava_bmp = visible_avatars.get(&req.user_id);
                             ui.key(&req.user_id, |ui| {
                                 ui.card().w_fill().p(12).children(|ui| {
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -325,7 +440,7 @@ impl ZaloCpuiApp {
                                             42.0,
                                             false,
                                             false,
-                                            None,
+                                            ava_bmp,
                                             colors,
                                         );
                                         ui.column().w_fill().gap(2).children(|ui| {
@@ -363,22 +478,7 @@ impl ZaloCpuiApp {
                         }
                     }
                     ContactsSubTab::OfficialAccounts => {
-                        let oas: Vec<Friend> = self
-                            .engine
-                            .friends
-                            .iter()
-                            .filter(|f| {
-                                self.engine
-                                    .friend_meta
-                                    .get(&f.user_id)
-                                    .is_some_and(|m| m.is_oa)
-                                    && (q_fold.is_empty()
-                                        || zalo_storage::fold_vietnamese(f.effective_name())
-                                            .contains(&q_fold))
-                            })
-                            .cloned()
-                            .collect();
-                        if oas.is_empty() {
+                        if visible_oas.is_empty() {
                             ui.text(bi(
                                 lang,
                                 "Chưa theo dõi Official Account nào.",
@@ -386,7 +486,7 @@ impl ZaloCpuiApp {
                             ))
                             .muted();
                         }
-                        for oa in oas {
+                        for oa in visible_oas {
                             ui.key(&oa.user_id, |ui| {
                                 ui.card().w_fill().p(12).children(|ui| {
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -397,7 +497,7 @@ impl ZaloCpuiApp {
                                             42.0,
                                             false,
                                             false,
-                                            friend_avatars.get(&oa.user_id),
+                                            visible_avatars.get(&oa.user_id),
                                             colors,
                                         );
                                         ui.column().w_fill().gap(2).children(|ui| {
@@ -405,7 +505,9 @@ impl ZaloCpuiApp {
                                                 ui.text(oa.effective_name()).font_semibold();
                                                 ui.badge("Official Account").primary();
                                             });
-                                            ui.text(&oa.status_text).text_sm().muted();
+                                            if !oa.status_text.trim().is_empty() {
+                                                ui.text(&oa.status_text).text_sm().muted();
+                                            }
                                         });
                                         if ui
                                             .button(bi(lang, "Nhắn tin", "Message"))
@@ -422,8 +524,7 @@ impl ZaloCpuiApp {
                         }
                     }
                     ContactsSubTab::Blocked => {
-                        let blocked = self.engine.blocked_friends.clone();
-                        if blocked.is_empty() {
+                        if visible_blocked.is_empty() {
                             ui.text(bi(
                                 lang,
                                 "Chưa chặn người dùng nào.",
@@ -431,7 +532,8 @@ impl ZaloCpuiApp {
                             ))
                             .muted();
                         }
-                        for b in blocked {
+                        for b in visible_blocked {
+                            let ava_bmp = visible_avatars.get(&b.user_id);
                             ui.key(&b.user_id, |ui| {
                                 ui.card().w_fill().p(12).children(|ui| {
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -442,12 +544,14 @@ impl ZaloCpuiApp {
                                             40.0,
                                             false,
                                             false,
-                                            None,
+                                            ava_bmp,
                                             colors,
                                         );
                                         ui.column().w_fill().gap(2).children(|ui| {
                                             ui.text(b.effective_name()).font_semibold();
-                                            ui.text(&b.phone).text_sm().muted();
+                                            if !b.phone.trim().is_empty() {
+                                                ui.text(&b.phone).text_sm().muted();
+                                            }
                                         });
                                         if ui
                                             .button(bi(lang, "Bỏ chặn", "Unblock"))
@@ -463,9 +567,30 @@ impl ZaloCpuiApp {
                             });
                         }
                     }
+                    }
+
+                    if hidden_count > 0 {
+                        ui.row().w_fill().justify_center().py(4).children(|ui| {
+                            if ui
+                                .button(format!(
+                                    "{} (+{hidden_count})",
+                                    bi(lang, "Hiển thị thêm", "Show more")
+                                ))
+                                .small()
+                                .outline()
+                                .clicked()
+                            {
+                                load_more_contacts = true;
+                            }
+                        });
+                    }
                 });
             });
         });
+
+        if load_more_contacts {
+            self.contacts_display_limit += 60;
+        }
 
         if open_add_friend {
             self.modals.open_add_friend(ui, lang);
@@ -1057,7 +1182,14 @@ impl ZaloCpuiApp {
 }
 
 pub(crate) fn format_contact_subtitle(phone: &str, status: &str) -> String {
-    format!("{phone} • {status}")
+    let p = phone.trim();
+    let s = status.trim();
+    match (p.is_empty(), s.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => p.to_string(),
+        (true, false) => s.to_string(),
+        (false, false) => format!("{p} • {s}"),
+    }
 }
 
 pub(crate) fn format_group_subtitle(
@@ -1065,7 +1197,13 @@ pub(crate) fn format_group_subtitle(
     members_label: &str,
     description: &str,
 ) -> String {
-    format!("{member_count} {members_label} • {description}")
+    let base = format!("{member_count} {}", members_label.trim());
+    let desc = description.trim();
+    if desc.is_empty() {
+        base
+    } else {
+        format!("{base} • {desc}")
+    }
 }
 
 #[cfg(test)]

@@ -35,12 +35,19 @@ pub enum CardLocTab {
     Location,
 }
 
-/// Deferred actions emitted by modals so `ZaloCpuiApp` can dispatch live API calls and
-/// off-thread tasks cleanly without blocking the UI thread.
+pub struct SyncUiStatus<'a> {
+    pub in_progress: bool,
+    pub last_sync_time_ms: Option<i64>,
+    pub summary: &'a str,
+    pub is_live: bool,
+}
+
 pub enum ModalAction {
     RunBenchmark,
     RefreshAvDevices,
     SyncSettingsLive,
+    SyncMessagesNow,
+    RequestMobileSync,
     JumpToBlockedUsers,
     JumpToQuickMessages,
     CreateGroup {
@@ -316,9 +323,10 @@ impl ModalsState {
         ui: &mut Ui<'_>,
         engine: &mut ZaloEngine,
         colors: &ZaloColors,
+        sync_status: &SyncUiStatus<'_>,
     ) -> Vec<ModalAction> {
         let mut actions = Vec::new();
-        self.show_settings_sheet(ui, engine, &mut actions);
+        self.show_settings_sheet(ui, engine, sync_status, &mut actions);
         self.show_create_group_dialog(ui, engine, &mut actions);
         self.show_create_poll_dialog(ui, engine, &mut actions);
         self.show_create_todo_dialog(ui, engine, &mut actions);
@@ -340,6 +348,7 @@ impl ModalsState {
         &mut self,
         ui: &mut Ui<'_>,
         engine: &mut ZaloEngine,
+        sync_status: &SyncUiStatus<'_>,
         actions: &mut Vec<ModalAction>,
     ) {
         let lang = engine.settings.language;
@@ -678,6 +687,93 @@ impl ModalsState {
                             }
                             settings_tab::SYNC => {
                                 ui.heading(engine.i18n.t(lang, "SETTINGS_SYNC"));
+
+                                ui.card().w_fill().p(12).children(|ui| {
+                                    ui.column().w_fill().gap(8).children(|ui| {
+                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                            ui.icon(IconName::Sync).size(18);
+                                            ui.text(bi(lang, "Đồng bộ tin nhắn", "Message Sync"))
+                                                .font_semibold();
+                                            ui.spacer();
+                                            ui.badge(if sync_status.in_progress {
+                                                bi(lang, "Đang đồng bộ...", "Syncing...")
+                                            } else if sync_status.is_live {
+                                                bi(lang, "Sẵn sàng", "Ready")
+                                            } else {
+                                                "Demo"
+                                            });
+                                        });
+
+                                        let status_line = if sync_status.in_progress {
+                                            bi(
+                                                lang,
+                                                "Đang tải danh sách nhóm, tin nhắn gần nhất và Cloud...",
+                                                "Syncing groups, recent messages, and Cloud...",
+                                            )
+                                            .to_string()
+                                        } else if let Some(ts) = sync_status.last_sync_time_ms {
+                                            let when = format_full_time(ts);
+                                            if sync_status.summary.is_empty() {
+                                                format!(
+                                                    "{}: {when}",
+                                                    bi(lang, "Lần đồng bộ gần nhất", "Last synced")
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}: {when} ({})",
+                                                    bi(lang, "Lần đồng bộ gần nhất", "Last synced"),
+                                                    sync_status.summary
+                                                )
+                                            }
+                                        } else {
+                                            bi(
+                                                lang,
+                                                "Chưa thực hiện đồng bộ thủ công trong phiên này.",
+                                                "No manual sync run yet in this session.",
+                                            )
+                                            .to_string()
+                                        };
+                                        ui.text(status_line).text_sm().muted();
+
+                                        ui.text(format_args!(
+                                            "{}: {}  •  {}: {}",
+                                            bi(lang, "Hội thoại", "Conversations"),
+                                            engine.conversations.len(),
+                                            bi(lang, "Tin nhắn cục bộ", "Local messages"),
+                                            engine.perf.cached_messages
+                                        ))
+                                        .text_sm()
+                                        .muted();
+
+                                        ui.row().gap(8).flex_wrap().children(|ui| {
+                                            if ui
+                                                .button(bi(
+                                                    lang,
+                                                    "Đồng bộ tin nhắn ngay",
+                                                    "Sync Messages Now",
+                                                ))
+                                                .icon(IconName::Sync)
+                                                .primary()
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::SyncMessagesNow);
+                                            }
+                                            if ui
+                                                .button(bi(
+                                                    lang,
+                                                    "Đồng bộ từ điện thoại",
+                                                    "Sync from Phone",
+                                                ))
+                                                .icon(IconName::Phone)
+                                                .outline()
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::RequestMobileSync);
+                                            }
+                                        });
+                                    });
+                                });
+
                                 ui.text(format_args!("SQLite: {}", engine.storage.db_path().display()))
                                     .text_sm()
                                     .mono();
