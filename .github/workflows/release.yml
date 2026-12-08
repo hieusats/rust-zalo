@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to v<workspace.package.version> from Cargo.toml)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Run full CI and packaging without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Full CI verification and packaging
+    uses: ./.github/workflows/ci.yml
+    with:
+      package_version: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+  publish-release:
+    name: Publish verified GitHub Release
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download verified Linux release packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-release-packages
+          path: dist
+
+      - name: Verify package SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release idempotently
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VERSION="$(awk '
+              /^\[workspace\.package\]/ { in_ws=1; next }
+              /^\[/ { in_ws=0 }
+              in_ws && /^[[:space:]]*version[[:space:]]*=/ {
+                sub(/^[^"]*"/, "")
+                sub(/".*$/, "")
+                print
+                exit
+              }
+            ' Cargo.toml)"
+            TAG="v${VERSION#v}"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "ERROR: failed to resolve release tag" >&2
+            exit 1
+          fi
+
+          echo "Publishing release artifacts for tag: $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "Zalo Rust $TAG" \
+              --generate-notes
+          fi

@@ -1,5 +1,7 @@
 # Zalo PC 26.11.12, bản Rust native cho Linux (CPUI)
 
+[![CI](https://github.com/hieusats/rust-zalo/actions/workflows/ci.yml/badge.svg)](https://github.com/hieusats/rust-zalo/actions/workflows/ci.yml)
+
 Phiên bản viết lại Zalo PC 26.11.12 từ Electron sang Rust native cho Linux, dùng bộ giao diện thuần CPU [CPUI](https://github.com/DEEIX-AI/cpui) (`cpui 0.1.4`, không dùng GPU, vẽ lại theo vùng thay đổi, hỗ trợ Wayland/X11, IBus/Fcitx5 tiếng Việt và XDG File Portal).
 
 ## Kiến trúc workspace (7 crates)
@@ -70,4 +72,35 @@ python3 scripts/extract_zalo_assets.py
 
 # Cài đặt lối tắt vào trình khởi chạy ứng dụng Linux (~/.local/share/applications/zalo-rust.desktop)
 ./target/release/zalo-rust --install-desktop
+```
+
+## CI/CD
+
+Quy trình kiểm thử và phát hành chạy trên `ubuntu-latest` qua ba tệp cấu hình sau:
+
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) chạy ba job song song khi có push vào `master`, pull request, chạy thủ công hoặc gọi qua `workflow_call`.
+  - `check-and-lint` kiểm tra cú pháp shell (`bash -n`, `shellcheck`), chạy `cargo check --workspace --all-targets --locked` với `RUSTFLAGS="-D warnings"` và chạy `cargo clippy` chặn lỗi `clippy::correctness` cùng `clippy::suspicious`.
+  - `formal-e2ee-tla` xác minh mô hình Signal E2EE bằng TLC (`tla2tools.jar` v1.7.4 đã ghim SHA-256).
+  - `test-xvfb-and-package` chạy 92 bài kiểm thử release, chạy kiểm thử CLI và Xvfb GUI kèm kiểm tra SQLite, rồi đóng gói thử nghiệm `.tar.gz` và `.deb`.
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) gọi `ci.yml`, xác minh lại `SHA256SUMS.txt` và tải gói lên GitHub Release theo cơ chế lũy đẳng khi có thẻ `v*.*.*` hoặc khi chạy `workflow_dispatch` với `dry_run=false`.
+- [`.github/dependabot.yml`](.github/dependabot.yml) kiểm tra bản cập nhật hàng tuần cho Cargo và GitHub Actions.
+
+Chạy cục bộ đúng các kịch bản mà CI thực thi:
+
+```bash
+# Kiểm chứng hình thức TLA+ cho Signal E2EE
+./scripts/ci/check-tla.sh
+
+# Kiểm thử CLI và 4 luồng giao diện CPUI trong Xvfb cách ly
+./scripts/ci/verify-xvfb.sh
+
+# Đóng gói bản phân phối Linux (.tar.gz, .deb nếu có dpkg-deb, SHA256SUMS.txt)
+./scripts/ci/package-linux.sh --dist dist
+```
+
+Để tạo bản phát hành mới trên GitHub Releases, gắn thẻ phiên bản và đẩy thẻ lên kho nguồn:
+
+```bash
+git tag v26.11.12
+git push origin v26.11.12
 ```
