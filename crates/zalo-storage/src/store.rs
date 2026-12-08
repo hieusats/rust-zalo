@@ -4124,4 +4124,161 @@ mod tests {
         db.delete_group("g_del").unwrap();
         assert!(db.list_groups().unwrap().is_empty());
     }
+
+    #[test]
+    fn test_save_session_after_rekey_survives_cold_reopen_with_imei() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo_storage_dkey_reopen_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("zalo_v26.db");
+        let imei = "imei-cold-reopen-01";
+        let dkey = "dkey-account-secret-01";
+
+        let session = LoginSession {
+            uid: "u_99001".into(),
+            imei: imei.into(),
+            zpw_sek: "sek_token".into(),
+            zpw_enk: "enk_token".into(),
+            dkey: Some(dkey.into()),
+            domain: "zalo.me".into(),
+            cookies: HashMap::new(),
+            endpoints: zalo_protocol::endpoints::ServiceEndpoints::for_domain("zalo.me"),
+            is_demo: false,
+            profile: UserProfile {
+                uid: "u_99001".into(),
+                display_name: "Test User".into(),
+                ..Default::default()
+            },
+        };
+
+        {
+            let db = ZaloStorage::open(&db_path, imei).unwrap();
+            db.rekey_cipher(dkey);
+            db.save_session(&session).unwrap();
+            db.upsert_message(&make_msg("m_dkey_1", "c1", 1000, "Tin mật mã hóa bằng dkey"))
+                .unwrap();
+        }
+
+        {
+            let db = ZaloStorage::open(&db_path, imei).unwrap();
+            let loaded = db
+                .load_session()
+                .expect("load_session must decrypt login_session_v1 using base imei")
+                .expect("expected persisted session after cold reopen");
+            assert_eq!(loaded.uid, "u_99001");
+            assert_eq!(loaded.dkey.as_deref(), Some(dkey));
+
+            db.rekey_cipher(loaded.dkey.as_deref().unwrap());
+            let msg = db.get_message_by_id("m_dkey_1").unwrap().unwrap();
+            assert_eq!(msg.content, "Tin mật mã hóa bằng dkey");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clear_user_data_resets_cipher_to_base_and_clears_per_account_meta() {
+        let base_imei = "imei-base-reset-01";
+        let db = ZaloStorage::open_in_memory(base_imei).unwrap();
+        db.rekey_cipher("dkey-account-a");
+
+        let ct_account_a = db.encrypt_field("account-a-only-secret").unwrap();
+        db.set_meta("session_send2me_id", "s2m_account_a").unwrap();
+        db.set_meta("recent_emojis_v1", r#"["🔥","🦀"]"#).unwrap();
+        let mut settings = AppSettings::default();
+        settings.theme = AppTheme::Dark;
+        settings.language = Language::English;
+        db.save_settings(&settings).unwrap();
+
+        db.clear_user_data().unwrap();
+
+        assert!(
+            db.get_meta("session_send2me_id").unwrap().is_none(),
+            "clear_user_data must remove per-account session_send2me_id"
+        );
+        assert!(
+            db.get_meta("recent_emojis_v1").unwrap().is_none(),
+            "clear_user_data must remove per-account recent_emojis_v1"
+        );
+        let kept = db.load_settings().unwrap();
+        assert_eq!(kept.theme, AppTheme::Dark);
+        assert_eq!(kept.language, Language::English);
+
+        assert!(
+            db.decrypt_field(&ct_account_a).is_err(),
+            "clear_user_data must drop Account A's dkey from StorageCipher"
+        );
+
+        let ct_after_logout = db.encrypt_field("post-logout-plaintext").unwrap();
+        let fresh_base = ZaloStorage::open_in_memory(base_imei).unwrap();
+        assert_eq!(
+            fresh_base
+                .decrypt_field(&ct_after_logout)
+                .expect("cipher primary must be reset to base imei after clear_user_data"),
+            "post-logout-plaintext"
+        );
+    }
+
+    #[test]
+    fn test_fts_rebuilds_plaintext_after_rekey_on_migrated_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo_storage_fts_rekey_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("zalo_fts_rekey.db");
+        let imei = "imei-fts-rekey-seed";
+        let dkey = "dkey-fts-rekey-secret";
+
+        {
+            let db = ZaloStorage::open(&db_path, imei).unwrap();
+            db.rekey_cipher(dkey);
+            db.upsert_message(&make_msg(
+                "m_fts_dkey",
+                "c1",
+                5000,
+                "Báo cáo bảo mật đã mã hóa",
+            ))
+            .unwrap();
+        }
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE message_fts;
+                 CREATE VIRTUAL TABLE message_fts USING fts5(
+                     msgId UNINDEXED,
+                     convId UNINDEXED,
+                     senderFolded,
+                     contentFolded,
+                     timestampMs UNINDEXED,
+                     tokenize='unicode61'
+                 );",
+            )
+            .unwrap();
+        }
+
+        {
+            let db = ZaloStorage::open(&db_path, imei).unwrap();
+            db.rekey_cipher(dkey);
+            let hits = db.search_messages_fts("bao cao bao mat", None, 10).unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "rekey_cipher after FTS schema upgrade must rebuild message_fts with decrypted plaintext"
+            );
+            assert_eq!(hits[0].id, "m_fts_dkey");
+            let cipher_hits = db.search_messages_fts("v1", None, 10).unwrap();
+            assert!(
+                cipher_hits.is_empty(),
+                "message_fts must not retain encrypted v1: ciphertext tokens"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
