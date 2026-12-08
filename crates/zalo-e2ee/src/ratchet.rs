@@ -962,4 +962,138 @@ mod tests {
         assert_eq!(receiver.decrypt(&ct1).unwrap(), b"Nhom Zalo E2EE 1");
         assert_eq!(receiver.decrypt(&ct2).unwrap(), b"Nhom Zalo E2EE 2");
     }
+
+    #[test]
+    fn test_consecutive_prekey_messages_with_opk_decrypt_and_out_of_order() {
+        let mut alice = E2eeEngine::new("alice");
+        let mut bob = E2eeEngine::new("bob");
+        alice
+            .establish_session("bob", &bob.public_bundle(Some(1)))
+            .unwrap();
+
+        let m1 = alice.encrypt_for("bob", b"burst 1").unwrap();
+        let m2 = alice.encrypt_for("bob", b"burst 2").unwrap();
+        let m3 = alice.encrypt_for("bob", b"burst 3").unwrap();
+        assert_eq!(m1.kind, CiphertextKind::PreKeySignalMessage);
+        assert_eq!(m2.kind, CiphertextKind::PreKeySignalMessage);
+        assert_eq!(m3.kind, CiphertextKind::PreKeySignalMessage);
+
+        assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"burst 1");
+        assert_eq!(bob.decrypt_from("alice", &m3).unwrap(), b"burst 3");
+        assert_eq!(bob.decrypt_from("alice", &m2).unwrap(), b"burst 2");
+    }
+
+    #[test]
+    fn test_forged_signal_message_preserves_session_and_authentic_delivery() {
+        let mut alice = E2eeEngine::new("alice");
+        let mut bob = E2eeEngine::new("bob");
+        alice
+            .establish_session("bob", &bob.public_bundle(None))
+            .unwrap();
+
+        // Pre-session forged SignalMessage hitting Alice must not clear pending_pre_key or poison root_key.
+        let bogus = proto::SignalMessage {
+            ratchet_key: Some(vec![0x42; 32]),
+            counter: Some(0),
+            previous_counter: Some(0),
+            ciphertext: Some(vec![0u8; 16]),
+        };
+        let mut bogus_wire = vec![SIGNAL_VERSION_BYTE];
+        bogus.encode(&mut bogus_wire).unwrap();
+        bogus_wire.extend_from_slice(&[0u8; MAC_LEN]);
+        let forged_pre = EncryptedEnvelope {
+            kind: CiphertextKind::SignalMessage,
+            bytes: bogus_wire,
+        };
+        assert!(alice.decrypt_from("bob", &forged_pre).is_err());
+
+        let m1 = alice.encrypt_for("bob", b"first real msg").unwrap();
+        assert_eq!(m1.kind, CiphertextKind::PreKeySignalMessage);
+        assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"first real msg");
+
+        // Established-session forged ratchet packet hitting Alice must not break Bob's real reply.
+        let bob_reply = bob.encrypt_for("alice", b"real reply").unwrap();
+        let mut forged_reply = bob_reply.clone();
+        forged_reply.bytes[5] ^= 0xFF;
+        let last = forged_reply.bytes.len() - 1;
+        forged_reply.bytes[last] ^= 0xFF;
+        assert!(alice.decrypt_from("bob", &forged_reply).is_err());
+        assert_eq!(alice.decrypt_from("bob", &bob_reply).unwrap(), b"real reply");
+
+        // Same-chain forged packet hitting Bob must not consume the counter of Alice's real message.
+        let a1 = alice.encrypt_for("bob", b"a1").unwrap();
+        let a2 = alice.encrypt_for("bob", b"a2").unwrap();
+        assert_eq!(bob.decrypt_from("alice", &a1).unwrap(), b"a1");
+
+        let mut forged_a2 = a2.clone();
+        let last_a2 = forged_a2.bytes.len() - 1;
+        forged_a2.bytes[last_a2] ^= 0x01;
+        assert!(bob.decrypt_from("alice", &forged_a2).is_err());
+        assert_eq!(bob.decrypt_from("alice", &a2).unwrap(), b"a2");
+    }
+
+    #[test]
+    fn test_prekey_replay_rejected_with_and_without_opk() {
+        for pre_key_id in [None, Some(1)] {
+            let mut alice = E2eeEngine::new("alice");
+            let mut bob = E2eeEngine::new("bob");
+            alice
+                .establish_session("bob", &bob.public_bundle(pre_key_id))
+                .unwrap();
+
+            let m1 = alice.encrypt_for("bob", b"initial secret").unwrap();
+            let m2 = alice.encrypt_for("bob", b"second secret").unwrap();
+            assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"initial secret");
+
+            // Replaying m1 must be rejected and must not reset Bob's session.
+            assert!(bob.decrypt_from("alice", &m1).is_err());
+            assert_eq!(bob.decrypt_from("alice", &m2).unwrap(), b"second secret");
+            assert!(bob.decrypt_from("alice", &m2).is_err());
+        }
+    }
+
+    #[test]
+    fn test_forged_prekey_message_does_not_consume_one_time_prekey() {
+        let mut alice = E2eeEngine::new("alice");
+        let mut bob = E2eeEngine::new("bob");
+        alice
+            .establish_session("bob", &bob.public_bundle(Some(1)))
+            .unwrap();
+
+        let real_m1 = alice.encrypt_for("bob", b"real opk msg").unwrap();
+        let mut forged_pk = proto::PreKeySignalMessage::decode(&real_m1.bytes[1..]).unwrap();
+        let inner = forged_pk.message.as_mut().unwrap();
+        let last = inner.len() - 1;
+        inner[last] ^= 0xFF;
+        let mut forged_bytes = vec![SIGNAL_VERSION_BYTE];
+        forged_pk.encode(&mut forged_bytes).unwrap();
+        let forged_m1 = EncryptedEnvelope {
+            kind: CiphertextKind::PreKeySignalMessage,
+            bytes: forged_bytes,
+        };
+
+        assert!(bob.decrypt_from("alice", &forged_m1).is_err());
+        assert_eq!(bob.decrypt_from("alice", &real_m1).unwrap(), b"real opk msg");
+    }
+
+    #[test]
+    fn test_restored_session_keeps_prekey_continuity_and_replay_protection() {
+        let mut alice = E2eeEngine::new("alice");
+        let mut bob = E2eeEngine::new("bob");
+        alice
+            .establish_session("bob", &bob.public_bundle(None))
+            .unwrap();
+
+        let m1 = alice.encrypt_for("bob", b"before restart").unwrap();
+        let m2 = alice.encrypt_for("bob", b"after restart").unwrap();
+        assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"before restart");
+
+        // Simulate saving and reloading Bob's RatchetSession from SQLite protobuf bytes.
+        let blob = bob.sessions["alice"].to_proto_bytes();
+        let restored = RatchetSession::from_proto_bytes(&blob).unwrap();
+        bob.sessions.insert("alice".into(), restored);
+
+        assert!(bob.decrypt_from("alice", &m1).is_err());
+        assert_eq!(bob.decrypt_from("alice", &m2).unwrap(), b"after restart");
+    }
 }
