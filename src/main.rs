@@ -1,17 +1,23 @@
 mod app;
+mod chat_view;
 mod doodle;
 mod modals;
+mod panels;
 mod photo_viewer;
 mod theme;
 
 use anyhow::Result;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use clap::Parser;
 use cpui::{Appearance, Context, Offscreen, Options};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::info;
 
 use zalo_core::ZaloEngine;
 use zalo_native::os_linux::{self, SingleInstanceGuard};
+use zalo_native::zlogger::{LogChannel, ZaloFileLogger};
 use zalo_protocol::constants::window_size;
 use zalo_protocol::models::{AppTheme, Language, NavTab};
 
@@ -19,6 +25,10 @@ use zalo_protocol::models::{AppTheme, Language, NavTab};
 #[derive(Parser, Debug)]
 #[command(name = "zalo-rust", version = "26.11.12", about)]
 struct Cli {
+    /// Optional zalo:// deep link URI (e.g., zalo://conversation?phone=0901234567) from .desktop %u
+    #[arg(value_name = "DEEP_LINK")]
+    deep_link: Option<String>,
+
     /// Zalo server domain ("zalo.me" for VN, "zaloapp.com" for International)
     #[arg(long, env = "ZALO_DOMAIN")]
     domain: Option<String>,
@@ -100,15 +110,19 @@ fn main() -> Result<()> {
         .build()?;
 
     if cli.self_test {
-        return rt.block_on(run_full_self_test(cli.domain.as_deref().unwrap_or("zalo.me")));
+        return rt.block_on(run_full_self_test(
+            cli.domain.as_deref().unwrap_or("zalo.me"),
+        ));
     }
 
-    // Single-instance Unix socket guard on Linux
-    let _instance_guard = if !cli.multi_instance && cli.render_offscreen.is_none() {
-        match SingleInstanceGuard::try_acquire("zalo-rust", None)? {
+    let instance_guard = if !cli.multi_instance && cli.render_offscreen.is_none() {
+        match SingleInstanceGuard::try_acquire("zalo-rust", cli.deep_link.as_deref())? {
             Some(g) => Some(g),
             None => {
-                info!("Another Zalo Rust instance is already running; sent FOCUS signal.");
+                info!(
+                    "Another Zalo Rust instance is already running; forwarded '{}'.",
+                    cli.deep_link.as_deref().unwrap_or("FOCUS")
+                );
                 return Ok(());
             }
         }
@@ -122,6 +136,19 @@ fn main() -> Result<()> {
             .join("zalo-rust")
     });
 
+    let file_logger = ZaloFileLogger::new(data_dir.join("logs")).ok().map(Arc::new);
+    if let Some(ref fl) = file_logger {
+        let _ = fl.info(
+            LogChannel::Core,
+            &format!(
+                "Zalo Rust 26.11.12 starting (data_dir={}, compact={}, demo={})",
+                data_dir.display(),
+                cli.compact,
+                cli.demo
+            ),
+        );
+    }
+
     let mut engine = ZaloEngine::initialize(data_dir, cli.domain)?;
     if let Some(t) = cli.theme.as_deref() {
         engine.settings.theme = match t.to_ascii_lowercase().as_str() {
@@ -133,7 +160,13 @@ fn main() -> Result<()> {
         engine.enter_demo_workspace()?;
     }
 
-    let initial_tab = match cli.tab.as_deref().unwrap_or("chats").to_ascii_lowercase().as_str() {
+    let initial_tab = match cli
+        .tab
+        .as_deref()
+        .unwrap_or("chats")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "contacts" => NavTab::Contacts,
         "todo" => NavTab::Todo,
         "cloud" => NavTab::Cloud,
@@ -148,7 +181,10 @@ fn main() -> Result<()> {
         );
         rt.block_on(async {
             if let Ok(cfg) = engine.api.get_server_info().await {
-                info!("Live Zalo server_time={}, encryption={}", cfg.server_time, cfg.encrypt_param_enabled);
+                info!(
+                    "Live Zalo server_time={}, encryption={}",
+                    cfg.server_time, cfg.encrypt_param_enabled
+                );
             }
             if let Some(ms) = cli.auto_exit_ms {
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -180,10 +216,14 @@ fn main() -> Result<()> {
         cli.compact,
         initial_tab,
         cli.auto_exit_ms,
+        instance_guard,
+        cli.deep_link,
+        file_logger,
     );
 
     // Optional zero-display offscreen CPUI PNG render mode
     if let Some(out_png) = cli.render_offscreen {
+        cpui_app.probe_native_sync();
         let mut target = Offscreen::new(win_w, win_h, 1.0)
             .map_err(|e| anyhow::anyhow!("CPUI offscreen init failed: {e}"))?;
         let active_theme = match appearance {
@@ -248,18 +288,31 @@ async fn run_full_self_test(domain: &str) -> Result<()> {
     );
     assert_eq!(bench.sqlite_89_tables_verified, 89);
 
-    // 3. Signal Protocol E2EE X3DH + Double Ratchet + Safety Numbers
     let mut alice = zalo_e2ee::E2eeEngine::new("alice_linux");
     let mut bob = zalo_e2ee::E2eeEngine::new("bob_linux");
     alice.establish_session("bob_linux", &bob.public_bundle(Some(1)))?;
-    let enc = alice.encrypt_for("bob_linux", "Kiểm thử mã hóa đầu cuối Signal".as_bytes())?;
-    let dec = bob.decrypt_from("alice_linux", &enc)?;
-    assert_eq!(String::from_utf8(dec)?, "Kiểm thử mã hóa đầu cuối Signal");
+    let wire_prekey =
+        alice.encrypt_wire_b64("bob_linux", "Kiểm thử mã hóa đầu cuối Signal 0x03".as_bytes())?;
+    let raw_prekey = B64.decode(&wire_prekey)?;
+    assert_eq!(raw_prekey[0], zalo_e2ee::WIRE_TYPE_PREKEY);
+    let dec1 = bob.decrypt_wire_b64("alice_linux", &wire_prekey)?;
+    assert_eq!(
+        String::from_utf8(dec1)?,
+        "Kiểm thử mã hóa đầu cuối Signal 0x03"
+    );
+    let wire_signal =
+        bob.encrypt_wire_b64("alice_linux", "Phản hồi Double Ratchet 0x01".as_bytes())?;
+    let raw_signal = B64.decode(&wire_signal)?;
+    assert_eq!(raw_signal[0], zalo_e2ee::WIRE_TYPE_SIGNAL);
+    let dec2 = alice.decrypt_wire_b64("bob_linux", &wire_signal)?;
+    assert_eq!(String::from_utf8(dec2)?, "Phản hồi Double Ratchet 0x01");
     assert_eq!(
         alice.safety_number_for("bob_linux"),
         bob.safety_number_for("alice_linux")
     );
-    println!("[3/7] Signal Protocol E2EE: X3DH + Double Ratchet + 60-digit Safety Number OK");
+    println!(
+        "[3/7] Signal Protocol E2EE: X3DH + Double Ratchet + Zalo Wire 0x03/0x01 + 60-digit Safety Number OK"
+    );
 
     // 4. Encrypted WebSocket Binary Loopback
     let (ws_url, server_task) = zalo_net::start_loopback_zalo_ws().await?;
@@ -309,17 +362,32 @@ async fn run_full_self_test(domain: &str) -> Result<()> {
         qr_rgba.width, qr_rgba.height, qr.timeout_secs
     );
 
-    // 7. Linux Native Addons + CPUI Offscreen Renderer probe
+    let i18n = zalo_native::zlang::I18nCatalog::new();
+    let (vi_n, en_n) = i18n.entry_count();
+    assert!(
+        vi_n >= 6475 && en_n >= 6475,
+        "expected >=12,950 embedded i18n strings, got vi={vi_n} en={en_n}"
+    );
+    let jxl_avail = zalo_native::zjxl::is_jxl_available();
+    assert!(zalo_native::zjxl::is_jxl_bytes(&[0xFF, 0x0A, 0x00, 0x00]));
     let sys = os_linux::get_system_snapshot();
     let av = zalo_native::zcall::probe_linux_audio_video();
+    let inv_count = zalo_native::zcall::native_module_inventory().len();
+    assert_eq!(inv_count, 16);
     let offscreen = Offscreen::new(320.0, 200.0, 1.0)
         .map_err(|e| anyhow::anyhow!("CPUI offscreen probe failed: {e}"))?;
     drop(offscreen);
     println!(
-        "[7/7] Linux Native Subsystems + CPUI CPU Renderer: OS='{}', FFmpeg={}, Tesseract={}, PipeWire={}, CPUI=OK",
+        "[7/7] Native Subsystems + CPUI: OS='{}', i18n={}+{} ({} total), 16 modules={}, JXL={}, FFmpeg={}, Tesseract={} (vie={}), PipeWire={}, CPUI=OK",
         sys.os_name,
+        vi_n,
+        en_n,
+        vi_n + en_n,
+        inv_count,
+        jxl_avail,
         zalo_native::mp4thumb::has_ffmpeg(),
         zalo_native::zocr::is_tesseract_available(),
+        zalo_native::zocr::has_vietnamese_pack(),
         av.pipewire_active
     );
 
