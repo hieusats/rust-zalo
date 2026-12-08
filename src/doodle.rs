@@ -186,14 +186,15 @@ impl DoodleState {
                         );
                         for (maybe_color, width, pts) in &strokes_snapshot {
                             let stroke_color = maybe_color.unwrap_or(bg);
-                            if pts.len() == 1 {
-                                let (x, y) = pts[0];
-                                let r = (*width * 0.5).max(1.0);
-                                p.rounded(
-                                    Rect::new(x - r, y - r, r * 2.0, r * 2.0),
-                                    r,
-                                    stroke_color,
-                                );
+                            if is_dot_stroke(pts) {
+                                if let Some(&(x, y)) = pts.first() {
+                                    let r = (*width * 0.5).max(1.5);
+                                    p.rounded(
+                                        Rect::new(x - r, y - r, r * 2.0, r * 2.0),
+                                        r,
+                                        stroke_color,
+                                    );
+                                }
                             } else {
                                 for seg in pts.windows(2) {
                                     p.line(seg[0], seg[1], *width, stroke_color);
@@ -203,30 +204,15 @@ impl DoodleState {
                     });
 
                     let rect = resp.rect();
-                    if resp.pressed() {
-                        if let Some((px, py)) = pointer {
-                            let lx = (px - rect.x).clamp(0.0, cw);
-                            let ly = (py - rect.y).clamp(0.0, ch);
-                            if !self.drawing {
-                                self.drawing = true;
-                                self.redo_stack.clear();
-                                let col = if self.eraser {
-                                    None
-                                } else {
-                                    Some(self.active_color)
-                                };
-                                let w = if self.eraser {
-                                    (self.brush_size * 1.8).min(32.0)
-                                } else {
-                                    self.brush_size
-                                };
-                                self.strokes.push((col, w, vec![(lx, ly)]));
-                            } else if let Some(last) = self.strokes.last_mut() {
-                                last.2.push((lx, ly));
-                            }
-                        }
-                    } else {
-                        self.drawing = false;
+                    if self.apply_canvas_input(
+                        resp.pressed(),
+                        resp.clicked(),
+                        pointer,
+                        rect,
+                        cw,
+                        ch,
+                    ) {
+                        ui.waker().wake();
                     }
 
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -256,6 +242,57 @@ impl DoodleState {
             ui.close_dialog("doodle");
         }
         sent_path
+    }
+
+    fn begin_stroke(&mut self, pt: (f32, f32)) {
+        self.redo_stack.clear();
+        let col = if self.eraser {
+            None
+        } else {
+            Some(self.active_color)
+        };
+        let w = if self.eraser {
+            (self.brush_size * 1.8).min(32.0)
+        } else {
+            self.brush_size
+        };
+        self.strokes.push((col, w, vec![pt]));
+    }
+
+    fn apply_canvas_input(
+        &mut self,
+        pressed: bool,
+        clicked: bool,
+        pointer: Option<(f32, f32)>,
+        rect: Rect,
+        cw: f32,
+        ch: f32,
+    ) -> bool {
+        if pressed {
+            if let Some((px, py)) = pointer {
+                let pt = ((px - rect.x).clamp(0.0, cw), (py - rect.y).clamp(0.0, ch));
+                if !self.drawing {
+                    self.drawing = true;
+                    self.begin_stroke(pt);
+                    return true;
+                }
+                if let Some(last) = self.strokes.last_mut() {
+                    return push_stroke_point(&mut last.2, pt);
+                }
+            }
+            false
+        } else {
+            let mut changed = false;
+            if !self.drawing && clicked {
+                if let Some((px, py)) = pointer {
+                    let pt = ((px - rect.x).clamp(0.0, cw), (py - rect.y).clamp(0.0, ch));
+                    self.begin_stroke(pt);
+                    changed = true;
+                }
+            }
+            self.drawing = false;
+            changed
+        }
     }
 
     fn rasterize_to_png(&self, w: u32, h: u32, save_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -295,8 +332,10 @@ impl DoodleState {
                     }
                 }
             };
-            if pts.len() == 1 {
-                stamp_disc(&mut rgba, pts[0].0 as i32, pts[0].1 as i32);
+            if is_dot_stroke(pts) {
+                if let Some(&(x, y)) = pts.first() {
+                    stamp_disc(&mut rgba, x as i32, y as i32);
+                }
             } else {
                 for seg in pts.windows(2) {
                     let (x0, y0) = seg[0];
@@ -320,6 +359,27 @@ impl DoodleState {
         ));
         std::fs::write(&path, png)?;
         Ok(path)
+    }
+}
+
+fn push_stroke_point(pts: &mut Vec<(f32, f32)>, pt: (f32, f32)) -> bool {
+    if let Some(&(lx, ly)) = pts.last() {
+        let dx = pt.0 - lx;
+        let dy = pt.1 - ly;
+        if dx * dx + dy * dy < 0.25 {
+            return false;
+        }
+    }
+    pts.push(pt);
+    true
+}
+
+fn is_dot_stroke(pts: &[(f32, f32)]) -> bool {
+    match pts.first() {
+        None => false,
+        Some(&(x0, y0)) => pts
+            .iter()
+            .all(|&(x, y)| (x - x0).hypot(y - y0) < 0.5),
     }
 }
 
@@ -369,5 +429,32 @@ mod tests {
             r > 200 && g < 100 && b < 100,
             "expected red dot pixel at (40,40) for 1-point stroke, got rgb=({r},{g},{b})"
         );
+    }
+
+    #[test]
+    fn test_doodle_multiframe_tap_and_subframe_click_stay_dot_strokes() {
+        let rect = Rect::new(100.0, 200.0, 460.0, 280.0);
+        let mut state = DoodleState::default();
+
+        assert!(state.apply_canvas_input(true, false, Some((150.0, 260.0)), rect, 460.0, 280.0));
+        assert!(!state.apply_canvas_input(true, false, Some((150.0, 260.0)), rect, 460.0, 280.0));
+        assert!(!state.apply_canvas_input(true, false, Some((150.2, 260.1)), rect, 460.0, 280.0));
+        assert!(!state.apply_canvas_input(false, true, Some((150.0, 260.0)), rect, 460.0, 280.0));
+
+        assert_eq!(state.strokes.len(), 1);
+        assert_eq!(state.strokes[0].2, vec![(50.0, 60.0)]);
+        assert!(is_dot_stroke(&state.strokes[0].2));
+        assert!(is_dot_stroke(&[(50.0, 60.0), (50.0, 60.0)]));
+
+        assert!(state.apply_canvas_input(false, true, Some((220.0, 310.0)), rect, 460.0, 280.0));
+        assert_eq!(state.strokes.len(), 2);
+        assert_eq!(state.strokes[1].2, vec![(120.0, 110.0)]);
+        assert!(is_dot_stroke(&state.strokes[1].2));
+
+        assert!(state.apply_canvas_input(true, false, Some((110.0, 210.0)), rect, 460.0, 280.0));
+        assert!(state.apply_canvas_input(true, false, Some((160.0, 260.0)), rect, 460.0, 280.0));
+        assert!(!state.apply_canvas_input(false, false, Some((160.0, 260.0)), rect, 460.0, 280.0));
+        assert_eq!(state.strokes.len(), 3);
+        assert!(!is_dot_stroke(&state.strokes[2].2));
     }
 }
