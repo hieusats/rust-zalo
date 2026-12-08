@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-use zalo_protocol::constants::{cli_msg_type, client_type, limits};
+use zalo_protocol::constants::{cli_msg_type, client_type, limits, msg_type};
 use zalo_protocol::crypto::{sign_key, ParamsEncryptor, PasswordCipher, ZpwSekCipher};
 use zalo_protocol::endpoints::{ServiceDomain, ServiceEndpoints};
 use zalo_protocol::models::*;
@@ -147,6 +147,7 @@ pub struct DetachedLogout {
 #[derive(Clone)]
 pub struct ZaloApiClient {
     pub(crate) http: Client,
+    pub(crate) http_cdn: Client,
     pub(crate) cookie_jar: Arc<ClearableCookieJar>,
     pub(crate) state: Arc<RwLock<ApiState>>,
 }
@@ -202,8 +203,22 @@ impl ZaloApiClient {
         }
         let http = builder.build().context("build reqwest client")?;
 
+        let mut cdn_headers = HeaderMap::new();
+        cdn_headers.insert(USER_AGENT, HeaderValue::from_static(client_type::USER_AGENT));
+        let mut cdn_builder = Client::builder()
+            .default_headers(cdn_headers)
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(8);
+        if !clean_proxy.is_empty() {
+            let proxy = reqwest::Proxy::all(&clean_proxy)
+                .with_context(|| format!("invalid proxy URL '{clean_proxy}'"))?;
+            cdn_builder = cdn_builder.proxy(proxy);
+        }
+        let http_cdn = cdn_builder.build().context("build reqwest CDN client")?;
+
         Ok(Self {
             http,
+            http_cdn,
             cookie_jar,
             state: Arc::new(RwLock::new(ApiState {
                 imei,
@@ -263,13 +278,19 @@ impl ZaloApiClient {
         self.state.read().endpoints.clone()
     }
 
+    pub fn current_ws_urls(&self) -> Vec<String> {
+        self.state.read().endpoints.ws_urls.clone()
+    }
+
     pub fn override_endpoints(&self, endpoints: ServiceEndpoints) {
         self.state.write().endpoints = endpoints;
     }
 
-    /// Returns `true` when an API JSON response signals a server kickout (`error_code == 600`).
     pub fn is_kickout_response(val: &Value) -> bool {
-        val.get("error_code").and_then(|c| c.as_i64()) == Some(client_type::ERR_KICKOUT as i64)
+        val.get("error_code").and_then(|c| {
+            c.as_i64()
+                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        }) == Some(client_type::ERR_KICKOUT as i64)
     }
 
     pub fn set_app_cookie(&self, zpw_sek: &str) {
@@ -451,26 +472,38 @@ impl ZaloApiClient {
         cipher.encode_aes(raw)
     }
 
-    pub(crate) fn decrypt_if_needed(&self, path: &str, val: Value) -> Value {
-        if val.get("error_code").and_then(|c| c.as_i64()) == Some(0) {
+    pub(crate) fn decrypt_if_needed(&self, path: &str, val: Value) -> Result<Value> {
+        let outer_code = val.get("error_code").and_then(|c| {
+            c.as_i64()
+                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        });
+        if outer_code == Some(0) {
             if let Some(data_str) = val.get("data").and_then(|d| d.as_str()) {
-                let st = self.state.read();
-                if let Some(cipher) = &st.sek_cipher {
-                    if let Ok(pt) = cipher.decode_aes(data_str) {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&pt) {
-                            if parsed.get("error_code").is_some() {
-                                if Self::is_kickout_response(&parsed) {
-                                    let msg = parsed["error_message"].as_str().unwrap_or("");
-                                    warn!("Zalo HTTP API {path} returned kickout error_code=600: {msg}");
-                                }
-                                return parsed;
+                if !data_str.is_empty() {
+                    let st = self.state.read();
+                    if let Some(cipher) = &st.sek_cipher {
+                        let pt = cipher.decode_aes(data_str).map_err(|e| {
+                            warn!("Zalo HTTP API {path} failed to decrypt data: {e}");
+                            anyhow!("Zalo HTTP API {path} failed to decrypt data: {e}")
+                        })?;
+                        let parsed: Value = serde_json::from_str(&pt).map_err(|e| {
+                            warn!("Zalo HTTP API {path} decrypted data JSON parse failed: {e}");
+                            anyhow!("Zalo HTTP API {path} decrypted data JSON parse failed: {e}")
+                        })?;
+                        if parsed.get("error_code").is_some() {
+                            if Self::is_kickout_response(&parsed) {
+                                let msg = parsed["error_message"].as_str().unwrap_or("");
+                                warn!(
+                                    "Zalo HTTP API {path} returned kickout error_code=600: {msg}"
+                                );
                             }
-                            return json!({
-                                "error_code": 0,
-                                "error_message": val.get("error_message").cloned().unwrap_or(Value::Null),
-                                "data": parsed,
-                            });
+                            return Ok(parsed);
                         }
+                        return Ok(json!({
+                            "error_code": 0,
+                            "error_message": val.get("error_message").cloned().unwrap_or(Value::Null),
+                            "data": parsed,
+                        }));
                     }
                 }
             }
@@ -478,7 +511,27 @@ impl ZaloApiClient {
             let msg = val["error_message"].as_str().unwrap_or("");
             warn!("Zalo HTTP API {path} returned outer kickout error_code=600: {msg}");
         }
-        val
+        Ok(val)
+    }
+
+    pub(crate) async fn parse_json_response(
+        &self,
+        path: &str,
+        resp: reqwest::Response,
+    ) -> Result<Value> {
+        self.record_response_cookies(&resp);
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.trim().chars().take(240).collect();
+            warn!("Zalo HTTP API {path} failed with HTTP {status}: {snippet}");
+            return Err(anyhow!("HTTP {status} on {path}: {snippet}"));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .with_context(|| format!("parse JSON response on {path}"))?;
+        self.decrypt_if_needed(path, val)
     }
 
     fn build_unencrypted_signed_params(api_name: &str, payload: &Value) -> BTreeMap<String, String> {
@@ -653,7 +706,36 @@ impl ZaloApiClient {
             .and_then(|s| s["authen"]["encryption"]["enable"].as_i64())
             .map(|v| v != 0)
             .unwrap_or(true);
-        self.state.write().encrypt_param_enabled = enc_enabled;
+        let ws_urls: Vec<String> = data
+            .get("zpw_ws")
+            .or_else(|| settings.and_then(|s| s.get("zpw_ws")))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let service_map_new = data
+            .get("zpw_service_map_new")
+            .or_else(|| settings.and_then(|s| s.get("zpw_service_map_new")));
+        let service_map_v3 = data
+            .get("zpw_service_map_v3")
+            .or_else(|| settings.and_then(|s| s.get("zpw_service_map_v3")));
+
+        {
+            let mut st = self.state.write();
+            st.encrypt_param_enabled = enc_enabled;
+            if let Some(m) = service_map_new {
+                st.endpoints.apply_server_map(m, None);
+            }
+            if let Some(m) = service_map_v3 {
+                st.endpoints.apply_server_map(m, Some(&ws_urls));
+            } else if !ws_urls.is_empty() {
+                st.endpoints.ws_urls = ws_urls;
+            }
+        }
 
         Ok(ServerConfig {
             server_time: data["server_time"].as_i64().unwrap_or(0),
@@ -1197,23 +1279,56 @@ impl ZaloApiClient {
         payload: &Value,
         extra_query: &[(&str, &str)],
     ) -> Result<Value> {
-        let enc_params = self.encode_sek(payload)?;
-        let base = self.state.read().endpoints.url_for(domain, path);
-        let mut url = format!(
-            "{base}?{}&params={}",
-            self.common_query(),
-            urlencoding::encode(&enc_params)
-        );
+        self.call_encrypted_get_with_extra_query_and_headers(
+            domain,
+            path,
+            payload,
+            extra_query,
+            &[],
+        )
+        .await
+    }
+
+    fn build_query_for_attempt(&self, extra_query: &[(&str, &str)], attempt: usize) -> String {
+        let mut query = self.common_query();
+        let mut saw_nretry = false;
         for (k, v) in extra_query {
-            url.push('&');
-            url.push_str(&urlencoding::encode(k));
-            url.push('=');
-            url.push_str(&urlencoding::encode(v));
+            let eff_val: std::borrow::Cow<'_, str> = if *k == "nretry" {
+                saw_nretry = true;
+                let base = v.parse::<usize>().unwrap_or(0);
+                std::borrow::Cow::Owned((base + attempt).to_string())
+            } else {
+                std::borrow::Cow::Borrowed(*v)
+            };
+            query.push('&');
+            query.push_str(&urlencoding::encode(k));
+            query.push('=');
+            query.push_str(&urlencoding::encode(&eff_val));
         }
-        let resp = self.http.get(&url).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        if attempt > 0 && !saw_nretry {
+            query.push_str("&nretry=");
+            query.push_str(&attempt.to_string());
+        }
+        query
+    }
+
+    pub(crate) async fn call_encrypted_get_with_extra_query_and_headers(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        payload: &Value,
+        extra_query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let enc_params = self.encode_sek(payload)?;
+        self.send_encrypted_get_with_failover(
+            domain,
+            path,
+            &enc_params,
+            extra_query,
+            extra_headers,
+        )
+        .await
     }
 
     pub(crate) async fn call_encrypted_get_empty_params(
@@ -1222,16 +1337,67 @@ impl ZaloApiClient {
         path: &str,
     ) -> Result<Value> {
         let enc_params = self.encode_sek_str("")?;
-        let base = self.state.read().endpoints.url_for(domain, path);
-        let url = format!(
-            "{base}?{}&params={}",
-            self.common_query(),
-            urlencoding::encode(&enc_params)
-        );
-        let resp = self.http.get(&url).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.send_encrypted_get_with_failover(domain, path, &enc_params, &[], &[])
+            .await
+    }
+
+    async fn send_encrypted_get_with_failover(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        enc_params: &str,
+        extra_query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let mut hosts = self.state.read().endpoints.hosts_for(domain);
+        hosts.truncate(4);
+        if hosts.is_empty() {
+            bail!("GET {path} has no configured host for {domain:?}");
+        }
+        let max_attempts = hosts.len();
+        let encoded_params = urlencoding::encode(enc_params);
+        let mut last_err: Option<reqwest::Error> = None;
+
+        for (attempt, host) in hosts.iter().enumerate() {
+            let query = self.build_query_for_attempt(extra_query, attempt);
+            let url = format!("{host}{path}?{query}&params={encoded_params}");
+            let mut req = self.http.get(&url);
+            for (k, v) in extra_headers {
+                if k.eq_ignore_ascii_case("nretry") {
+                    let base = v.parse::<usize>().unwrap_or(0);
+                    req = req.header(*k, (base + attempt).to_string());
+                } else {
+                    req = req.header(*k, *v);
+                }
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    if resp.status().is_server_error() && attempt + 1 < max_attempts {
+                        warn!(
+                            "HTTP {} on GET {url} (attempt {}); failing over",
+                            resp.status(),
+                            attempt + 1
+                        );
+                        continue;
+                    }
+                    return self.parse_json_response(path, resp).await;
+                }
+                Err(err) => {
+                    let transient = err.is_connect() || err.is_timeout() || err.is_request();
+                    if !transient || attempt + 1 >= max_attempts {
+                        return Err(err.into());
+                    }
+                    warn!(
+                        "Transient GET error on {url} (attempt {}): {err}; failing over",
+                        attempt + 1
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("GET {path} exhausted retry candidates")))
     }
 
     pub(crate) async fn call_raw_get(
@@ -1249,9 +1415,7 @@ impl ZaloApiClient {
             url.push_str(&urlencoding::encode(v));
         }
         let resp = self.http.get(&url).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub async fn call_encrypted_post(
@@ -1260,20 +1424,65 @@ impl ZaloApiClient {
         path: &str,
         payload: &Value,
     ) -> Result<Value> {
+        self.call_encrypted_post_with_extra_query(domain, path, payload, &[])
+            .await
+    }
+
+    pub async fn call_encrypted_post_with_extra_query(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        payload: &Value,
+        extra_query: &[(&str, &str)],
+    ) -> Result<Value> {
         let enc_params = self.encode_sek(payload)?;
-        let base = self.state.read().endpoints.url_for(domain, path);
-        let url = format!("{base}?{}", self.common_query());
+        let mut hosts = self.state.read().endpoints.hosts_for(domain);
+        hosts.truncate(4);
+        if hosts.is_empty() {
+            bail!("POST {path} has no configured host for {domain:?}");
+        }
         let body = format!("params={}", urlencoding::encode(&enc_params));
-        let resp = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        let max_attempts = hosts.len();
+        let mut last_err: Option<reqwest::Error> = None;
+
+        for (attempt, host) in hosts.iter().enumerate() {
+            let query = self.build_query_for_attempt(extra_query, attempt);
+            let url = format!("{host}{path}?{query}");
+            match self
+                .http
+                .post(&url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    if resp.status().is_server_error() && attempt + 1 < max_attempts {
+                        warn!(
+                            "HTTP {} on POST {url} (attempt {}); failing over",
+                            resp.status(),
+                            attempt + 1
+                        );
+                        continue;
+                    }
+                    return self.parse_json_response(path, resp).await;
+                }
+                Err(err) => {
+                    let transient = err.is_connect() || err.is_timeout() || err.is_request();
+                    if !transient || attempt + 1 >= max_attempts {
+                        return Err(err.into());
+                    }
+                    warn!(
+                        "Transient POST error on {url} (attempt {}): {err}; failing over",
+                        attempt + 1
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("POST {path} exhausted retry candidates")))
     }
 
     pub(crate) async fn call_encrypted_post_query(
@@ -1284,31 +1493,56 @@ impl ZaloApiClient {
         extra_query: &[(&str, &str)],
     ) -> Result<Value> {
         let enc_params = self.encode_sek(payload)?;
-        let base = self.state.read().endpoints.url_for(domain, path);
-        let mut url = format!(
-            "{base}?{}&params={}",
-            self.common_query(),
-            urlencoding::encode(&enc_params)
-        );
-        for (k, v) in extra_query {
-            url.push('&');
-            url.push_str(&urlencoding::encode(k));
-            url.push('=');
-            url.push_str(&urlencoding::encode(v));
+        let mut hosts = self.state.read().endpoints.hosts_for(domain);
+        hosts.truncate(4);
+        if hosts.is_empty() {
+            bail!("POST {path} has no configured host for {domain:?}");
         }
-        let resp = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send()
-            .await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        let encoded_params = urlencoding::encode(&enc_params);
+        let max_attempts = hosts.len();
+        let mut last_err: Option<reqwest::Error> = None;
+
+        for (attempt, host) in hosts.iter().enumerate() {
+            let query = self.build_query_for_attempt(extra_query, attempt);
+            let url = format!("{host}{path}?{query}&params={encoded_params}");
+            match self
+                .http
+                .post(&url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    if resp.status().is_server_error() && attempt + 1 < max_attempts {
+                        warn!(
+                            "HTTP {} on POST {url} (attempt {}); failing over",
+                            resp.status(),
+                            attempt + 1
+                        );
+                        continue;
+                    }
+                    return self.parse_json_response(path, resp).await;
+                }
+                Err(err) => {
+                    let transient = err.is_connect() || err.is_timeout() || err.is_request();
+                    if !transient || attempt + 1 >= max_attempts {
+                        return Err(err.into());
+                    }
+                    warn!(
+                        "Transient POST query error on {url} (attempt {}): {err}; failing over",
+                        attempt + 1
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("POST {path} exhausted retry candidates")))
     }
 
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self.http.get(url).send().await?;
+        let resp = self.http_cdn.get(url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             bail!("download_bytes failed with HTTP {status} for {url}");
@@ -1375,7 +1609,7 @@ impl ZaloApiClient {
         message: &str,
         client_id: i64,
     ) -> Result<Value> {
-        self.send_text_with_ttl(conv_id, is_group, message, client_id, 0)
+        self.send_text_with_options(conv_id, is_group, message, client_id, 0, 0)
             .await
     }
 
@@ -1387,23 +1621,37 @@ impl ZaloApiClient {
         client_id: i64,
         ttl: i64,
     ) -> Result<Value> {
+        self.send_text_with_options(conv_id, is_group, message, client_id, ttl, 0)
+            .await
+    }
+
+    pub async fn send_text_with_options(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        message: &str,
+        client_id: i64,
+        ttl: i64,
+        visibility: i32,
+    ) -> Result<Value> {
         if is_group {
             let grid = conv_id.trim_start_matches(limits::GROUPID_PREFIX);
-            self.call_encrypted_post(
+            self.call_encrypted_post_with_extra_query(
                 ServiceDomain::Group,
                 "/api/group/sendmsg",
                 &json!({
                     "message": message,
                     "clientId": client_id,
                     "grid": grid,
-                    "visibility": 0,
+                    "visibility": visibility,
                     "ttl": ttl,
                     "imei": self.imei()
                 }),
+                &[("nretry", "0")],
             )
             .await
         } else {
-            self.call_encrypted_post(
+            self.call_encrypted_post_with_extra_query(
                 ServiceDomain::Chat,
                 "/api/message/sms",
                 &json!({
@@ -1413,6 +1661,7 @@ impl ZaloApiClient {
                     "ttl": ttl,
                     "imei": self.imei()
                 }),
+                &[("nretry", "0")],
             )
             .await
         }
@@ -1426,6 +1675,19 @@ impl ZaloApiClient {
         quote: &QuoteRef,
         client_id: i64,
     ) -> Result<Value> {
+        self.send_quote_with_visibility(conv_id, is_group, message, quote, client_id, 0)
+            .await
+    }
+
+    pub async fn send_quote_with_visibility(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        message: &str,
+        quote: &QuoteRef,
+        client_id: i64,
+        visibility: i32,
+    ) -> Result<Value> {
         let qmsg_type = cli_msg_type::from_msg_type(quote.msg_type);
         let mut body = json!({
             "message": message,
@@ -1437,20 +1699,32 @@ impl ZaloApiClient {
             "qmsgTs": quote.ts_ms,
             "qmsg": quote.preview,
             "qmsgTTL": 0,
-            "qmsgAttach": "{}",
             "ttl": 0,
             "imei": self.imei(),
         });
+        if quote.msg_type != msg_type::TEXT {
+            body["qmsgAttach"] = json!("{}");
+        }
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
-            body["visibility"] = json!(0);
+            body["visibility"] = json!(visibility);
             body["language"] = json!("vi");
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/quote", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Group,
+                "/api/group/quote",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         } else {
             body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/quote", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Chat,
+                "/api/message/quote",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         }
     }
 
@@ -1619,6 +1893,29 @@ impl ZaloApiClient {
         sticker_type: i32,
         client_id: i64,
     ) -> Result<Value> {
+        self.send_sticker_with_visibility(
+            conv_id,
+            is_group,
+            sticker_id,
+            cate_id,
+            sticker_type,
+            client_id,
+            0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_sticker_with_visibility(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        sticker_id: i32,
+        cate_id: i32,
+        sticker_type: i32,
+        client_id: i64,
+        visibility: i32,
+    ) -> Result<Value> {
         let mut body = json!({
             "stickerId": sticker_id,
             "cateId": cate_id,
@@ -1629,12 +1926,23 @@ impl ZaloApiClient {
         });
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/sticker", &body)
-                .await
+            body["visibility"] = json!(visibility);
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Group,
+                "/api/group/sticker",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         } else {
             body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/sticker", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Chat,
+                "/api/message/sticker",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         }
     }
 
@@ -1674,9 +1982,7 @@ impl ZaloApiClient {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(fname);
         let form = reqwest::multipart::Form::new().part("fileContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub async fn create_poll(

@@ -21,7 +21,7 @@ use crate::cipher::StorageCipher;
 use crate::schema::{run_migrations, PRAGMAS_SQL, SCHEMA_SQL};
 use crate::vietnamese::{
     compute_highlight_ranges, fold_vietnamese, make_centered_snippet, split_camel_case,
-    to_fts5_phrase_query, to_fts5_query,
+    to_fts5_phrase_query, to_fts5_query, vietnamese_sort_key,
 };
 
 /// Granular flag updates for `conversation` (only `Some(...)` fields are modified).
@@ -1640,6 +1640,35 @@ impl ZaloStorage {
         Ok(n as usize)
     }
 
+    pub fn latest_msg_ids_by_conversation(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT toUid, msgId
+             FROM (
+                 SELECT toUid, msgId,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY toUid
+                            ORDER BY
+                                CASE WHEN msgId GLOB '[0-9]*' AND msgId NOT GLOB '*[^0-9]*' THEN 0 ELSE 1 END ASC,
+                                localDttm DESC,
+                                LENGTH(msgId) DESC,
+                                msgId DESC
+                        ) AS rn
+                 FROM message
+                 WHERE toUid IS NOT NULL AND toUid != ''
+                   AND msgId IS NOT NULL AND msgId != ''
+             )
+             WHERE rn = 1
+             ORDER BY toUid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Rich Vietnamese diacritic-insensitive FTS5 full-text search supporting:
     /// - Token-prefix AND (`"tok1"* AND "tok2"*`) or exact phrase-prefix (`"tok1 tok2"*`)
     /// - Searching across `senderFolded`, `contentFolded`, AND `extraFolded` (filenames, OCR, links, polls, contact cards)
@@ -1853,10 +1882,12 @@ impl ZaloStorage {
                       (SELECT COUNT(*) FROM "friend-blocked" b WHERE b.userId = f.userId)
                FROM friend f
                LEFT JOIN alias a ON a.userId = f.userId
-               ORDER BY f.isOnline DESC, f.name ASC"#,
+               ORDER BY COALESCE(NULLIF(a.aliasName, ''), f.name) ASC, f.userId ASC"#,
         )?;
         let rows = stmt.query_map([], map_friend_row)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut out: Vec<Friend> = rows.filter_map(|r| r.ok()).collect();
+        out.sort_by_cached_key(|f| (vietnamese_sort_key(f.effective_name()), f.user_id.clone()));
+        Ok(out)
     }
 
     pub fn set_friend_blocked(&self, user_id: &str, blocked: bool) -> Result<()> {
@@ -2013,6 +2044,7 @@ impl ZaloStorage {
                 invite_link: None,
                 is_e2ee: false,
                 version,
+                visibility: 0,
             });
         }
 
@@ -2028,6 +2060,7 @@ impl ZaloStorage {
                 }
             }
         }
+        out.sort_by_cached_key(|g| (vietnamese_sort_key(&g.name), g.group_id.clone()));
         Ok(out)
     }
 
@@ -4139,6 +4172,7 @@ mod tests {
             invite_link: None,
             is_e2ee: false,
             version: 1,
+            visibility: 0,
         };
         db.upsert_group(&g).unwrap();
         assert_eq!(db.list_groups().unwrap().len(), 1);
@@ -4301,5 +4335,102 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_repro_list_friends_and_groups_sort_alphabetically_ignoring_online_status() {
+        let db = ZaloStorage::open_in_memory("sort-friends-groups-seed").unwrap();
+        let make_friend = |uid: &str, name: &str, online: bool| Friend {
+            user_id: uid.into(),
+            display_name: name.into(),
+            alias: None,
+            phone: String::new(),
+            avatar_url: String::new(),
+            status_text: String::new(),
+            is_online: online,
+            last_online_ms: 0,
+            is_close_friend: false,
+            is_blocked: false,
+        };
+        for f in [
+            make_friend("f_duc", "Đức", true),
+            make_friend("f_an", "An", false),
+            make_friend("f_dung", "Dũng", false),
+            make_friend("f_binh", "Bình", true),
+        ] {
+            db.upsert_friend(&f).unwrap();
+        }
+        let friend_ids: Vec<String> = db
+            .list_friends()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.user_id)
+            .collect();
+        assert_eq!(
+            friend_ids,
+            vec!["f_an", "f_binh", "f_dung", "f_duc"],
+            "list_friends must sort alphabetically by Vietnamese name (not isOnline DESC)"
+        );
+
+        for (gid, gname) in [
+            ("g_duc", "Đức Team"),
+            ("g_dung", "Dũng Team"),
+            ("g_an", "An Team"),
+        ] {
+            db.upsert_group(&Group {
+                group_id: gid.into(),
+                name: gname.into(),
+                avatar_url: String::new(),
+                description: String::new(),
+                creator_id: String::new(),
+                member_count: 1,
+                members: vec![],
+                invite_link: None,
+                is_e2ee: false,
+                version: 1,
+                visibility: 0,
+            })
+            .unwrap();
+        }
+        let group_ids: Vec<String> = db
+            .list_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.group_id)
+            .collect();
+        assert_eq!(
+            group_ids,
+            vec!["g_an", "g_dung", "g_duc"],
+            "list_groups must sort cleanly in Vietnamese alphabetical order"
+        );
+    }
+
+    #[test]
+    fn test_latest_msg_ids_by_conversation_covers_all_convs_and_prefers_numeric() {
+        let db = ZaloStorage::open_in_memory("latest-msg-ids-seed").unwrap();
+        db.upsert_message(&make_msg("1001", "c_one", 1000, "old"))
+            .unwrap();
+        db.upsert_message(&make_msg("1009", "c_one", 2000, "newer"))
+            .unwrap();
+        db.upsert_message(&make_msg("msg_3000_99", "c_one", 3000, "local failed"))
+            .unwrap();
+        db.upsert_message(&make_msg("9999", "g_two", 5000, "tie a"))
+            .unwrap();
+        db.upsert_message(&make_msg("10000", "g_two", 5000, "tie b"))
+            .unwrap();
+        db.upsert_message(&make_msg("local_only_1", "c_local", 1000, "a"))
+            .unwrap();
+        db.upsert_message(&make_msg("local_only_2", "c_local", 2000, "b"))
+            .unwrap();
+
+        let latest = db.latest_msg_ids_by_conversation().unwrap();
+        assert_eq!(
+            latest,
+            vec![
+                ("c_local".to_string(), "local_only_2".to_string()),
+                ("c_one".to_string(), "1009".to_string()),
+                ("g_two".to_string(), "10000".to_string()),
+            ]
+        );
     }
 }

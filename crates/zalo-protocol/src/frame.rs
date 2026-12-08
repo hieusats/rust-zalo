@@ -149,7 +149,10 @@ impl WireFrame {
             if let Some(obj) = decrypted_val.as_object() {
                 if let Some(inner_ec) = obj
                     .get("error_code")
-                    .and_then(|v| v.as_i64())
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    })
                     .map(|n| n as i32)
                 {
                     let inner_msg = obj
@@ -169,16 +172,29 @@ impl WireFrame {
                             "data": inner_data,
                         })
                     } else if let Some(inner_data) = obj.get("data") {
-                        let only_envelope_keys = obj.keys().all(|k| {
-                            matches!(
-                                k.as_str(),
-                                "error_code" | "error_message" | "data" | "eventId" | "encrypt" | "key"
-                            )
-                        });
-                        if only_envelope_keys {
+                        if inner_data.is_object() || inner_data.is_array() {
                             inner_data.clone()
                         } else {
-                            decrypted_val
+                            let only_envelope_keys = obj.keys().all(|k| {
+                                matches!(
+                                    k.as_str(),
+                                    "error_code"
+                                        | "error_message"
+                                        | "error_data"
+                                        | "data"
+                                        | "eventId"
+                                        | "encrypt"
+                                        | "key"
+                                        | "ts"
+                                        | "version"
+                                        | "queueStatus"
+                                )
+                            });
+                            if only_envelope_keys {
+                                inner_data.clone()
+                            } else {
+                                decrypted_val
+                            }
                         }
                     } else {
                         decrypted_val
@@ -321,5 +337,63 @@ mod tests {
         assert_eq!(kick_dec.error_code, 600);
         assert_eq!(kick_dec.frame.data["error_code"], 600);
         assert_eq!(kick_dec.frame.data["error_message"], "Kickout session");
+    }
+
+    #[test]
+    fn test_repro_decode_server_frame_unwraps_inner_data_with_extra_metadata_keys() {
+        let key_b64 = B64.encode([0x89u8; 32]);
+
+        let obj_inner = serde_json::json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "error_data": {},
+            "ts": 1_733_700_000_000i64,
+            "version": 2,
+            "queueStatus": 0,
+            "data": {"msgs": [{"msgId": "201", "msgType": "webchat", "content": "hello"}]}
+        });
+        let obj_bytes = WireFrame::encode_server_frame(
+            signal_cmd::PUSH_MSG_1_1,
+            1,
+            &obj_inner,
+            encrypt_type::AES_GCM_ZLIB,
+            Some(&key_b64),
+            None,
+        )
+        .unwrap();
+        let detailed_obj =
+            WireFrame::decode_server_frame_detailed(&obj_bytes, Some(&key_b64)).unwrap();
+        assert_eq!(detailed_obj.error_code, 0);
+        assert_eq!(
+            detailed_obj.frame.data["msgs"][0]["msgId"].as_str(),
+            Some("201"),
+            "inner data object must unwrap even when extra metadata keys exist: {}",
+            detailed_obj.frame.data
+        );
+
+        let arr_inner = serde_json::json!({
+            "error_code": 0,
+            "error_data": {},
+            "ts": 1_733_700_000_001i64,
+            "data": [{"msgId": "202"}]
+        });
+        let arr_bytes = WireFrame::encode_server_frame(
+            signal_cmd::PUSH_MSG_GROUP,
+            1,
+            &arr_inner,
+            encrypt_type::AES_GCM_RAW,
+            Some(&key_b64),
+            None,
+        )
+        .unwrap();
+        let detailed_arr =
+            WireFrame::decode_server_frame_detailed(&arr_bytes, Some(&key_b64)).unwrap();
+        assert_eq!(detailed_arr.error_code, 0);
+        assert_eq!(
+            detailed_arr.frame.data[0]["msgId"].as_str(),
+            Some("202"),
+            "inner data array must unwrap even when extra metadata keys exist: {}",
+            detailed_arr.frame.data
+        );
     }
 }

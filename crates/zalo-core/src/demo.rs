@@ -210,6 +210,7 @@ pub fn seed_demo_workspace(
             invite_link: Some("https://zalo.me/g/rustlinux26".into()),
             is_e2ee: false,
             version: 12,
+            visibility: 0,
         },
         Group {
             group_id: "g_devops".into(),
@@ -226,6 +227,7 @@ pub fn seed_demo_workspace(
             invite_link: Some("https://zalo.me/g/release2611".into()),
             is_e2ee: false,
             version: 5,
+            visibility: 0,
         },
     ];
     for g in &groups {

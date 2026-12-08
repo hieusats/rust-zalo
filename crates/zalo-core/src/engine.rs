@@ -270,6 +270,10 @@ impl ZaloEngine {
             self.restore_e2ee_sessions_and_groups()?;
         }
 
+        self.self_heal_stub_conversation_timestamps();
+        self.sort_conversations();
+        self.sort_contacts_and_groups();
+
         let keep_active = self
             .active_conv_id
             .as_deref()
@@ -295,20 +299,18 @@ impl ZaloEngine {
         let Some(sess) = &mut self.session else {
             return;
         };
-        if let Some(name) = data["displayName"]
-            .as_str()
-            .or_else(|| data["zaloName"].as_str())
-            .filter(|s| !s.is_empty())
+        if let Some(name) =
+            crate::sync_events::first_non_empty_str(data, &["displayName", "zaloName"])
         {
             sess.profile.display_name = name.to_string();
         }
-        if let Some(zn) = data["zaloName"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(zn) = crate::sync_events::first_non_empty_str(data, &["zaloName"]) {
             sess.profile.zalo_name = zn.to_string();
         }
-        if let Some(ava) = data["avatar"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(ava) = crate::sync_events::first_non_empty_str(data, &["avatar", "avt"]) {
             sess.profile.avatar_url = ava.to_string();
         }
-        if let Some(ph) = data["phoneNumber"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(ph) = crate::sync_events::first_non_empty_str(data, &["phoneNumber"]) {
             sess.profile.phone = ph.to_string();
         }
         if let Some(st) = data["status"].as_str() {
@@ -354,18 +356,37 @@ impl ZaloEngine {
         Ok(())
     }
 
-    /// Connect realtime WebSocket engine when authenticated with live Zalo `zpw_ws` endpoints,
-    /// passing `my_uid` and `send2me_id` into `SocketConfig::with_uid`.
+    pub fn sync_endpoints_from_api(&mut self) {
+        let fresh = self.api.endpoints();
+        if let Some(sess) = &mut self.session {
+            if !sess.is_demo {
+                sess.endpoints = fresh;
+                let _ = self.storage.save_session(sess);
+            }
+        }
+    }
+
     pub fn start_realtime_socket(&mut self, rt: &tokio::runtime::Handle) {
         if let Some(old) = self.socket_handle.take() {
             old.shutdown();
         }
         let Some(sess) = &self.session else { return };
-        if sess.is_demo || sess.endpoints.ws_urls.is_empty() {
+        if sess.is_demo {
+            return;
+        }
+        let ws_urls = {
+            let live = self.api.current_ws_urls();
+            if !live.is_empty() {
+                live
+            } else {
+                sess.endpoints.ws_urls.clone()
+            }
+        };
+        if ws_urls.is_empty() {
             return;
         }
         let mut launch = SocketConfig {
-            ws_urls: sess.endpoints.ws_urls.clone(),
+            ws_urls,
             cookie_header: self.api.cookie_header_for_ws(),
             domain: sess.domain.clone(),
             ping_interval_secs: 25,
@@ -890,11 +911,44 @@ impl ZaloEngine {
         self.conversations.iter().map(|c| c.unread_count).sum()
     }
 
+    fn conversation_has_activity(c: &Conversation) -> bool {
+        c.is_cloud
+            || c.last_message_time_ms > 0
+            || !c.last_message_preview.is_empty()
+            || !c.draft_text.trim().is_empty()
+            || c.unread_count > 0
+    }
+
     pub fn sort_conversations(&mut self) {
-        self.conversations.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.last_message_time_ms.cmp(&a.last_message_time_ms))
+        self.conversations.sort_by_cached_key(|c| {
+            (
+                !c.pinned,
+                !Self::conversation_has_activity(c),
+                std::cmp::Reverse(c.last_message_time_ms),
+                zalo_storage::vietnamese_sort_key(&c.title),
+                c.id.clone(),
+            )
+        });
+    }
+
+    pub fn sort_contacts_and_groups(&mut self) {
+        self.friends.sort_by_cached_key(|f| {
+            (
+                zalo_storage::vietnamese_sort_key(f.effective_name()),
+                f.user_id.clone(),
+            )
+        });
+        self.groups.sort_by_cached_key(|g| {
+            (
+                zalo_storage::vietnamese_sort_key(&g.name),
+                g.group_id.clone(),
+            )
+        });
+        self.blocked_friends.sort_by_cached_key(|f| {
+            (
+                zalo_storage::vietnamese_sort_key(f.effective_name()),
+                f.user_id.clone(),
+            )
         });
     }
 
@@ -2758,6 +2812,1139 @@ mod tests {
             demo_cloud.content.contains("16 Linux native addons"),
             "demo_cloud_1 must match Tools panel's 16/16 addons, got: {}",
             demo_cloud.content
+        );
+    }
+
+    #[test]
+    fn test_repro_group_placeholder_keeps_version_zero_and_does_not_clobber_existing_version() {
+        let dir = TempDirGuard::new("group_ver_bug");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            None,
+            Some(&json!({ "data": { "gridVerMap": { "9001": 42 } } })),
+        )
+        .unwrap();
+
+        let g_placeholder = eng.groups.iter().find(|g| g.group_id == "g9001").unwrap();
+        assert_eq!(
+            g_placeholder.version, 0,
+            "placeholder group must stay at version 0 so stale diffing triggers getmg-v2"
+        );
+
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "9001": {
+                        "name": "Nhóm Real",
+                        "version": 42
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            eng.groups.iter().find(|g| g.group_id == "g9001").unwrap().version,
+            42
+        );
+
+        eng.ingest_live_sync_data(
+            None,
+            Some(&json!({ "data": { "gridVerMap": { "9001": 99 } } })),
+        )
+        .unwrap();
+        assert_eq!(
+            eng.groups.iter().find(|g| g.group_id == "g9001").unwrap().version,
+            42,
+            "ingest_live_sync_data must not prematurely overwrite local group version before getmg-v2"
+        );
+    }
+
+    #[test]
+    fn test_repro_contacts_filter_invalid_and_detect_oa_and_blocked() {
+        let dir = TempDirGuard::new("contacts_oa_blk");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        let friends_json = json!({
+            "data": [
+                { "userId": "u_good", "displayName": "Bạn Thật", "isFr": 1, "isValid": 1 },
+                { "userId": "u_not_fr", "displayName": "Không Phải Bạn", "isFr": 0, "isValid": 1 },
+                { "userId": "u_invalid", "displayName": "Tài Khoản Khóa", "isFr": 1, "isValid": 0 },
+                { "userId": "u_oa_obj", "displayName": "ZaloPay OA", "oaInfo": { "oaId": "100" } },
+                { "userId": "u_oa_flag", "displayName": "Zalo Cloud OA", "isOA": 1 },
+                { "userId": "u_blocked", "displayName": "Người Bị Chặn", "isBlocked": 1 }
+            ]
+        });
+        let (fc, _) = eng.ingest_live_sync_data(Some(&friends_json), None).unwrap();
+        assert_eq!(fc, 4, "must skip isFr=0 and isValid=0 rows");
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_not_fr"));
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_invalid"));
+        assert!(eng.friend_meta.get("u_oa_obj").is_some_and(|m| m.is_oa));
+        assert!(eng.friend_meta.get("u_oa_flag").is_some_and(|m| m.is_oa));
+        assert!(
+            eng.storage.get_friend_meta("u_oa_obj").unwrap().is_oa,
+            "OA flag must persist in SQLite"
+        );
+        assert!(
+            eng.friends
+                .iter()
+                .find(|f| f.user_id == "u_blocked")
+                .unwrap()
+                .is_blocked
+        );
+        assert!(eng.blocked_friends.iter().any(|f| f.user_id == "u_blocked"));
+    }
+
+    #[test]
+    fn test_repro_stub_conversations_zero_timestamp_and_self_heal_existing_db() {
+        let dir = TempDirGuard::new("stub_ts_heal");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            Some(&json!({
+                "data": [{
+                    "userId": "u_stub_fr",
+                    "displayName": "Stub Friend",
+                    "lastActionTime": 1_750_000_000_000i64
+                }]
+            })),
+            Some(&json!({
+                "data": { "gridVerMap": { "7771": 5 } }
+            })),
+        )
+        .unwrap();
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "7772": { "name": "Direct Group Detail", "version": 3 }
+                }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_stub_fr")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "new friend stub must start with last_message_time_ms = 0"
+        );
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g7771")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "new group stub must start with last_message_time_ms = 0"
+        );
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g7772")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "new group detail stub must start with last_message_time_ms = 0"
+        );
+
+        let poisoned = Conversation {
+            id: "u_poisoned".into(),
+            title: "Poisoned Stub".into(),
+            avatar_url: String::new(),
+            is_group: false,
+            is_cloud: false,
+            is_online: false,
+            pinned: false,
+            muted: false,
+            archived: false,
+            e2ee_enabled: false,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: String::new(),
+            last_message_sender: String::new(),
+            last_message_time_ms: 1_770_000_000_000,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+        eng.storage.upsert_conversation(&poisoned).unwrap();
+        eng.hydrate_from_storage().unwrap();
+
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_poisoned")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "legacy poisoned empty stub must self-heal to 0 in RAM"
+        );
+        assert_eq!(
+            eng.storage
+                .list_conversations()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == "u_poisoned")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "legacy poisoned empty stub must self-heal to 0 in SQLite"
+        );
+    }
+
+    #[test]
+    fn test_repro_deterministic_zalo_pc_vietnamese_sorting_on_hydrate_and_sort() {
+        let dir = TempDirGuard::new("vn_sorting");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        let make_conv = |id: &str, title: &str, pinned: bool, ts: i64, preview: &str| Conversation {
+            id: id.into(),
+            title: title.into(),
+            avatar_url: String::new(),
+            is_group: false,
+            is_cloud: false,
+            is_online: false,
+            pinned,
+            muted: false,
+            archived: false,
+            e2ee_enabled: false,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: preview.into(),
+            last_message_sender: if preview.is_empty() { String::new() } else { "A".into() },
+            last_message_time_ms: ts,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+
+        for c in [
+            make_conv("stub_duc", "Đức Anh", false, 0, ""),
+            make_conv("stub_anh", "Ánh Tuyết", false, 0, ""),
+            make_conv("stub_binh", "Bình Minh", false, 0, ""),
+            make_conv("stub_an", "An Nhiên", false, 0, ""),
+            make_conv("act_old", "Hoạt Động Cũ", false, 1_700_000_001_000, "old"),
+            make_conv("act_new", "Hoạt Động Mới", false, 1_700_000_005_000, "new"),
+            make_conv("pin_1", "Ghim 1", true, 1_700_000_000_500, "pinned"),
+        ] {
+            eng.storage.upsert_conversation(&c).unwrap();
+        }
+
+        let make_fr = |uid: &str, name: &str, alias: Option<&str>, online: bool| Friend {
+            user_id: uid.into(),
+            display_name: name.into(),
+            alias: alias.map(str::to_string),
+            phone: String::new(),
+            avatar_url: String::new(),
+            status_text: String::new(),
+            is_online: online,
+            last_online_ms: 0,
+            is_close_friend: false,
+            is_blocked: false,
+        };
+        for f in [
+            make_fr("f_duc", "Đức", None, true),
+            make_fr("f_binh", "Bình", None, false),
+            make_fr("f_anh", "Trần Z", Some("Ánh Alias"), false),
+            make_fr("f_an", "An", None, false),
+        ] {
+            eng.storage.upsert_friend(&f).unwrap();
+        }
+        for (gid, gname) in [("g_d", "Đội Dev"), ("g_a", "Ánh Sáng"), ("g_b", "Báo Cáo")] {
+            eng.storage
+                .upsert_group(&Group {
+                    group_id: gid.into(),
+                    name: gname.into(),
+                    avatar_url: String::new(),
+                    description: String::new(),
+                    creator_id: String::new(),
+                    member_count: 1,
+                    members: vec![],
+                    invite_link: None,
+                    is_e2ee: false,
+                    version: 1,
+                    visibility: 0,
+                })
+                .unwrap();
+        }
+
+        eng.hydrate_from_storage().unwrap();
+
+        let non_cloud_ids: Vec<&str> = eng
+            .conversations
+            .iter()
+            .filter(|c| !c.is_cloud)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(
+            non_cloud_ids,
+            vec![
+                "pin_1",
+                "act_new",
+                "act_old",
+                "stub_an",
+                "stub_anh",
+                "stub_binh",
+                "stub_duc",
+            ],
+            "conversations must sort pinned DESC, activity DESC, time DESC, Vietnamese title ASC"
+        );
+
+        let friend_ids: Vec<&str> = eng.friends.iter().map(|f| f.user_id.as_str()).collect();
+        assert_eq!(
+            friend_ids,
+            vec!["f_an", "f_anh", "f_binh", "f_duc"],
+            "friends must sort by Vietnamese-folded effective_name after hydrate_from_storage"
+        );
+
+        let group_ids: Vec<&str> = eng.groups.iter().map(|g| g.group_id.as_str()).collect();
+        assert_eq!(
+            group_ids,
+            vec!["g_a", "g_b", "g_d"],
+            "groups must sort by Vietnamese-folded name after hydrate_from_storage"
+        );
+    }
+
+    #[test]
+    fn test_compute_stale_group_ver_batches_and_member_profiles_and_blocked_list() {
+        let dir = TempDirGuard::new("stale_batches_profiles");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            None,
+            Some(&json!({
+                "data": { "gridVerMap": { "1001": 10, "1002": 20, "1003": 30 } }
+            })),
+        )
+        .unwrap();
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "1001": { "name": "Up To Date", "version": 10, "memVerList": ["u_a_1", "u_b_2"] },
+                    "1002": { "name": "Stale Version", "version": 15 }
+                }
+            }
+        }))
+        .unwrap();
+
+        let mut server_map: HashMap<String, i64> = HashMap::new();
+        server_map.insert("1001".into(), 10);
+        server_map.insert("1002".into(), 20);
+        server_map.insert("1003".into(), 30);
+        server_map.insert("1004".into(), 40);
+        for i in 0..110 {
+            server_map.insert(format!("2{:03}", i), 5);
+        }
+
+        let batches = eng.compute_stale_group_ver_batches(&server_map, 250);
+        assert_eq!(batches.len(), 2, "batch size must clamp to <= 100");
+        assert_eq!(batches[0].len(), 100);
+        assert_eq!(batches[1].len(), 13);
+        let merged: HashMap<String, i64> = batches.into_iter().flatten().collect();
+        assert!(!merged.contains_key("1001"), "up-to-date non-placeholder group must be skipped");
+        assert_eq!(merged.get("1002"), Some(&0), "version-mismatched group must request 0");
+        assert_eq!(merged.get("1003"), Some(&0), "placeholder-named group must request 0");
+        assert_eq!(merged.get("1004"), Some(&0), "missing local group must request 0");
+        assert!(merged.values().all(|&v| v == 0), "every batch request value must be 0");
+
+        let prof_updated = eng
+            .ingest_group_members_profiles(
+                "1001",
+                &json!({
+                    "data": {
+                        "profiles": {
+                            "u_a": { "id": "u_a", "dName": "Nguyễn A", "avatar": "https://cdn.zalo.me/a.jpg" },
+                            "u_b": { "id": "u_b", "displayName": "Trần B", "avatar": "https://cdn.zalo.me/b.jpg" }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(prof_updated, 2);
+        let g1001 = eng.groups.iter().find(|g| g.group_id == "g1001").unwrap();
+        let mem_a = g1001.members.iter().find(|m| m.user_id == "u_a").unwrap();
+        assert_eq!(mem_a.display_name, "Nguyễn A");
+        assert_eq!(mem_a.avatar_url, "https://cdn.zalo.me/a.jpg");
+
+        let blk_count = eng
+            .ingest_blocked_list(&json!({
+                "data": {
+                    "users": [
+                        { "userId": "u_blk_1", "displayName": "Spammer One", "avatar": "https://cdn.zalo.me/s1.jpg" }
+                    ]
+                }
+            }))
+            .unwrap();
+        assert_eq!(blk_count, 1);
+        assert!(eng
+            .blocked_friends
+            .iter()
+            .any(|f| f.user_id == "u_blk_1" && f.display_name == "Spammer One"));
+    }
+
+    #[test]
+    fn test_preload_last_msgs_group_cloud_messages_and_pin_archive_normalization() {
+        let dir = TempDirGuard::new("preload_cloud_pin_arch");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_cloud".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            Some(&json!({
+                "data": [{
+                    "userId": "u_an",
+                    "displayName": "Nguyễn An",
+                    "avatar": "https://cdn.zalo.me/an.jpg"
+                }]
+            })),
+            Some(&json!({
+                "data": { "gridVerMap": { "9001": 1, "9002": 1 } }
+            })),
+        )
+        .unwrap();
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "9001": { "name": "Nhóm A", "fullAvt": "https://cdn.zalo.me/ga.jpg", "version": 1 },
+                    "9002": { "name": "Nhóm B", "fullAvt": "https://cdn.zalo.me/gb.jpg", "version": 1 }
+                }
+            }
+        }))
+        .unwrap();
+
+        let preloaded = eng
+            .ingest_preload_last_msgs(&json!({
+                "data": {
+                    "msgs": [{
+                        "msgId": "pre_1",
+                        "cliMsgId": "1733700001",
+                        "uidFrom": "u_an",
+                        "idTo": "u_me",
+                        "dName": "Nguyễn An",
+                        "msgType": "webchat",
+                        "content": "Chào buổi sáng!",
+                        "ts": 1_733_700_001_000i64
+                    }],
+                    "groupMsgs": [{
+                        "msgId": "pre_g1",
+                        "cliMsgId": "1733700002",
+                        "uidFrom": "u_an",
+                        "idTo": "9001",
+                        "dName": "Nguyễn An",
+                        "msgType": "webchat",
+                        "content": "@Tôi xem báo cáo nhé",
+                        "mentions": [{ "uid": "u_me", "pos": 0, "len": 4, "dName": "Tôi" }],
+                        "ts": 1_733_700_002_000i64
+                    }],
+                    "eeMsgs": [{
+                        "msgId": "pre_e1",
+                        "uidFrom": "u_e2ee_peer",
+                        "idTo": "u_me",
+                        "dName": "E2EE Peer",
+                        "msgType": "webchat",
+                        "content": "Secret preload",
+                        "ts": 1_733_700_003_000i64
+                    }],
+                    "clearUnreads": [{
+                        "idTo": "9002",
+                        "isGroup": 1,
+                        "lastMsgId": "m_9002",
+                        "ts": 1_733_700_000_500i64
+                    }]
+                }
+            }))
+            .unwrap();
+        assert_eq!(preloaded, 3);
+        let c_an = eng.conversations.iter().find(|c| c.id == "u_an").unwrap();
+        assert_eq!(c_an.last_message_preview, "Chào buổi sáng!");
+        assert_eq!(c_an.last_message_time_ms, 1_733_700_001_000);
+        let c_g1 = eng.conversations.iter().find(|c| c.id == "g9001").unwrap();
+        assert_eq!(c_g1.last_message_preview, "@Tôi xem báo cáo nhé");
+        assert_eq!(c_g1.last_message_time_ms, 1_733_700_002_000);
+        assert_eq!(
+            eng.storage.get_message_by_id("pre_g1").unwrap().unwrap().mentions.len(),
+            1
+        );
+        let c_e2ee = eng.conversations.iter().find(|c| c.id == "u_e2ee_peer").unwrap();
+        assert!(c_e2ee.e2ee_enabled);
+        assert_eq!(c_e2ee.last_message_time_ms, 1_733_700_003_000);
+        let c_g2 = eng.conversations.iter().find(|c| c.id == "g9002").unwrap();
+        assert_eq!(
+            c_g2.last_message_time_ms, 0,
+            "clearUnreads must NOT hoist last_message_time_ms on an empty 0-message stub"
+        );
+
+        let grp_ingested = eng
+            .ingest_group_cloud_messages(
+                "g9002",
+                &json!({
+                    "data": {
+                        "groupMsgs": [
+                            {
+                                "msgId": "gcm_1",
+                                "uidFrom": "u_an",
+                                "dName": "Nguyễn An",
+                                "msgType": "webchat",
+                                "content": "Tin từ bạn trong nhóm B",
+                                "ts": 1_733_700_004_000i64
+                            },
+                            {
+                                "msgId": "gcm_2",
+                                "uidFrom": "u_me",
+                                "msgType": "webchat",
+                                "content": "Tin của tôi trong nhóm B",
+                                "ts": 1_733_700_005_000i64
+                            }
+                        ]
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(grp_ingested, 2);
+        let gcm1 = eng.storage.get_message_by_id("gcm_1").unwrap().unwrap();
+        assert!(!gcm1.is_outgoing);
+        let gcm2 = eng.storage.get_message_by_id("gcm_2").unwrap().unwrap();
+        assert!(gcm2.is_outgoing);
+        let c_g2_after = eng.conversations.iter().find(|c| c.id == "g9002").unwrap();
+        assert_eq!(c_g2_after.last_message_preview, "Tin của tôi trong nhóm B");
+        assert_eq!(c_g2_after.last_message_sender, "Bạn");
+        assert_eq!(c_g2_after.last_message_time_ms, 1_733_700_005_000);
+
+        assert_eq!(crate::normalize_pinned_conv_id("m1"), None);
+        assert_eq!(crate::normalize_pinned_conv_id(""), None);
+        assert_eq!(crate::normalize_pinned_conv_id("g9001").as_deref(), Some("g9001"));
+        assert_eq!(crate::normalize_pinned_conv_id("u123456").as_deref(), Some("123456"));
+        assert_eq!(crate::normalize_pinned_conv_id("987654").as_deref(), Some("987654"));
+
+        let arch_items = crate::parse_archived_conv_ids(&json!({
+            "data": {
+                "items": [
+                    { "id": "9001", "type": 1 },
+                    { "id": "123456", "type": 0 }
+                ]
+            }
+        }));
+        assert_eq!(arch_items, vec!["g9001", "123456"]);
+
+        let arch_fallback = crate::parse_archived_conv_ids(&json!({
+            "data": {
+                "conversations": ["g9002", "u555666", "m1"]
+            }
+        }));
+        assert_eq!(arch_fallback, vec!["g9002", "555666"]);
+    }
+
+    #[test]
+    fn test_repro_empty_string_fallback_shadowing_in_sync_events() {
+        let dir = TempDirGuard::new("empty_str_shadow");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            Some(&json!({
+                "data": [{
+                    "userId": "u_fr_fallback",
+                    "displayName": "",
+                    "zaloName": "Tên Zalo Bạn",
+                    "avatar": "   ",
+                    "avt": "https://cdn.zalo.me/fr_avt.jpg"
+                }]
+            })),
+            Some(&json!({
+                "data": { "gridVerMap": { "7100": 3 } }
+            })),
+        )
+        .unwrap();
+
+        let fr = eng
+            .friends
+            .iter()
+            .find(|f| f.user_id == "u_fr_fallback")
+            .unwrap();
+        assert_eq!(fr.display_name, "Tên Zalo Bạn");
+        assert_eq!(fr.avatar_url, "https://cdn.zalo.me/fr_avt.jpg");
+
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "7100": {
+                        "name": "",
+                        "gname": "Nhóm Fallback Thực",
+                        "fullAvt": "",
+                        "avt": "  ",
+                        "avatar": "https://cdn.zalo.me/g7100.jpg",
+                        "currentMems": [{
+                            "id": "u_mem_1",
+                            "dName": "",
+                            "displayName": "   ",
+                            "zaloName": "Thành Viên Fallback",
+                            "avatar": "",
+                            "avt": "https://cdn.zalo.me/m1.jpg"
+                        }],
+                        "version": 3
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let g = eng.groups.iter().find(|g| g.group_id == "g7100").unwrap();
+        assert_eq!(g.name, "Nhóm Fallback Thực");
+        assert_eq!(g.avatar_url, "https://cdn.zalo.me/g7100.jpg");
+        let m1 = g.members.iter().find(|m| m.user_id == "u_mem_1").unwrap();
+        assert_eq!(m1.display_name, "Thành Viên Fallback");
+        assert_eq!(m1.avatar_url, "https://cdn.zalo.me/m1.jpg");
+
+        eng.ingest_group_members_profiles(
+            "7100",
+            &json!({
+                "data": {
+                    "profiles": {
+                        "u_mem_2": {
+                            "id": "u_mem_2",
+                            "dName": "",
+                            "displayName": " ",
+                            "zaloName": "Hồ Sơ Fallback",
+                            "avatar": "",
+                            "avt": "https://cdn.zalo.me/m2.jpg"
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let g_after = eng.groups.iter().find(|g| g.group_id == "g7100").unwrap();
+        let m2 = g_after
+            .members
+            .iter()
+            .find(|m| m.user_id == "u_mem_2")
+            .unwrap();
+        assert_eq!(m2.display_name, "Hồ Sơ Fallback");
+        assert_eq!(m2.avatar_url, "https://cdn.zalo.me/m2.jpg");
+    }
+
+    #[test]
+    fn test_repro_unnamed_group_synthesis_removeds_group_pruning_oa_clearing_and_group_cloud_prefix() {
+        let dir = TempDirGuard::new("group_prune_oa_prefix");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_cloud".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            Some(&json!({
+                "data": [
+                    { "userId": "u_an", "displayName": "Nguyễn Minh An" },
+                    { "userId": "u_binh", "displayName": "Trần Quốc Bình" },
+                    { "userId": "u_chi", "displayName": "Lê Hoàng Phương Chi" },
+                    { "userId": "u_duong", "displayName": "Phạm Thùy Dương" },
+                    { "userId": "u_stale_not_fr", "displayName": "Stale NotFr" },
+                    { "userId": "u_stale_invalid", "displayName": "Stale Invalid" },
+                    { "userId": "u_oa_type", "displayName": "Official Account", "type": 1 }
+                ]
+            })),
+            Some(&json!({
+                "data": { "gridVerMap": { "8001": 9, "8002": 2, "8003": 4, "8004": 5, "8005": 6 } }
+            })),
+        )
+        .unwrap();
+
+        assert!(
+            eng.friend_meta.get("u_oa_type").is_some_and(|m| m.is_oa),
+            "friend with type >= 1 must be detected as OA"
+        );
+        assert!(eng.storage.get_friend_meta("u_oa_type").unwrap().is_oa);
+
+        eng.storage
+            .upsert_friend(&Friend {
+                user_id: "u_me".into(),
+                display_name: "Self Stale".into(),
+                alias: None,
+                phone: String::new(),
+                avatar_url: String::new(),
+                status_text: String::new(),
+                is_online: false,
+                last_online_ms: 0,
+                is_close_friend: false,
+                is_blocked: false,
+            })
+            .unwrap();
+        eng.storage
+            .upsert_friend(&Friend {
+                user_id: "s2m_cloud".into(),
+                display_name: "Send2Me Stale".into(),
+                alias: None,
+                phone: String::new(),
+                avatar_url: String::new(),
+                status_text: String::new(),
+                is_online: false,
+                last_online_ms: 0,
+                is_close_friend: false,
+                is_blocked: false,
+            })
+            .unwrap();
+
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "8001": {
+                        "name": "",
+                        "memVerList": ["u_me_1", "u_an_1", "u_binh_1", "u_chi_1", "u_duong_1"],
+                        "totalMember": 5,
+                        "version": 9
+                    },
+                    "8002": {
+                        "name": "Group 8002",
+                        "version": 2
+                    }
+                },
+                "removedsGroup": ["8003"]
+            }
+        }))
+        .unwrap();
+
+        let g8001 = eng.groups.iter().find(|g| g.group_id == "g8001").unwrap();
+        assert!(
+            !g8001.name.starts_with("Nhóm Zalo #") && !g8001.name.is_empty(),
+            "unnamed group must synthesize member-based name, got: {}",
+            g8001.name
+        );
+        assert!(
+            g8001.name.contains("Nguyễn Minh An") && g8001.name.chars().count() <= 50,
+            "synthesized unnamed group name must include member names and truncate to <= 50 chars, got: {}",
+            g8001.name
+        );
+        assert_eq!(g8001.version, 9);
+
+        let mut server_ver_map = HashMap::new();
+        server_ver_map.insert("8001".to_string(), 9);
+        server_ver_map.insert("8002".to_string(), 2);
+        let batches = eng.compute_stale_group_ver_batches(&server_ver_map, 50);
+        let merged: HashMap<String, i64> = batches.into_iter().flatten().collect();
+        assert!(
+            !merged.contains_key("8001"),
+            "synthesized unnamed group with matching server version must NOT infinitely re-fetch"
+        );
+        assert!(
+            merged.contains_key("8002"),
+            "\"Group \" placeholder name must be detected as stale"
+        );
+
+        assert!(
+            !eng.groups.iter().any(|g| g.group_id == "g8003"),
+            "removedsGroup must remove g8003 from self.groups"
+        );
+        assert!(
+            !eng.storage.list_groups().unwrap().iter().any(|g| g.group_id == "g8003"),
+            "removedsGroup must remove g8003 from SQLite"
+        );
+        assert!(
+            !eng.conversations.iter().any(|c| c.id == "g8003"),
+            "removedsGroup must prune 0-message conversation row for g8003"
+        );
+
+        eng.send_text_message("g8004", "Tin giữ lại", None).unwrap();
+
+        eng.ingest_live_sync_data(
+            Some(&json!({
+                "data": [
+                    { "userId": "u_an", "displayName": "Nguyễn Minh An", "isFr": 1, "isValid": 1 },
+                    { "userId": "u_stale_not_fr", "displayName": "Stale NotFr", "isFr": 0, "isValid": 1 },
+                    { "userId": "u_stale_invalid", "displayName": "Stale Invalid", "isFr": 1, "isValid": 0 },
+                    { "userId": "u_me", "displayName": "Self", "isFr": 1, "isValid": 1 },
+                    { "userId": "s2m_cloud", "displayName": "Cloud", "isFr": 1, "isValid": 1 },
+                    { "userId": "u_oa_type", "displayName": "Now Regular User", "type": 0 }
+                ]
+            })),
+            Some(&json!({
+                "data": { "gridVerMap": { "8001": 9 } }
+            })),
+        )
+        .unwrap();
+
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_stale_not_fr"));
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_stale_invalid"));
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_me"));
+        assert!(!eng.friends.iter().any(|f| f.user_id == "s2m_cloud"));
+        assert!(!eng.conversations.iter().any(|c| c.id == "u_stale_not_fr"));
+        assert!(!eng.conversations.iter().any(|c| c.id == "u_stale_invalid"));
+        assert!(
+            eng.conversations.iter().any(|c| c.id == "s2m_cloud" && c.is_cloud),
+            "pruning self/send2me friend must NOT delete Cloud of Me conversation"
+        );
+        assert!(
+            !eng.friend_meta.get("u_oa_type").is_some_and(|m| m.is_oa),
+            "stale is_oa flag must clear to false when server returns non-OA"
+        );
+        assert!(!eng.storage.get_friend_meta("u_oa_type").unwrap().is_oa);
+
+        assert!(!eng.groups.iter().any(|g| g.group_id == "g8005"));
+        assert!(!eng.conversations.iter().any(|c| c.id == "g8005"));
+        assert!(!eng.groups.iter().any(|g| g.group_id == "g8004"));
+        assert!(
+            eng.conversations.iter().any(|c| c.id == "g8004"),
+            "pruning absent group must preserve conversation row that has messages"
+        );
+
+        let count = eng
+            .ingest_group_cloud_messages(
+                "9999",
+                &json!({
+                    "data": {
+                        "groupMsgs": [{
+                            "msgId": "unhyd_1",
+                            "uidFrom": "u_an",
+                            "dName": "An",
+                            "msgType": "webchat",
+                            "content": "Tin nhóm chưa hydrate",
+                            "ts": 1_733_800_000_000i64
+                        }]
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            !eng.conversations.iter().any(|c| c.id == "9999"),
+            "ingest_group_cloud_messages must never create unprefixed non-group duplicate"
+        );
+        let c9999 = eng
+            .conversations
+            .iter()
+            .find(|c| c.id == "g9999")
+            .expect("must create g-prefixed group conversation");
+        assert!(c9999.is_group);
+    }
+
+    #[test]
+    fn test_repro_vietnamese_collation_mutation_resorting_and_empty_cloud_ts() {
+        let dir = TempDirGuard::new("vi_collation_mutations");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_zero".into()),
+        )
+        .unwrap();
+
+        let cloud_c = eng.conversations.iter().find(|c| c.id == "s2m_zero").unwrap();
+        assert!(cloud_c.pinned);
+        assert_eq!(
+            cloud_c.last_message_time_ms, 0,
+            "empty Cloud of Me must initialize with last_message_time_ms = 0"
+        );
+
+        let names = [
+            ("f_duc", "Đức"),
+            ("f_dung", "Dũng"),
+            ("f_aa", "Ân"),
+            ("f_aw", "Ăn"),
+            ("f_a", "An"),
+            ("f_ba_nang", "Bạ"),
+            ("f_ba_sac", "Bá"),
+            ("f_ba_nga", "Bã"),
+            ("f_ba_hoi", "Bả"),
+            ("f_ba_huyen", "Bà"),
+            ("f_ba_ngang", "Ba"),
+        ];
+        for (uid, name) in names {
+            eng.storage
+                .upsert_friend(&Friend {
+                    user_id: uid.into(),
+                    display_name: name.into(),
+                    alias: None,
+                    phone: String::new(),
+                    avatar_url: String::new(),
+                    status_text: String::new(),
+                    is_online: false,
+                    last_online_ms: 0,
+                    is_close_friend: false,
+                    is_blocked: false,
+                })
+                .unwrap();
+            eng.storage
+                .upsert_conversation(&Conversation {
+                    id: uid.into(),
+                    title: name.into(),
+                    avatar_url: String::new(),
+                    is_group: false,
+                    is_cloud: false,
+                    is_online: false,
+                    pinned: false,
+                    muted: false,
+                    archived: false,
+                    e2ee_enabled: false,
+                    unread_count: 0,
+                    label_id: None,
+                    last_message_preview: String::new(),
+                    last_message_sender: String::new(),
+                    last_message_time_ms: 0,
+                    pinned_msg_id: None,
+                    typing_users: vec![],
+                    draft_text: String::new(),
+                    auto_delete_ttl_secs: 0,
+                })
+                .unwrap();
+        }
+        eng.hydrate_from_storage().unwrap();
+
+        let expected = vec![
+            "f_a",
+            "f_aw",
+            "f_aa",
+            "f_ba_ngang",
+            "f_ba_huyen",
+            "f_ba_hoi",
+            "f_ba_nga",
+            "f_ba_sac",
+            "f_ba_nang",
+            "f_dung",
+            "f_duc",
+        ];
+        let friend_ids: Vec<&str> = eng.friends.iter().map(|f| f.user_id.as_str()).collect();
+        assert_eq!(friend_ids, expected, "friends must use true Vietnamese collation");
+        let conv_ids: Vec<&str> = eng
+            .conversations
+            .iter()
+            .filter(|c| !c.is_cloud)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(conv_ids, expected, "conversations must tie-break with true Vietnamese collation");
+
+        eng.add_friend_local_or_request("f_00", "Aaa Bạn Mới", "", "hi", true)
+            .unwrap();
+        eng.accept_friend_request("f_00").unwrap();
+        assert_eq!(
+            eng.friends.first().map(|f| f.user_id.as_str()),
+            Some("f_00"),
+            "accept_friend_request must re-sort self.friends"
+        );
+
+        eng.set_friend_alias("f_duc", Some("Aa Alias Đầu".into()))
+            .unwrap();
+        assert_eq!(
+            eng.friends.first().map(|f| f.user_id.as_str()),
+            Some("f_duc"),
+            "set_friend_alias must re-sort self.friends"
+        );
+
+        let new_gid = eng.create_group_local("Nhóm Z", vec![]).unwrap();
+        assert_eq!(
+            eng.conversations.first().map(|c| c.id.as_str()),
+            Some("s2m_zero"),
+            "create_group_local must NOT insert unpinned group above pinned Cloud of Me"
+        );
+        let new_gid_a = eng.create_group_local("Nhóm A", vec![]).unwrap();
+        assert_eq!(
+            eng.groups.first().map(|g| g.group_id.as_str()),
+            Some(new_gid_a.as_str()),
+            "create_group_local must re-sort self.groups"
+        );
+
+        eng.rename_group(&new_gid, "Aa Nhóm Đầu").unwrap();
+        assert_eq!(
+            eng.groups.first().map(|g| g.group_id.as_str()),
+            Some(new_gid.as_str()),
+            "rename_group must re-sort self.groups"
+        );
+
+        eng.toggle_block_friend("f_dung").unwrap();
+        eng.toggle_block_friend("f_a").unwrap();
+        assert_eq!(
+            eng.blocked_friends.first().map(|f| f.user_id.as_str()),
+            Some("f_a"),
+            "toggle_block_friend must keep contacts sorted"
+        );
+    }
+
+    #[test]
+    fn test_repro_preload_nested_data_data_and_page_msgs_ingestion() {
+        let dir = TempDirGuard::new("preload_nested_page");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_p".into()),
+        )
+        .unwrap();
+
+        let nested = json!({
+            "error_code": 0,
+            "data": {
+                "data": {
+                    "msgs": [{
+                        "msgId": "nested_m1",
+                        "uidFrom": "u_peer",
+                        "idTo": "u_me",
+                        "dName": "Bạn A",
+                        "msgType": "webchat",
+                        "content": "Tin 1:1 lồng 2 lớp data",
+                        "ts": 1_733_900_001_000i64
+                    }],
+                    "groupMsgs": [{
+                        "msgId": "nested_g1",
+                        "uidFrom": "u_peer",
+                        "idTo": "5501",
+                        "dName": "Bạn A",
+                        "msgType": "webchat",
+                        "content": "Tin nhóm lồng 2 lớp data",
+                        "ts": 1_733_900_002_000i64
+                    }],
+                    "pageMsgs": [{
+                        "msgId": "nested_oa1",
+                        "uidFrom": "oa_9901",
+                        "idTo": "u_me",
+                        "dName": "ZaloPay OA",
+                        "msgType": "webchat",
+                        "content": "Thông báo giao dịch OA",
+                        "ts": 1_733_900_003_000i64
+                    }]
+                }
+            }
+        });
+
+        let ingested = eng.ingest_preload_last_msgs(&nested).unwrap();
+        assert_eq!(
+            ingested, 3,
+            "ingest_preload_last_msgs must unwrap nested data.data and ingest msgs, groupMsgs, and pageMsgs"
+        );
+        assert!(eng.storage.get_message_by_id("nested_m1").unwrap().is_some());
+        assert!(eng.storage.get_message_by_id("nested_g1").unwrap().is_some());
+        assert!(eng.storage.get_message_by_id("nested_oa1").unwrap().is_some());
+        let oa_conv = eng
+            .conversations
+            .iter()
+            .find(|c| c.id == "oa_9901")
+            .expect("pageMsgs must create/update OA conversation");
+        assert_eq!(oa_conv.last_message_preview, "Thông báo giao dịch OA");
+        assert_eq!(oa_conv.last_message_time_ms, 1_733_900_003_000);
+    }
+
+    #[test]
+    fn test_group_visibility_persists_and_member_profiles_upgrade_unnamed_group_and_sync_endpoints() {
+        let dir = TempDirGuard::new("vis_unnamed_sync_ep");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_v".into()),
+        )
+        .unwrap();
+
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "7701": {
+                        "name": "",
+                        "memVerList": ["90001_1", "90002_1"],
+                        "totalMember": 2,
+                        "visibility": 2,
+                        "version": 11
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let g = eng.groups.iter().find(|g| g.group_id == "g7701").unwrap();
+        assert_eq!(g.visibility, 2);
+        assert_eq!(g.version, 11);
+        assert!(!crate::is_placeholder_group_name(&g.name));
+        assert_eq!(
+            eng.storage
+                .list_groups()
+                .unwrap()
+                .into_iter()
+                .find(|g| g.group_id == "g7701")
+                .unwrap()
+                .visibility,
+            2
+        );
+
+        let mut ver_map = HashMap::new();
+        ver_map.insert("7701".into(), 11);
+        assert!(
+            eng.compute_stale_group_ver_batches(&ver_map, 50).is_empty(),
+            "unnamed group hydrated with server version must not re-fetch infinitely"
+        );
+
+        eng.ingest_group_members_profiles(
+            "7701",
+            &json!({
+                "data": {
+                    "profiles": {
+                        "90001": { "id": "90001", "dName": "Hùng" },
+                        "90002": { "id": "90002", "dName": "Linh" }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let g_upgraded = eng.groups.iter().find(|g| g.group_id == "g7701").unwrap();
+        assert_eq!(g_upgraded.name, "Hùng, Linh");
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g7701")
+                .unwrap()
+                .title,
+            "Hùng, Linh"
+        );
+
+        let mut fresh_ep = ServiceEndpoints::for_domain("zalo.me");
+        fresh_ep.ws_urls = vec!["wss://refreshed.zalo.me".into()];
+        eng.api.override_endpoints(fresh_ep);
+        eng.sync_endpoints_from_api();
+        assert_eq!(
+            eng.session.as_ref().unwrap().endpoints.ws_urls,
+            vec!["wss://refreshed.zalo.me".to_string()]
         );
     }
 }

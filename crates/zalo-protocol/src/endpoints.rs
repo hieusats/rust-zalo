@@ -267,6 +267,81 @@ impl ServiceEndpoints {
     pub fn url_for(&self, domain: ServiceDomain, path: &str) -> String {
         format!("{}{}", self.base_for(domain), path)
     }
+
+    fn override_keys_for(domain: ServiceDomain) -> &'static [&'static str] {
+        match domain {
+            ServiceDomain::Auth => &["auth"],
+            ServiceDomain::Chat => &["chat"],
+            ServiceDomain::ChatE2ee => &["chat_e2e"],
+            ServiceDomain::Group => &["group"],
+            ServiceDomain::GroupE2ee => &["group_e2e"],
+            ServiceDomain::GroupPoll => &["group_poll"],
+            ServiceDomain::Friend => &["friend"],
+            ServiceDomain::Profile => &["profile"],
+            ServiceDomain::Sticker => &["sticker"],
+            ServiceDomain::File => &["file"],
+            ServiceDomain::UpFile => &["up_file"],
+            ServiceDomain::ZCloudUpFile => &["zcloud_up_file"],
+            ServiceDomain::MediaStore => &["media_store"],
+            ServiceDomain::VoiceCall => &["voice_call", "voicecall"],
+            ServiceDomain::Conversation => &["conversation"],
+            ServiceDomain::GroupBoard => &["group_board"],
+            ServiceDomain::Board => &["boards", "board"],
+            ServiceDomain::FriendBoard => &["friend_board"],
+            ServiceDomain::Label => &["label"],
+            ServiceDomain::Alias => &["alias"],
+            ServiceDomain::LanFriend => &["friendLan"],
+            ServiceDomain::Cloud => &["group_cloud_message"],
+            ServiceDomain::ZCloud => &["zcloud"],
+            ServiceDomain::ZFamily => &["zfamily"],
+            ServiceDomain::Reaction => &["reaction"],
+            ServiceDomain::AiFeatures => &["ai_features"],
+            ServiceDomain::QuickMessage => &["quick_message"],
+            ServiceDomain::AutoReply => &["auto_reply"],
+            ServiceDomain::RecentSearch => &["recent_search"],
+            ServiceDomain::Catalog => &["catalog"],
+            ServiceDomain::SyncAction => &["sync_action"],
+            ServiceDomain::Banner => &["banner"],
+            ServiceDomain::Aext => &["aext"],
+            ServiceDomain::SendToMeMediaStore => &["media_store_send2me"],
+        }
+    }
+
+    pub fn override_urls_for(&self, domain: ServiceDomain) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in Self::override_keys_for(domain) {
+            if let Some(list) = self.overrides.get(*key) {
+                for raw in list {
+                    let clean = raw.trim().trim_end_matches('/');
+                    if !clean.is_empty() && !out.iter().any(|u| u == clean) {
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn hosts_for(&self, domain: ServiceDomain) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.base_for(domain).trim().trim_end_matches('/');
+        if !primary.is_empty() {
+            out.push(primary.to_string());
+        }
+        for base in self.override_urls_for(domain) {
+            if !out.iter().any(|u| u == &base) {
+                out.push(base);
+            }
+        }
+        out
+    }
+
+    pub fn candidate_urls_for(&self, domain: ServiceDomain, path: &str) -> Vec<String> {
+        self.hosts_for(domain)
+            .into_iter()
+            .map(|base| format!("{base}{path}"))
+            .collect()
+    }
 }
 
 pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
@@ -528,7 +603,7 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/mediastore/remove", domain: ServiceDomain::MediaStore, qos_cmd: 11842 },
     EndpointSpec { path: "/api/message/asyncfile/msg", domain: ServiceDomain::Chat, qos_cmd: 11777 },
     EndpointSpec { path: "/api/message/asyncfile/upload", domain: ServiceDomain::Chat, qos_cmd: 11776 },
-    EndpointSpec { path: "/api/message/cancel_pull_mobile_msg", domain: ServiceDomain::Chat, qos_cmd: 12700 },
+    EndpointSpec { path: "/api/message/cancel_pull_mobile_msg", domain: ServiceDomain::File, qos_cmd: 12700 },
     EndpointSpec { path: "/api/message/contact", domain: ServiceDomain::Chat, qos_cmd: 11774 },
     EndpointSpec { path: "/api/message/delete", domain: ServiceDomain::Chat, qos_cmd: 11779 },
     EndpointSpec { path: "/api/message/delete_snapshot_mobile_msg", domain: ServiceDomain::Chat, qos_cmd: 12003 },
@@ -541,7 +616,7 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/message/forward", domain: ServiceDomain::Chat, qos_cmd: 11199 },
     EndpointSpec { path: "/api/message/getStatusMsg", domain: ServiceDomain::Chat, qos_cmd: 12016 },
     EndpointSpec { path: "/api/message/get_backupmsginfo", domain: ServiceDomain::Chat, qos_cmd: 12096 },
-    EndpointSpec { path: "/api/message/get_crossdb", domain: ServiceDomain::Chat, qos_cmd: 12412 },
+    EndpointSpec { path: "/api/message/get_crossdb", domain: ServiceDomain::File, qos_cmd: 12412 },
     EndpointSpec { path: "/api/message/gif", domain: ServiceDomain::Chat, qos_cmd: 11292 },
     EndpointSpec { path: "/api/message/giphy/cates", domain: ServiceDomain::Chat, qos_cmd: 11294 },
     EndpointSpec { path: "/api/message/giphy/dicts", domain: ServiceDomain::Chat, qos_cmd: 11298 },
@@ -559,7 +634,7 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/message/photo_original/send", domain: ServiceDomain::Chat, qos_cmd: 11773 },
     EndpointSpec { path: "/api/message/photo_original/upload", domain: ServiceDomain::Chat, qos_cmd: 11772 },
     EndpointSpec { path: "/api/message/photo_url", domain: ServiceDomain::Chat, qos_cmd: 11775 },
-    EndpointSpec { path: "/api/message/pull_mobile_msg", domain: ServiceDomain::Chat, qos_cmd: 0 },
+    EndpointSpec { path: "/api/message/pull_mobile_msg", domain: ServiceDomain::File, qos_cmd: 0 },
     EndpointSpec { path: "/api/message/quote", domain: ServiceDomain::Chat, qos_cmd: 11771 },
     EndpointSpec { path: "/api/message/react_delivered", domain: ServiceDomain::Reaction, qos_cmd: 12423 },
     EndpointSpec { path: "/api/message/react_seen", domain: ServiceDomain::Reaction, qos_cmd: 12448 },
@@ -651,7 +726,7 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/social/friend/phonebook", domain: ServiceDomain::Profile, qos_cmd: 11862 },
     EndpointSpec { path: "/api/social/friend/phonebook/v2", domain: ServiceDomain::Profile, qos_cmd: 12428 },
     EndpointSpec { path: "/api/social/friend/verify", domain: ServiceDomain::Profile, qos_cmd: 11138 },
-    EndpointSpec { path: "/api/social/group/members", domain: ServiceDomain::Chat, qos_cmd: 12030 },
+    EndpointSpec { path: "/api/social/group/members", domain: ServiceDomain::Profile, qos_cmd: 12030 },
     EndpointSpec { path: "/api/social/oa/block", domain: ServiceDomain::Friend, qos_cmd: 12681 },
     EndpointSpec { path: "/api/social/oa/convertid", domain: ServiceDomain::Friend, qos_cmd: 11863 },
     EndpointSpec { path: "/api/social/oa/unblock", domain: ServiceDomain::Friend, qos_cmd: 12682 },
@@ -680,8 +755,8 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/subtab/seen", domain: ServiceDomain::Chat, qos_cmd: 0 },
     EndpointSpec { path: "/api/suggestconvers/list", domain: ServiceDomain::Conversation, qos_cmd: 11233 },
     EndpointSpec { path: "/api/sync_action/media", domain: ServiceDomain::SyncAction, qos_cmd: 16213 },
-    EndpointSpec { path: "/api/syncmsg/confirm", domain: ServiceDomain::Chat, qos_cmd: 12111 },
-    EndpointSpec { path: "/api/transfer-sync-v2/request-sync", domain: ServiceDomain::Chat, qos_cmd: 12888 },
+    EndpointSpec { path: "/api/syncmsg/confirm", domain: ServiceDomain::Auth, qos_cmd: 12111 },
+    EndpointSpec { path: "/api/transfer-sync-v2/request-sync", domain: ServiceDomain::File, qos_cmd: 12888 },
     EndpointSpec { path: "/api/transfer/card", domain: ServiceDomain::Chat, qos_cmd: 15220 },
     EndpointSpec { path: "/api/transfer/conf", domain: ServiceDomain::Chat, qos_cmd: 15309 },
     EndpointSpec { path: "/api/transfer/create", domain: ServiceDomain::Chat, qos_cmd: 15306 },
@@ -836,5 +911,84 @@ mod tests {
         let ep: ServiceEndpoints = serde_json::from_value(old_json).unwrap();
         assert_eq!(ep.base_for(ServiceDomain::ChatE2ee), "https://chat-wpa.zalo.me");
         assert_eq!(ep.base_for(ServiceDomain::GroupE2ee), "https://group-wpa.zalo.me");
+    }
+
+    #[test]
+    fn test_repro_sync_and_group_member_endpoint_domains() {
+        assert_eq!(
+            lookup_endpoint("/api/message/cancel_pull_mobile_msg").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/message/get_crossdb").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/message/pull_mobile_msg").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/transfer-sync-v2/request-sync").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/syncmsg/confirm").unwrap().domain,
+            ServiceDomain::Auth
+        );
+        assert_eq!(
+            lookup_endpoint("/api/social/group/members").unwrap().domain,
+            ServiceDomain::Profile
+        );
+    }
+
+    #[test]
+    fn test_override_urls_and_candidate_urls_for_failover() {
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.apply_server_map(
+            &serde_json::json!({
+                "chat": [
+                    "https://tt-chat1.zalo.me/",
+                    "https://tt-chat2.zalo.me",
+                    "https://tt-chat1.zalo.me",
+                    "https://tt-chat3.zalo.me/"
+                ],
+                "group": [
+                    "https://tt-group1.zalo.me",
+                    "https://tt-group2.zalo.me"
+                ]
+            }),
+            None,
+        );
+        assert_eq!(
+            ep.override_urls_for(ServiceDomain::Chat),
+            vec![
+                "https://tt-chat1.zalo.me",
+                "https://tt-chat2.zalo.me",
+                "https://tt-chat3.zalo.me",
+            ]
+        );
+        assert_eq!(
+            ep.hosts_for(ServiceDomain::Chat),
+            vec![
+                "https://tt-chat1.zalo.me",
+                "https://tt-chat2.zalo.me",
+                "https://tt-chat3.zalo.me",
+            ]
+        );
+        assert_eq!(
+            ep.candidate_urls_for(ServiceDomain::Chat, "/api/message/sms"),
+            vec![
+                "https://tt-chat1.zalo.me/api/message/sms",
+                "https://tt-chat2.zalo.me/api/message/sms",
+                "https://tt-chat3.zalo.me/api/message/sms",
+            ]
+        );
+        assert_eq!(
+            ep.candidate_urls_for(ServiceDomain::Group, "/api/group/sendmsg"),
+            vec![
+                "https://tt-group1.zalo.me/api/group/sendmsg",
+                "https://tt-group2.zalo.me/api/group/sendmsg",
+            ]
+        );
     }
 }

@@ -178,20 +178,8 @@ pub fn zalo_avatar_with_bitmap(
         avatar_color_for(seed)
     };
     ui.stack().size(diameter, diameter).children(|ui| {
-        if let Some(bmp) = avatar_bmp {
-            if !is_cloud {
-                ui.row()
-                    .size(diameter, diameter)
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(bg)
-                    .center()
-                    .children(|ui| {
-                        ui.image(bmp).size(diameter, diameter);
-                    });
-            } else {
-                render_initials_avatar(ui, title, diameter, bg, true);
-            }
+        if let Some(bmp) = avatar_bmp.filter(|_| !is_cloud) {
+            ui.image(bmp).size(diameter, diameter);
         } else {
             render_initials_avatar(ui, title, diameter, bg, is_cloud);
         }
@@ -326,5 +314,207 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+pub(crate) fn prepare_circular_avatar_rgba(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    side: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if src_w == 0 || src_h == 0 || side == 0 {
+        return None;
+    }
+    let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if src_rgba.len() != expected {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(src_w, src_h, src_rgba.to_vec())?;
+    let crop_side = src_w.min(src_h);
+    let crop_x = (src_w - crop_side) / 2;
+    let crop_y = (src_h - crop_side) / 2;
+    let cropped = image::imageops::crop_imm(&img, crop_x, crop_y, crop_side, crop_side).to_image();
+    let mut scaled = if crop_side == side {
+        cropped
+    } else {
+        image::imageops::resize(&cropped, side, side, image::imageops::FilterType::Triangle)
+    };
+
+    let center = side as f32 * 0.5;
+    let radius = center;
+    for y in 0..side {
+        let dy = y as f32 + 0.5 - center;
+        for x in 0..side {
+            let dx = x as f32 + 0.5 - center;
+            let dist = dx.hypot(dy);
+            let coverage = (radius - dist).clamp(0.0, 1.0);
+            let px = scaled.get_pixel_mut(x, y);
+            let alpha = ((px[3] as f32) * coverage).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                px.0 = [0, 0, 0, 0];
+            } else {
+                px[3] = alpha;
+            }
+        }
+    }
+    Some((scaled.into_raw(), side, side))
+}
+
+pub(crate) fn compose_group_avatar_rgba(
+    tiles: &[(&[u8], u32, u32)],
+    side: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if tiles.is_empty() || side == 0 {
+        return None;
+    }
+    let count = tiles.len().min(4);
+    if count == 1 {
+        let (raw, tw, th) = tiles[0];
+        return prepare_circular_avatar_rgba(raw, tw, th, side);
+    }
+
+    let (tile_side, positions): (u32, Vec<(u32, u32)>) = match count {
+        2 => {
+            let ts = (side * 56 / 100).max(2).min(side);
+            let pad = (side / 48).max(1);
+            let far = side.saturating_sub(ts + pad);
+            (ts, vec![(pad, pad), (far, far)])
+        }
+        3 => {
+            let ts = (side * 48 / 100).max(2).min(side);
+            let pad = (side / 48).max(1);
+            let top_x = (side.saturating_sub(ts)) / 2;
+            let bot_y = side.saturating_sub(ts + pad);
+            let right_x = side.saturating_sub(ts + pad);
+            (ts, vec![(top_x, pad), (pad, bot_y), (right_x, bot_y)])
+        }
+        _ => {
+            let gap = (side / 48).max(1);
+            let ts = (side.saturating_sub(gap * 3) / 2).max(2);
+            let second = gap * 2 + ts;
+            (
+                ts,
+                vec![(gap, gap), (second, gap), (gap, second), (second, second)],
+            )
+        }
+    };
+
+    let total_bytes = (side as usize).checked_mul(side as usize)?.checked_mul(4)?;
+    let mut canvas = vec![0u8; total_bytes];
+
+    for (&(raw, tw, th), &(ox, oy)) in tiles.iter().take(count).zip(positions.iter()) {
+        let (tile_rgba, _, _) = prepare_circular_avatar_rgba(raw, tw, th, tile_side)?;
+        for ty in 0..tile_side {
+            let dy = oy + ty;
+            if dy >= side {
+                continue;
+            }
+            for tx in 0..tile_side {
+                let dx = ox + tx;
+                if dx >= side {
+                    continue;
+                }
+                let si = ((ty * tile_side + tx) * 4) as usize;
+                let sa = tile_rgba[si + 3] as f32 / 255.0;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let di = ((dy * side + dx) * 4) as usize;
+                let da = canvas[di + 3] as f32 / 255.0;
+                let out_a = sa + da * (1.0 - sa);
+                if out_a > 0.0 {
+                    for ch in 0..3 {
+                        let sc = tile_rgba[si + ch] as f32;
+                        let dc = canvas[di + ch] as f32;
+                        let blended = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+                        canvas[di + ch] = blended.round().clamp(0.0, 255.0) as u8;
+                    }
+                    canvas[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    Some((canvas, side, side))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_repro_prepare_circular_avatar_rgba_crops_scales_and_masks_corners() {
+        let (w, h) = (200u32, 100u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if (50..150).contains(&x) {
+                    rgba[idx..idx + 4].copy_from_slice(&[0, 255, 0, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+
+        let (out, ow, oh) =
+            prepare_circular_avatar_rgba(&rgba, w, h, 96).expect("valid avatar rgba");
+        assert_eq!((ow, oh), (96, 96));
+        assert_eq!(out.len(), (96 * 96 * 4) as usize);
+
+        for (cx, cy) in [(0u32, 0u32), (95, 0), (0, 95), (95, 95)] {
+            let idx = ((cy * ow + cx) * 4) as usize;
+            assert_eq!(out[idx + 3], 0, "corner ({cx},{cy}) must be transparent");
+        }
+
+        let mid = ((48 * ow + 48) * 4) as usize;
+        assert!(out[mid] < 20 && out[mid + 1] > 200 && out[mid + 3] == 255);
+
+        assert!(prepare_circular_avatar_rgba(&[], 0, 0, 96).is_none());
+        assert!(prepare_circular_avatar_rgba(&rgba[..12], w, h, 96).is_none());
+    }
+
+    #[test]
+    fn test_repro_compose_group_avatar_rgba_renders_2x2_circular_grid() {
+        let make_tile = |rgb: [u8; 3]| -> Vec<u8> {
+            let mut raw = vec![0u8; (96 * 96 * 4) as usize];
+            for px in raw.chunks_exact_mut(4) {
+                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            prepare_circular_avatar_rgba(&raw, 96, 96, 96).unwrap().0
+        };
+
+        let t0 = make_tile([240, 20, 20]);
+        let t1 = make_tile([20, 240, 20]);
+        let t2 = make_tile([20, 20, 240]);
+        let t3 = make_tile([240, 240, 20]);
+        let tiles = [
+            (t0.as_slice(), 96u32, 96u32),
+            (t1.as_slice(), 96, 96),
+            (t2.as_slice(), 96, 96),
+            (t3.as_slice(), 96, 96),
+        ];
+
+        let (out, ow, oh) =
+            compose_group_avatar_rgba(&tiles, 96).expect("2x2 composite group avatar");
+        assert_eq!((ow, oh), (96, 96));
+        assert_eq!(out[3], 0, "top-left outer corner must stay transparent");
+        let br_corner = ((95 * 96 + 95) * 4) as usize;
+        assert_eq!(out[br_corner + 3], 0, "bottom-right outer corner must stay transparent");
+
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 96 + x) * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        assert!(px_at(24, 24)[0] > 180 && px_at(24, 24)[3] == 255);
+        assert!(px_at(72, 24)[1] > 180 && px_at(72, 24)[3] == 255);
+        assert!(px_at(24, 72)[2] > 180 && px_at(24, 72)[3] == 255);
+        assert!(px_at(72, 72)[0] > 180 && px_at(72, 72)[1] > 180 && px_at(72, 72)[3] == 255);
+
+        assert!(compose_group_avatar_rgba(&[], 96).is_none());
+        assert!(compose_group_avatar_rgba(&tiles[..1], 96).is_some());
+        assert!(compose_group_avatar_rgba(&tiles[..2], 96).is_some());
+        assert!(compose_group_avatar_rgba(&tiles[..3], 96).is_some());
     }
 }

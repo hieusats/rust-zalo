@@ -6,14 +6,17 @@
 //! - Floating Active VoIP/Video Call Overlay (Outgoing, Incoming Ringing Accept/Decline, Active, Hold)
 
 use chrono::{Local, TimeZone, Utc};
-use cpui::{Appearance, IconName, Place, Side, Ui};
+use cpui::{Appearance, Bitmap, IconName, Place, Side, Ui};
 use std::collections::HashSet;
 
 use zalo_core::{BenchmarkReport, E2eeConvState, ZaloEngine};
 use zalo_protocol::constants::settings_tab;
 use zalo_protocol::models::*;
 
-use crate::theme::{bi, color_from_rgb, format_full_time, truncate_str, zalo_avatar, ZaloColors};
+use crate::theme::{
+    bi, color_from_rgb, format_full_time, truncate_str, zalo_avatar, zalo_avatar_with_bitmap,
+    ZaloColors,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HiddenPinMode {
@@ -27,6 +30,13 @@ pub struct FoundUserCandidate {
     pub user_id: String,
     pub display_name: String,
     pub phone: String,
+    pub avatar_url: String,
+}
+
+#[derive(Default)]
+pub struct ModalAvatars {
+    pub profile: Option<Bitmap>,
+    pub add_friend: Option<Bitmap>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +45,19 @@ pub enum CardLocTab {
     Location,
 }
 
-/// Deferred actions emitted by modals so `ZaloCpuiApp` can dispatch live API calls and
-/// off-thread tasks cleanly without blocking the UI thread.
+pub struct SyncUiStatus<'a> {
+    pub in_progress: bool,
+    pub last_sync_time_ms: Option<i64>,
+    pub summary: &'a str,
+    pub is_live: bool,
+}
+
 pub enum ModalAction {
     RunBenchmark,
     RefreshAvDevices,
     SyncSettingsLive,
+    SyncMessagesNow,
+    RequestMobileSync,
     JumpToBlockedUsers,
     JumpToQuickMessages,
     CreateGroup {
@@ -316,19 +333,21 @@ impl ModalsState {
         ui: &mut Ui<'_>,
         engine: &mut ZaloEngine,
         colors: &ZaloColors,
+        sync_status: &SyncUiStatus<'_>,
+        avatars: &ModalAvatars,
     ) -> Vec<ModalAction> {
         let mut actions = Vec::new();
-        self.show_settings_sheet(ui, engine, &mut actions);
+        self.show_settings_sheet(ui, engine, sync_status, &mut actions);
         self.show_create_group_dialog(ui, engine, &mut actions);
         self.show_create_poll_dialog(ui, engine, &mut actions);
         self.show_create_todo_dialog(ui, engine, &mut actions);
         self.show_e2ee_dialog(ui, engine, colors);
         self.show_forward_dialog(ui, engine, &mut actions);
-        self.show_profile_account_dialog(ui, engine, colors, &mut actions);
+        self.show_profile_account_dialog(ui, engine, colors, avatars.profile.as_ref(), &mut actions);
         self.show_label_manager_dialog(ui, engine, &mut actions);
         self.show_hidden_pin_dialog(ui, engine, &mut actions);
         self.show_starred_messages_dialog(ui, engine, colors, &mut actions);
-        self.show_add_friend_dialog(ui, engine, colors, &mut actions);
+        self.show_add_friend_dialog(ui, engine, colors, avatars.add_friend.as_ref(), &mut actions);
         self.show_rename_alias_dialog(ui, engine, &mut actions);
         self.show_poll_voters_dialog(ui, engine);
         self.show_card_location_dialog(ui, engine, &mut actions);
@@ -340,6 +359,7 @@ impl ModalsState {
         &mut self,
         ui: &mut Ui<'_>,
         engine: &mut ZaloEngine,
+        sync_status: &SyncUiStatus<'_>,
         actions: &mut Vec<ModalAction>,
     ) {
         let lang = engine.settings.language;
@@ -678,6 +698,95 @@ impl ModalsState {
                             }
                             settings_tab::SYNC => {
                                 ui.heading(engine.i18n.t(lang, "SETTINGS_SYNC"));
+
+                                ui.card().w_fill().p(12).children(|ui| {
+                                    ui.column().w_fill().gap(8).children(|ui| {
+                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                            ui.icon(IconName::Sync).size(18);
+                                            ui.text(bi(lang, "Đồng bộ tin nhắn", "Message Sync"))
+                                                .font_semibold();
+                                            ui.spacer();
+                                            ui.badge(if sync_status.in_progress {
+                                                bi(lang, "Đang đồng bộ...", "Syncing...")
+                                            } else if sync_status.is_live {
+                                                bi(lang, "Sẵn sàng", "Ready")
+                                            } else {
+                                                "Demo"
+                                            });
+                                        });
+
+                                        let status_line = if sync_status.in_progress {
+                                            bi(
+                                                lang,
+                                                "Đang tải danh sách nhóm, tin nhắn gần nhất và Cloud...",
+                                                "Syncing groups, recent messages, and Cloud...",
+                                            )
+                                            .to_string()
+                                        } else if let Some(ts) = sync_status.last_sync_time_ms {
+                                            let when = format_full_time(ts);
+                                            if sync_status.summary.is_empty() {
+                                                format!(
+                                                    "{}: {when}",
+                                                    bi(lang, "Lần đồng bộ gần nhất", "Last synced")
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}: {when} ({})",
+                                                    bi(lang, "Lần đồng bộ gần nhất", "Last synced"),
+                                                    sync_status.summary
+                                                )
+                                            }
+                                        } else {
+                                            bi(
+                                                lang,
+                                                "Chưa thực hiện đồng bộ thủ công trong phiên này.",
+                                                "No manual sync run yet in this session.",
+                                            )
+                                            .to_string()
+                                        };
+                                        ui.text(status_line).text_sm().muted();
+
+                                        ui.text(format_args!(
+                                            "{}: {}  •  {}: {}",
+                                            bi(lang, "Hội thoại", "Conversations"),
+                                            engine.conversations.len(),
+                                            bi(lang, "Tin nhắn cục bộ", "Local messages"),
+                                            engine.perf.cached_messages
+                                        ))
+                                        .text_sm()
+                                        .muted();
+
+                                        ui.row().gap(8).flex_wrap().children(|ui| {
+                                            if ui
+                                                .button(bi(
+                                                    lang,
+                                                    "Đồng bộ tin nhắn ngay",
+                                                    "Sync Messages Now",
+                                                ))
+                                                .icon(IconName::Sync)
+                                                .primary()
+                                                .disabled(sync_status.in_progress)
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::SyncMessagesNow);
+                                            }
+                                            if ui
+                                                .button(bi(
+                                                    lang,
+                                                    "Đồng bộ từ điện thoại",
+                                                    "Sync from Phone",
+                                                ))
+                                                .icon(IconName::Phone)
+                                                .outline()
+                                                .disabled(sync_status.in_progress)
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::RequestMobileSync);
+                                            }
+                                        });
+                                    });
+                                });
+
                                 ui.text(format_args!("SQLite: {}", engine.storage.db_path().display()))
                                     .text_sm()
                                     .mono();
@@ -1559,6 +1668,7 @@ impl ModalsState {
         ui: &mut Ui<'_>,
         engine: &ZaloEngine,
         colors: &ZaloColors,
+        profile_avatar: Option<&Bitmap>,
         actions: &mut Vec<ModalAction>,
     ) {
         let lang = engine.settings.language;
@@ -1577,7 +1687,16 @@ impl ModalsState {
             .children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
                     ui.row().w_fill().gap(12).items_center().children(|ui| {
-                        zalo_avatar(ui, &my_uid, &my_name, 52.0, true, false, colors);
+                        zalo_avatar_with_bitmap(
+                            ui,
+                            &my_uid,
+                            &my_name,
+                            52.0,
+                            true,
+                            false,
+                            profile_avatar,
+                            colors,
+                        );
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.text(&my_name).font_bold().text_size(16.0);
                             ui.text(format_args!("UID: {my_uid} • {my_domain}"))
@@ -1951,6 +2070,7 @@ impl ModalsState {
         ui: &mut Ui<'_>,
         engine: &ZaloEngine,
         colors: &ZaloColors,
+        candidate_avatar: Option<&Bitmap>,
         actions: &mut Vec<ModalAction>,
     ) {
         let lang = engine.settings.language;
@@ -2004,13 +2124,14 @@ impl ModalsState {
                     if let Some(cand) = self.add_friend_result.clone() {
                         ui.card().w_fill().p(10).gap(8).children(|ui| {
                             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                                zalo_avatar(
+                                zalo_avatar_with_bitmap(
                                     ui,
                                     &cand.user_id,
                                     &cand.display_name,
                                     40.0,
                                     false,
                                     false,
+                                    candidate_avatar,
                                     colors,
                                 );
                                 ui.column().w_fill().gap(2).children(|ui| {

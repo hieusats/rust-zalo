@@ -1528,8 +1528,9 @@ impl ZaloEngine {
             };
             self.storage.upsert_conversation(&conv)?;
             self.conversations.push(conv);
-            self.sort_conversations();
         }
+        self.sort_contacts_and_groups();
+        self.sort_conversations();
         self.refresh_perf_metrics();
         Ok(friend)
     }
@@ -1554,6 +1555,7 @@ impl ZaloEngine {
             f.is_blocked = next_blocked;
         }
         self.blocked_friends = self.storage.list_blocked_friends()?;
+        self.sort_contacts_and_groups();
         Ok(next_blocked)
     }
 
@@ -1577,6 +1579,8 @@ impl ZaloEngine {
             c.title = new_title;
             let _ = self.storage.upsert_conversation(c);
         }
+        self.sort_contacts_and_groups();
+        self.sort_conversations();
         Ok(())
     }
 
@@ -1635,6 +1639,7 @@ impl ZaloEngine {
             invite_link: Some(format!("https://zalo.me/g/{now}")),
             is_e2ee,
             version: 1,
+            visibility: 0,
         };
         self.storage.upsert_group(&g)?;
         self.groups.push(g);
@@ -1661,7 +1666,9 @@ impl ZaloEngine {
             auto_delete_ttl_secs: 0,
         };
         self.storage.upsert_conversation(&conv)?;
-        self.conversations.insert(0, conv);
+        self.conversations.push(conv);
+        self.sort_contacts_and_groups();
+        self.sort_conversations();
         if is_e2ee {
             let _ = self.create_group_session(&gid);
         }
@@ -1746,6 +1753,8 @@ impl ZaloEngine {
             c.title = clean.to_string();
             self.storage.upsert_conversation(c)?;
         }
+        self.sort_contacts_and_groups();
+        self.sort_conversations();
         Ok(())
     }
 

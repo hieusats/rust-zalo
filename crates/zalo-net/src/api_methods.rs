@@ -260,8 +260,13 @@ impl ZaloApiClient {
         {
             payload["isOA"] = json!(1);
         }
-        self.call_encrypted_get(ServiceDomain::Cloud, "/api/cm/getrecentv2", &payload)
-            .await
+        self.call_encrypted_get_with_extra_query(
+            ServiceDomain::Cloud,
+            "/api/cm/getrecentv2",
+            &payload,
+            &[("nretry", "0")],
+        )
+        .await
     }
 
     pub async fn get_cloud_old(
@@ -276,6 +281,7 @@ impl ZaloApiClient {
             "count": count,
             "src": -1,
             "imei": self.imei(),
+            "msgIds": [],
         });
         if !conv_id.starts_with(limits::GROUPID_PREFIX)
             && (self.send2me_id().as_deref() == Some(conv_id)
@@ -283,8 +289,73 @@ impl ZaloApiClient {
         {
             payload["isOA"] = json!(1);
         }
-        self.call_encrypted_get(ServiceDomain::Cloud, "/api/cm/getoldv2", &payload)
-            .await
+        self.call_encrypted_get_with_extra_query(
+            ServiceDomain::Cloud,
+            "/api/cm/getoldv2",
+            &payload,
+            &[("nretry", "0")],
+        )
+        .await
+    }
+
+    pub async fn get_cloud_mget(&self, group_ids: &[String]) -> Result<Value> {
+        let group_ids_csv = group_ids
+            .iter()
+            .map(|g| g.trim_start_matches(limits::GROUPID_PREFIX))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let payload = json!({
+            "groupIds": group_ids_csv,
+        });
+        self.call_encrypted_get_with_extra_query_and_headers(
+            ServiceDomain::Cloud,
+            "/api/cm/mget",
+            &payload,
+            &[("nretry", "0")],
+            &[("nretry", "0")],
+        )
+        .await
+    }
+
+    pub async fn get_group_members_profiles(&self, mem_ver_list: &[String]) -> Result<Value> {
+        self.call_encrypted_post(
+            ServiceDomain::Profile,
+            "/api/social/group/members",
+            &json!({
+                "friend_pversion_map": mem_ver_list,
+            }),
+        )
+        .await
+    }
+
+    pub async fn request_transfer_sync(&self) -> Result<Value> {
+        let req_id = chrono::Utc::now().timestamp_millis();
+        self.request_transfer_sync_with_data(req_id, "").await
+    }
+
+    pub async fn request_transfer_sync_with_data(&self, req_id: i64, data: &str) -> Result<Value> {
+        self.call_encrypted_get(
+            ServiceDomain::File,
+            "/api/transfer-sync-v2/request-sync",
+            &json!({
+                "reqId": req_id,
+                "data": data,
+            }),
+        )
+        .await
+    }
+
+    pub async fn confirm_sync_msg(&self, sync_id: &str) -> Result<Value> {
+        self.call_encrypted_post(
+            ServiceDomain::Auth,
+            "/api/syncmsg/confirm",
+            &json!({
+                "syncId": sync_id,
+                "imei": self.imei(),
+            }),
+        )
+        .await
     }
 
     /// `POST /api/message/delete` (1:1) or `/api/group/deletemsg` (group).
@@ -410,7 +481,6 @@ impl ZaloApiClient {
         }
     }
 
-    /// `POST /api/group/mention` (`ServiceDomain::Group`).
     pub async fn send_mention(
         &self,
         group_id: &str,
@@ -418,12 +488,24 @@ impl ZaloApiClient {
         mentions: Value,
         client_id: i64,
     ) -> Result<Value> {
+        self.send_mention_with_visibility(group_id, message, mentions, client_id, 0)
+            .await
+    }
+
+    pub async fn send_mention_with_visibility(
+        &self,
+        group_id: &str,
+        message: &str,
+        mentions: Value,
+        client_id: i64,
+        visibility: i32,
+    ) -> Result<Value> {
         let mention_info = if mentions.is_string() {
             mentions
         } else {
             Value::String(serde_json::to_string(&mentions)?)
         };
-        self.call_encrypted_post(
+        self.call_encrypted_post_with_extra_query(
             ServiceDomain::Group,
             "/api/group/mention",
             &json!({
@@ -431,10 +513,12 @@ impl ZaloApiClient {
                 "message": message,
                 "mentionInfo": mention_info,
                 "clientId": client_id,
-                "visibility": 0,
+                "visibility": visibility,
+                "language": "vi",
                 "ttl": 0,
                 "imei": self.imei(),
             }),
+            &[("nretry", "0")],
         )
         .await
     }
@@ -453,7 +537,6 @@ impl ZaloApiClient {
         .await
     }
 
-    /// `POST /api/message/link` (1:1) or `/api/group/sendlink` (group).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_link(
         &self,
@@ -465,6 +548,33 @@ impl ZaloApiClient {
         desc: &str,
         thumb: &str,
         client_id: i64,
+    ) -> Result<Value> {
+        self.send_link_with_visibility(
+            conv_id,
+            is_group,
+            msg,
+            href,
+            title,
+            desc,
+            thumb,
+            client_id,
+            0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_link_with_visibility(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        msg: &str,
+        href: &str,
+        title: &str,
+        desc: &str,
+        thumb: &str,
+        client_id: i64,
+        visibility: i32,
     ) -> Result<Value> {
         let mut body = json!({
             "msg": msg,
@@ -482,13 +592,97 @@ impl ZaloApiClient {
         });
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
-            body["visibility"] = json!(0);
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/sendlink", &body)
-                .await
+            body["visibility"] = json!(visibility);
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Group,
+                "/api/group/sendlink",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         } else {
-            body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/link", &body)
-                .await
+            body["toId"] = json!(conv_id);
+            body["mentionInfo"] = json!("");
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Chat,
+                "/api/message/link",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_gif(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        href: &str,
+        thumb: &str,
+        width: u32,
+        height: u32,
+        msg: &str,
+        client_id: i64,
+    ) -> Result<Value> {
+        self.send_gif_with_visibility(
+            conv_id,
+            is_group,
+            href,
+            thumb,
+            width,
+            height,
+            msg,
+            client_id,
+            0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_gif_with_visibility(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        href: &str,
+        thumb: &str,
+        width: u32,
+        height: u32,
+        msg: &str,
+        client_id: i64,
+        visibility: i32,
+    ) -> Result<Value> {
+        let mut payload = json!({
+            "thumb": thumb,
+            "width": width,
+            "height": height,
+            "msg": msg,
+            "type": 0,
+            "href": href,
+            "contentId": 0,
+            "src": 0,
+            "clientId": client_id.to_string(),
+            "ttl": 0,
+        });
+        if is_group {
+            payload["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
+            payload["visibility"] = json!(visibility);
+            self.call_encrypted_post_query(
+                ServiceDomain::File,
+                "/api/group/gif",
+                &payload,
+                &[("nretry", "0")],
+            )
+            .await
+        } else {
+            payload["toid"] = json!(conv_id);
+            self.call_encrypted_post_query(
+                ServiceDomain::File,
+                "/api/message/gif",
+                &payload,
+                &[("nretry", "0")],
+            )
+            .await
         }
     }
 
@@ -540,9 +734,7 @@ impl ZaloApiClient {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
         let form = reqwest::multipart::Form::new().part("chunkContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -568,7 +760,6 @@ impl ZaloApiClient {
                     "height": height,
                     "grid": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
                     "visibility": 0,
-                    "imei": self.imei(),
                     "ttl": 0,
                 }),
             )
@@ -582,7 +773,6 @@ impl ZaloApiClient {
                     "width": width,
                     "height": height,
                     "toid": conv_id,
-                    "imei": self.imei(),
                     "ttl": 0,
                 }),
             )
@@ -590,16 +780,27 @@ impl ZaloApiClient {
         let enc_params = self.encode_sek(&payload)?;
         let base = self.state.read().endpoints.url_for(ServiceDomain::File, path);
         let url = format!(
-            "{base}?{}&params={}&type={ftype}",
+            "{base}?{}&params={}&type={ftype}&nretry=0",
             self.common_query(),
             urlencoding::encode(&enc_params)
         );
-        let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
+        let mime = match Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => "image/jpeg",
+        };
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(file_name.to_string())
+            .mime_str(mime)?;
         let form = reqwest::multipart::Form::new().part("fileContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub async fn send_photo(
@@ -644,11 +845,8 @@ impl ZaloApiClient {
                 "/api/group/sendmp3",
                 11,
                 json!({
-                    "clientId": client_id,
                     "grid": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
-                    "visibility": 0,
-                    "imei": self.imei(),
-                    "ttl": 0,
+                    "clientId": client_id.to_string(),
                 }),
             )
         } else {
@@ -656,26 +854,22 @@ impl ZaloApiClient {
                 "/api/message/voicemp3",
                 2,
                 json!({
-                    "clientId": client_id,
                     "toid": conv_id,
-                    "imei": self.imei(),
-                    "ttl": 0,
+                    "clientId": client_id.to_string(),
                 }),
             )
         };
         let enc_params = self.encode_sek(&payload)?;
         let base = self.state.read().endpoints.url_for(ServiceDomain::File, path);
         let url = format!(
-            "{base}?{}&params={}&type={ftype}",
+            "{base}?{}&params={}&type={ftype}&nretry=0",
             self.common_query(),
             urlencoding::encode(&enc_params)
         );
         let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
         let form = reqwest::multipart::Form::new().part("fileContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     /// `POST /api/message/voice/upload` (1:1) or `/api/group/voice/upload` (group).
@@ -726,9 +920,7 @@ impl ZaloApiClient {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
         let form = reqwest::multipart::Form::new().part("chunkContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     /// Chunked async file upload (`POST /api/message/asyncfile/upload` or `/api/group/asyncfile/upload`)
@@ -784,9 +976,7 @@ impl ZaloApiClient {
         let part = reqwest::multipart::Part::bytes(chunk_bytes).file_name(file_name.to_string());
         let form = reqwest::multipart::Form::new().part("chunkContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     /// Commit an async uploaded file message (`POST /api/message/asyncfile/msg` or `/api/group/asyncfile/msg`).
@@ -1784,44 +1974,101 @@ impl ZaloApiClient {
             .await
     }
 
-    /// `POST /api/e2ee/pc/message/sms` (`ServiceDomain::ChatE2ee`).
-    /// Sends per-device Signal Protocol ciphertexts in Zalo's exact `listParams` envelope.
     pub async fn send_e2ee_message_1_1(
         &self,
         thread_id: &str,
         per_device_entries: &[Value],
         client_id: i64,
     ) -> Result<Value> {
-        self.call_encrypted_post(
+        let primary = per_device_entries.first();
+        let to_id = primary
+            .and_then(|e| e.get("toId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(thread_id);
+        let message = primary
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let platform = primary
+            .and_then(|e| e.get("platform"))
+            .and_then(Value::as_i64)
+            .unwrap_or(1) as i32;
+        let ttl = primary
+            .and_then(|e| e.get("ttl"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let multi_ext = if per_device_entries.len() > 1 {
+            Some(json!({ "devices": per_device_entries }))
+        } else {
+            None
+        };
+        let e2ee_ext = primary
+            .and_then(|e| e.get("e2eeExt"))
+            .or(multi_ext.as_ref());
+        self.send_e2ee_message_1_1_v2(to_id, message, platform, client_id, ttl, e2ee_ext)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_e2ee_message_1_1_v2(
+        &self,
+        to_id: &str,
+        message: &str,
+        platform: i32,
+        client_id: i64,
+        ttl: i64,
+        e2ee_ext: Option<&Value>,
+    ) -> Result<Value> {
+        let e2ee_ext_val = match e2ee_ext {
+            Some(Value::String(s)) => Value::String(s.clone()),
+            Some(v) if !v.is_null() => Value::String(serde_json::to_string(v)?),
+            _ => Value::String(String::new()),
+        };
+        self.call_encrypted_post_with_extra_query(
             ServiceDomain::ChatE2ee,
             "/api/e2ee/pc/message/sms",
             &json!({
-                "listParams": serde_json::to_string(per_device_entries)?,
-                "destType": 3,
-                "threadId": thread_id,
+                "toId": to_id,
+                "message": message,
+                "platform": platform,
                 "clientId": client_id,
+                "imei": self.imei(),
+                "ttl": ttl,
+                "e2eeExt": e2ee_ext_val,
             }),
+            &[("nretry", "0")],
         )
         .await
     }
 
-    /// `POST /api/e2ee/pc/group/sms` (`ServiceDomain::GroupE2ee`).
-    /// Sends a Base64-encoded `0x04` Sender Key group ciphertext.
     pub async fn send_e2ee_message_group(
         &self,
         group_id: &str,
         b64_ciphertext: &str,
         client_id: i64,
     ) -> Result<Value> {
-        self.call_encrypted_post(
+        self.send_e2ee_message_group_with_visibility(group_id, b64_ciphertext, client_id, 0)
+            .await
+    }
+
+    pub async fn send_e2ee_message_group_with_visibility(
+        &self,
+        group_id: &str,
+        b64_ciphertext: &str,
+        client_id: i64,
+        visibility: i32,
+    ) -> Result<Value> {
+        self.call_encrypted_post_with_extra_query(
             ServiceDomain::GroupE2ee,
             "/api/e2ee/pc/group/sms",
             &json!({
                 "grid": group_id.trim_start_matches(limits::GROUPID_PREFIX),
                 "clientId": client_id,
                 "message": b64_ciphertext,
-                "visibility": 0,
+                "visibility": visibility,
             }),
+            &[("nretry", "0")],
         )
         .await
     }
