@@ -1,5 +1,5 @@
 //! Linux-native Rust replacement for Zalo's `mp4thumb` addon.
-//! Uses `ffmpeg` / `ffprobe` for fast hardware-friendly keyframe thumbnail extraction.
+//! Uses `ffmpeg` / `ffprobe` for duration-clamped, aspect-preserving keyframe thumbnail extraction.
 
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -64,22 +64,83 @@ pub fn probe_video(video_path: &Path) -> Result<VideoMeta> {
     })
 }
 
-/// Extract a JPEG/PNG thumbnail from the video at `timestamp_sec` (default 1.0s).
+fn clamp_seek_timestamp(video_path: &Path, requested_secs: f64) -> f64 {
+    let req = requested_secs.max(0.0);
+    match probe_video(video_path) {
+        Ok(meta) if meta.duration_secs > 0.0 => (meta.duration_secs * 0.25).min(req).max(0.0),
+        _ => req,
+    }
+}
+
+fn run_ffmpeg_thumb(
+    video_path: &Path,
+    out_thumb_path: &Path,
+    seek_secs: f64,
+    vf_filter: &str,
+) -> Result<()> {
+    let _ = std::fs::remove_file(out_thumb_path);
+
+    let ts = format!("{seek_secs:.3}");
+    let first = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-ss", &ts, "-i"])
+        .arg(video_path)
+        .args(["-frames:v", "1", "-vf", vf_filter])
+        .arg(out_thumb_path)
+        .output()
+        .context("invoke ffmpeg for thumbnail")?;
+
+    let first_ok = first.status.success()
+        && std::fs::metadata(out_thumb_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    if first_ok {
+        return Ok(());
+    }
+
+    // Fallback to frame 0 when seeking produced no frame (e.g. very short clips or sparse keyframes).
+    let _ = std::fs::remove_file(out_thumb_path);
+    let fallback = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-ss", "0", "-i"])
+        .arg(video_path)
+        .args(["-frames:v", "1", "-vf", vf_filter])
+        .arg(out_thumb_path)
+        .output()
+        .context("invoke ffmpeg fallback frame 0")?;
+
+    let fallback_ok = fallback.status.success()
+        && std::fs::metadata(out_thumb_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    if !fallback_ok {
+        let stderr = String::from_utf8_lossy(&fallback.stderr);
+        bail!("ffmpeg thumbnail generation failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+/// Extract a JPEG/PNG thumbnail from the video at `timestamp_sec`, safely clamped for `<1s` clips
+/// with automatic fallback to frame 0.
 pub fn extract_video_thumbnail(
     video_path: &Path,
     out_thumb_path: &Path,
     timestamp_sec: f64,
 ) -> Result<()> {
-    let ts = format!("{timestamp_sec:.2}");
-    let status = Command::new("ffmpeg")
-        .args(["-y", "-ss", &ts, "-i"])
-        .arg(video_path)
-        .args(["-vframes", "1", "-vf", "scale=480:-1"])
-        .arg(out_thumb_path)
-        .status()
-        .context("invoke ffmpeg for thumbnail")?;
-    if !status.success() {
-        bail!("ffmpeg thumbnail generation failed");
-    }
-    Ok(())
+    let seek = clamp_seek_timestamp(video_path, timestamp_sec);
+    run_ffmpeg_thumb(video_path, out_thumb_path, seek, "scale=480:-2")
+}
+
+/// Extract a thumbnail preserving aspect ratio within `max_w x max_h` (`force_original_aspect_ratio=decrease`),
+/// safely clamped for short videos with automatic frame-0 fallback.
+pub fn extract_video_thumbnail_bounded(
+    video_path: &Path,
+    out_thumb_path: &Path,
+    max_w: u32,
+    max_h: u32,
+    timestamp_secs: f64,
+) -> Result<()> {
+    let mw = max_w.max(1);
+    let mh = max_h.max(1);
+    let seek = clamp_seek_timestamp(video_path, timestamp_secs);
+    let vf = format!("scale={mw}:{mh}:force_original_aspect_ratio=decrease");
+    run_ffmpeg_thumb(video_path, out_thumb_path, seek, &vf)
 }

@@ -22,3 +22,4 @@ base64.workspace = true
 flate2.workspace = true
 zstd.workspace = true
 parking_lot.workspace = true
+libc.workspace = true
