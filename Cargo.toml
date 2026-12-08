@@ -41,7 +41,7 @@ sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
 curve25519-dalek = { version = "4", features = ["digest"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 libc = "0.2"
 rand = "0.10"
 base64 = "0.23"
