@@ -2188,4 +2188,77 @@ mod tests {
             "expected live wss://ws1-msg.chat.zalo.me to complete 101 WebSocket upgrade, got: {ev:?}"
         );
     }
+
+    #[tokio::test]
+    async fn test_detached_logout_preserves_new_session_and_sends_old_cookie() {
+        use reqwest::cookie::CookieStore;
+        use reqwest::Url;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_http = format!("http://{addr}");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                if let Some((_method, target, headers, _body)) = read_full_http_request(&mut sock).await {
+                    let path = target.split('?').next().unwrap_or("").to_string();
+                    let cookie = headers.get("cookie").cloned().unwrap_or_default();
+                    let _ = seen_tx.send((path, cookie));
+                    let body = r#"{"error_code":0,"error_message":"Logged out"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: zpw_sek=; Path=/; Max-Age=0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-detached-logout".into(), "Linux".into()).unwrap();
+        client.override_endpoints(all_endpoints_to(&base_http));
+        client.set_app_cookie("old_sek");
+
+        let detached = client
+            .prepare_detached_logout()
+            .expect("expected detached logout snapshot for active session");
+
+        client.clear_session();
+        client.set_app_cookie("new_sek");
+
+        let res = client.send_detached_logout(detached).await.unwrap();
+        assert_eq!(res["error_code"].as_i64(), Some(0));
+
+        let (path, sent_cookie) = tokio::time::timeout(Duration::from_secs(2), seen_rx)
+            .await
+            .expect("timed out waiting for detached logout request")
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        assert_eq!(path, "/api/login/logOut");
+        assert!(
+            sent_cookie.contains("zpw_sek=old_sek"),
+            "detached logout must send old cookie, got: {sent_cookie:?}"
+        );
+        assert!(
+            !sent_cookie.contains("new_sek"),
+            "detached logout must not send new session cookie, got: {sent_cookie:?}"
+        );
+        assert!(
+            client.cookie_header_for_ws().contains("zpw_sek=new_sek"),
+            "detached logout must preserve new_sek in cookies_map, got: {:?}",
+            client.cookie_header_for_ws()
+        );
+        let jar_hdr = client
+            .cookie_jar
+            .cookies(&Url::parse("https://wpa.zalo.me/api/login/getLoginInfo").unwrap())
+            .expect("expected new_sek preserved in cookie_jar");
+        assert!(
+            jar_hdr.to_str().unwrap().contains("zpw_sek=new_sek"),
+            "detached logout must preserve new_sek in cookie_jar, got: {jar_hdr:?}"
+        );
+    }
 }

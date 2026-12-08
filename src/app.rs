@@ -229,6 +229,8 @@ pub struct ZaloCpuiApp {
     pub(crate) rt: tokio::runtime::Handle,
     pub(crate) async_tx: mpsc::UnboundedSender<AsyncEvent>,
     async_rx: mpsc::UnboundedReceiver<AsyncEvent>,
+    sync_task: Option<tokio::task::JoinHandle<()>>,
+    ws_relay_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) waker_slot: Arc<Mutex<Option<Waker>>>,
     bootstrapped_net: bool,
     zoom_applied: bool,
@@ -350,6 +352,8 @@ impl ZaloCpuiApp {
             rt,
             async_tx,
             async_rx,
+            sync_task: None,
+            ws_relay_task: None,
             waker_slot: Arc::new(Mutex::new(None)),
             bootstrapped_net: false,
             zoom_applied: false,
@@ -653,19 +657,29 @@ impl ZaloCpuiApp {
         }
     }
 
+    fn abort_live_tasks(&mut self) {
+        if let Some(h) = self.ws_relay_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.sync_task.take() {
+            h.abort();
+        }
+    }
+
     pub(crate) fn start_live_session_sync(&mut self, waker: Waker) {
+        self.abort_live_tasks();
         self.engine.start_realtime_socket(&self.rt);
         if let Some(mut ws_rx) = self.engine.ws_rx.take() {
             let tx_ws = self.async_tx.clone();
             let w_ws = waker.clone();
-            self.rt.spawn(async move {
+            self.ws_relay_task = Some(self.rt.spawn(async move {
                 while let Some(ev) = ws_rx.recv().await {
                     if tx_ws.send(AsyncEvent::RealtimeEventReceived(ev)).is_err() {
                         break;
                     }
                     w_ws.wake();
                 }
-            });
+            }));
         }
 
         let api = self.engine.api.clone();
@@ -673,7 +687,7 @@ impl ZaloCpuiApp {
         let lang = self.engine.settings.language;
         let cloud_id = self.engine.cloud_conversation_id();
 
-        self.rt.spawn(async move {
+        self.sync_task = Some(self.rt.spawn(async move {
             if let Ok(me) = api.get_me().await {
                 let _ = tx.send(AsyncEvent::ProfileMeLoaded(me));
                 waker.wake();
@@ -716,9 +730,15 @@ impl ZaloCpuiApp {
                 api.get_muted_convs(),
                 api.get_archived_convs(),
                 api.get_conv_labels(),
-                api.list_personal_todos("", 0, 50, json!({})),
+                api.list_personal_todos("", 0, 50, json!({ "role": "all" })),
                 api.list_quick_messages(0, lang),
-                api.get_cloud_recent(&cloud_id, "0", 30),
+                async {
+                    if cloud_id == "cloud_of_me" {
+                        Ok(Value::Null)
+                    } else {
+                        api.get_cloud_recent(&cloud_id, "0", 30).await
+                    }
+                },
             );
 
             if let Ok(v) = onl {
@@ -746,10 +766,12 @@ impl ZaloCpuiApp {
                 let _ = tx.send(AsyncEvent::QuickMessagesSynced(v));
             }
             if let Ok(v) = cloud {
-                let _ = tx.send(AsyncEvent::CloudRecentLoaded(v));
+                if !v.is_null() {
+                    let _ = tx.send(AsyncEvent::CloudRecentLoaded(v));
+                }
             }
             waker.wake();
-        });
+        }));
     }
 
     pub(crate) fn request_live_qr(&mut self, waker: Waker) {
@@ -923,13 +945,19 @@ impl ZaloCpuiApp {
     }
 
     pub(crate) fn perform_logout(&mut self, ui: &mut Ui<'_>) {
-        if self.is_live_session() {
+        self.abort_live_tasks();
+        let detached = if self.is_live_session() {
+            self.engine.api.prepare_detached_logout()
+        } else {
+            None
+        };
+        let _ = self.engine.logout();
+        if let Some(req) = detached {
             let api = self.engine.api.clone();
             self.rt.spawn(async move {
-                let _ = api.logout().await;
+                let _ = api.send_detached_logout(req).await;
             });
         }
-        let _ = self.engine.logout();
         self.thumb_cache.clear();
         self.inflight_images.clear();
         self.failed_images.clear();
@@ -1723,24 +1751,28 @@ impl ZaloCpuiApp {
                         });
                     }
                 }
-                ModalAction::SwitchAccount(uid) => match self.engine.switch_account(&uid) {
-                    Ok(()) => {
-                        self.thumb_cache.clear();
-                        self.composer_text = self
-                            .engine
-                            .active_conversation()
-                            .map(|c| c.draft_text.clone())
-                            .unwrap_or_default();
-                        if self.is_live_session() {
-                            let w = ui.waker();
-                            self.start_live_session_sync(w);
+                ModalAction::SwitchAccount(uid) => {
+                    self.qr_poll_generation.fetch_add(1, Ordering::SeqCst);
+                    self.abort_live_tasks();
+                    match self.engine.switch_account(&uid) {
+                        Ok(()) => {
+                            self.thumb_cache.clear();
+                            self.composer_text = self
+                                .engine
+                                .active_conversation()
+                                .map(|c| c.draft_text.clone())
+                                .unwrap_or_default();
+                            if self.is_live_session() {
+                                let w = ui.waker();
+                                self.start_live_session_sync(w);
+                            }
+                            ui.toast(bi(lang, "Đã chuyển đổi tài khoản!", "Switched account!")).success();
                         }
-                        ui.toast(bi(lang, "Đã chuyển đổi tài khoản!", "Switched account!")).success();
+                        Err(e) => {
+                            ui.toast(e.to_string()).danger();
+                        }
                     }
-                    Err(e) => {
-                        ui.toast(e.to_string()).danger();
-                    }
-                },
+                }
                 ModalAction::Logout => {
                     self.perform_logout(ui);
                 }
@@ -2044,6 +2076,7 @@ impl ZaloCpuiApp {
                     self.login_status = format!("{}: {msg}", bi(lang, "Đăng nhập bị từ chối", "Login rejected"));
                 }
                 AsyncEvent::QrConfirmed(Ok(sess)) => {
+                    self.qr_poll_generation.fetch_add(1, Ordering::SeqCst);
                     let s2m = self.engine.api.send2me_id();
                     if let Err(e) = self.engine.activate_live_session(sess, s2m) {
                         warn!("activate_live_session error: {e}");
@@ -2108,17 +2141,26 @@ impl ZaloCpuiApp {
                         .or_else(|| raw["data"].as_array())
                     {
                         for item in arr {
-                            let uid = item["userId"]
+                            let info = item.get("dataInfo").unwrap_or(item);
+                            let recomm_type = item
+                                .get("recommType")
+                                .or_else(|| info.get("recommType"))
+                                .and_then(|v| v.as_i64());
+                            if recomm_type.is_some_and(|t| t != 2) {
+                                continue;
+                            }
+                            let uid = info["userId"]
                                 .as_str()
-                                .or_else(|| item["uid"].as_str())
+                                .or_else(|| info["uid"].as_str())
                                 .unwrap_or_default();
                             if !uid.is_empty() {
-                                let name = item["displayName"]
+                                let name = info["displayName"]
                                     .as_str()
-                                    .or_else(|| item["zaloName"].as_str())
+                                    .or_else(|| info["zaloName"].as_str())
                                     .unwrap_or(uid);
-                                let msg = item["message"]
+                                let msg = info["fReqMessage"]
                                     .as_str()
+                                    .or_else(|| info["message"].as_str())
                                     .unwrap_or("Kết bạn Zalo!");
                                 let _ = self
                                     .engine
@@ -2144,14 +2186,48 @@ impl ZaloCpuiApp {
                     }
                 }
                 AsyncEvent::MutedConvsLoaded(raw) => {
-                    if let Some(arr) = raw["data"]["chatinfos"].as_array() {
-                        for item in arr {
-                            if let Some(cid) = item["id"].as_str() {
-                                if let Some(c) = self.engine.conversations.iter_mut().find(|c| c.id == cid) {
-                                    c.muted = true;
-                                    let _ = self.engine.storage.upsert_conversation(c);
+                    let extract_id = |item: &Value| -> Option<String> {
+                        item.as_str()
+                            .map(str::to_string)
+                            .or_else(|| item.as_i64().map(|n| n.to_string()))
+                            .or_else(|| item.as_u64().map(|n| n.to_string()))
+                            .or_else(|| item["id"].as_str().map(str::to_string))
+                            .or_else(|| item["id"].as_i64().map(|n| n.to_string()))
+                            .or_else(|| item["id"].as_u64().map(|n| n.to_string()))
+                    };
+                    let collect_ids = |val: &Value, is_group: bool, out: &mut Vec<String>| {
+                        let push_id = |id: String, out: &mut Vec<String>| {
+                            if id.is_empty() {
+                                return;
+                            }
+                            if is_group && !id.starts_with(limits::GROUPID_PREFIX) {
+                                out.push(format!("{}{id}", limits::GROUPID_PREFIX));
+                            } else {
+                                out.push(id);
+                            }
+                        };
+                        if let Some(arr) = val.as_array() {
+                            for item in arr {
+                                if let Some(id) = extract_id(item) {
+                                    push_id(id, out);
                                 }
                             }
+                        } else if let Some(obj) = val.as_object() {
+                            for (k, v) in obj {
+                                let id = extract_id(v).unwrap_or_else(|| k.clone());
+                                push_id(id, out);
+                            }
+                        }
+                    };
+                    let mut muted_ids: Vec<String> = Vec::new();
+                    for key in ["chatEntries", "chatinfos"] {
+                        collect_ids(&raw["data"][key], false, &mut muted_ids);
+                    }
+                    collect_ids(&raw["data"]["groupChatEntries"], true, &mut muted_ids);
+                    for cid in muted_ids {
+                        if let Some(c) = self.engine.conversations.iter_mut().find(|c| c.id == cid) {
+                            c.muted = true;
+                            let _ = self.engine.storage.upsert_conversation(c);
                         }
                     }
                 }
@@ -3123,6 +3199,8 @@ impl ZaloCpuiApp {
                             .w_fill()
                             .clicked()
                         {
+                            self.qr_poll_generation.fetch_add(1, Ordering::SeqCst);
+                            self.abort_live_tasks();
                             let _ = self.engine.enter_demo_workspace();
                         }
                     });

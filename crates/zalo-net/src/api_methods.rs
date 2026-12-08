@@ -246,17 +246,22 @@ impl ZaloApiClient {
         global_msg_id: &str,
         count: usize,
     ) -> Result<Value> {
-        self.call_encrypted_get(
-            ServiceDomain::Cloud,
-            "/api/cm/getrecentv2",
-            &json!({
-                "groupId": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
-                "globalMsgId": global_msg_id,
-                "count": count,
-                "src": -1,
-            }),
-        )
-        .await
+        let mut payload = json!({
+            "groupId": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
+            "globalMsgId": global_msg_id,
+            "count": count,
+            "src": -1,
+            "imei": self.imei(),
+            "msgIds": [],
+        });
+        if !conv_id.starts_with(limits::GROUPID_PREFIX)
+            && (self.send2me_id().as_deref() == Some(conv_id)
+                || self.uid().as_deref() == Some(conv_id))
+        {
+            payload["isOA"] = json!(1);
+        }
+        self.call_encrypted_get(ServiceDomain::Cloud, "/api/cm/getrecentv2", &payload)
+            .await
     }
 
     /// `GET /api/cm/getoldv2` (`ServiceDomain::Cloud`).
@@ -534,7 +539,7 @@ impl ZaloApiClient {
         let resp = self.http.post(&url).multipart(form).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     /// `POST /api/message/photo` (1:1) or `/api/group/sendpt` (group).
@@ -617,7 +622,7 @@ impl ZaloApiClient {
         let resp = self.http.post(&url).multipart(form).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     /// Chunked async file upload (`POST /api/message/asyncfile/upload` or `/api/group/asyncfile/upload`)
@@ -675,7 +680,7 @@ impl ZaloApiClient {
         let resp = self.http.post(&url).multipart(form).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     /// Commit an async uploaded file message (`POST /api/message/asyncfile/msg` or `/api/group/asyncfile/msg`).
@@ -1180,17 +1185,17 @@ impl ZaloApiClient {
         .await
     }
 
-    /// `GET /api/archivedchat/list` (`ServiceDomain::Conversation`).
+    /// `GET /api/archivedchat/list` (`ServiceDomain::Label`).
     pub async fn get_archived_convs(&self) -> Result<Value> {
         self.call_encrypted_get(
-            ServiceDomain::Conversation,
+            ServiceDomain::Label,
             "/api/archivedchat/list",
-            &json!({ "imei": self.imei() }),
+            &json!({ "version": 0, "imei": self.imei() }),
         )
         .await
     }
 
-    /// `POST /api/archivedchat/update` (`ServiceDomain::Conversation`).
+    /// `POST /api/archivedchat/update` (`ServiceDomain::Label`).
     pub async fn update_archived_convs(
         &self,
         ids: Value,
@@ -1198,7 +1203,7 @@ impl ZaloApiClient {
         action_type: i32,
     ) -> Result<Value> {
         self.call_encrypted_post(
-            ServiceDomain::Conversation,
+            ServiceDomain::Label,
             "/api/archivedchat/update",
             &json!({
                 "ids": ids,
@@ -1464,6 +1469,10 @@ impl ZaloApiClient {
         limit: u32,
         queries: Value,
     ) -> Result<Value> {
+        let q_str = match &queries {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string(other)?,
+        };
         self.call_encrypted_get(
             ServiceDomain::Board,
             "/api/board/personal/list",
@@ -1471,8 +1480,8 @@ impl ZaloApiClient {
                 "scrollId": scroll_id,
                 "offset": offset,
                 "limit": limit,
-                "queries": queries,
-                "type": 0,
+                "queries": q_str,
+                "type": 1,
             }),
         )
         .await
@@ -1514,12 +1523,16 @@ impl ZaloApiClient {
 
     /// `GET /api/quickmessage/list` (`ServiceDomain::QuickMessage`).
     pub async fn list_quick_messages(&self, version: i64, language: Language) -> Result<Value> {
+        let lang = match language {
+            Language::Vietnamese => 0,
+            Language::English => 1,
+        };
         self.call_encrypted_get(
             ServiceDomain::QuickMessage,
             "/api/quickmessage/list",
             &json!({
                 "version": version,
-                "lang": language.code(),
+                "lang": lang,
                 "imei": self.imei(),
             }),
         )
