@@ -7,7 +7,7 @@ use std::path::Path;
 use zalo_e2ee::E2eeEngine;
 use zalo_protocol::constants::msg_type;
 use zalo_protocol::models::*;
-use zalo_storage::ZaloStorage;
+use zalo_storage::{StoredE2eeIdentity, StoredE2eePreKey, StoredE2eeSignedPreKey, ZaloStorage};
 
 pub struct SeededDemo {
     pub profile: UserProfile,
@@ -42,10 +42,38 @@ pub fn seed_demo_workspace(
         last_seen_ms: now,
     };
 
-    // Establish a REAL Signal Protocol E2EE session with peer "u_minh_anh"
-    let peer_e2ee = E2eeEngine::new("u_minh_anh");
-    let peer_bundle = peer_e2ee.public_bundle(Some(1));
-    let _ = e2ee.establish_session("u_minh_anh", &peer_bundle);
+    let _ = storage.save_e2ee_identity(&StoredE2eeIdentity {
+        user_id: e2ee.local_uid.clone(),
+        identity_id: format!("{}:{}", e2ee.local_uid, zalo_e2ee::DEVICE_PC),
+        registration_id: e2ee.identity.registration_id,
+        public_key: e2ee.identity.dh_identity.public.to_vec(),
+        private_key: e2ee.identity.dh_identity.private.to_vec(),
+    });
+    let _ = storage.save_e2ee_signed_prekey(
+        &e2ee.local_uid,
+        &StoredE2eeSignedPreKey {
+            signed_prekey_id: e2ee.signed_pre_key_id,
+            public_key: e2ee.signed_pre_key.public.to_vec(),
+            private_key: e2ee.signed_pre_key.private.to_vec(),
+            signature: e2ee.signed_pre_key_sig.to_vec(),
+        },
+    );
+    let stored_pks: Vec<StoredE2eePreKey> = e2ee
+        .pre_keys
+        .iter()
+        .map(|(&id, kp)| StoredE2eePreKey {
+            prekey_id: id,
+            public_key: kp.public.to_vec(),
+            private_key: kp.private.to_vec(),
+        })
+        .collect();
+    let _ = storage.save_e2ee_prekeys(&e2ee.local_uid, &stored_pks);
+
+    if !e2ee.sessions.contains_key("u_minh_anh") {
+        let peer_e2ee = E2eeEngine::new("u_minh_anh");
+        let peer_bundle = peer_e2ee.public_bundle(Some(1));
+        let _ = e2ee.establish_session("u_minh_anh", &peer_bundle);
+    }
     if let Some(sess) = e2ee.sessions.get("u_minh_anh") {
         let _ = storage.save_e2ee_session("u_minh_anh", &sess.to_proto_bytes());
     }
@@ -120,9 +148,36 @@ pub fn seed_demo_workspace(
             is_close_friend: false,
             is_blocked: false,
         },
+        Friend {
+            user_id: "oa_zalopay".into(),
+            display_name: "ZaloPay Official".into(),
+            alias: None,
+            phone: "1900545436".into(),
+            avatar_url: String::new(),
+            status_text: "Tài khoản chính thức ZaloPay".into(),
+            is_online: true,
+            last_online_ms: now,
+            is_close_friend: false,
+            is_blocked: false,
+        },
+        Friend {
+            user_id: "oa_zalocloud".into(),
+            display_name: "Zalo Cloud Official".into(),
+            alias: None,
+            phone: String::new(),
+            avatar_url: String::new(),
+            status_text: "Đồng bộ & lưu trữ đám mây Zalo".into(),
+            is_online: true,
+            last_online_ms: now,
+            is_close_friend: false,
+            is_blocked: false,
+        },
     ];
     for f in &friends {
         let _ = storage.upsert_friend(f);
+        if f.user_id.starts_with("oa_") {
+            let _ = storage.set_friend_is_oa(&f.user_id, true);
+        }
     }
 
     let friend_requests = vec![FriendRequest {
@@ -133,6 +188,9 @@ pub fn seed_demo_workspace(
         created_ms: now - 3_600_000,
         is_incoming: true,
     }];
+    for req in &friend_requests {
+        let _ = storage.upsert_friend_request(req);
+    }
 
     let groups = vec![
         Group {
@@ -304,6 +362,14 @@ pub fn seed_demo_workspace(
     ];
     for c in &conversations {
         let _ = storage.upsert_conversation(c);
+        let mut meta = ConversationMeta::default();
+        if let Some(ref pid) = c.pinned_msg_id {
+            meta.pinned_msg_ids.push(pid.clone());
+        }
+        if let Some(lid) = c.label_id {
+            meta.label_ids.push(lid);
+        }
+        let _ = storage.save_conversation_meta(&c.id, &meta);
     }
 
     let messages = vec![
@@ -706,6 +772,9 @@ pub fn seed_demo_workspace(
             created_ms: now - 7_200_000,
         },
     ];
+    for topic in &board_topics {
+        let _ = storage.upsert_board_topic(topic);
+    }
 
     Ok(SeededDemo {
         profile: me,
