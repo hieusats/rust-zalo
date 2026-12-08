@@ -1,5 +1,6 @@
 //! Full Zalo PC 26.11.12 HTTP API client with persistent cookies, ParamsEncryptor,
-//! PasswordCipher, ZpwSekCipher, signkey generation, and chunked file uploads.
+//! PasswordCipher, ZpwSekCipher, signkey generation, 19000 unencrypted fallback,
+//! E2EE HTTP transport, and chunked file uploads.
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -14,10 +15,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-use zalo_protocol::constants::{client_type, limits};
+use zalo_protocol::constants::{cli_msg_type, client_type, limits};
 use zalo_protocol::crypto::{sign_key, ParamsEncryptor, PasswordCipher, ZpwSekCipher};
 use zalo_protocol::endpoints::{ServiceDomain, ServiceEndpoints};
 use zalo_protocol::models::*;
+
+/// Server error code indicating that pre-auth `ParamsEncryptor` is rejected and client
+/// must disable `encrypt_param_enabled` and retry with unencrypted signed params.
+pub const ERR_DISABLE_ENCRYPT_PARAM: i64 = 19000;
 
 /// Result of a single HTTP long-poll round to `chk_wait_scan` or `chk_wait_cfirm`.
 #[derive(Debug, Clone)]
@@ -60,13 +65,15 @@ pub struct QrConfirmData {
     pub raw: Value,
 }
 
-fn json_val_to_string(v: &Value) -> String {
+pub(crate) fn json_val_to_string(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         s.to_string()
     } else if let Some(n) = v.as_i64() {
         n.to_string()
     } else if let Some(n) = v.as_u64() {
         n.to_string()
+    } else if let Some(b) = v.as_bool() {
+        b.to_string()
     } else {
         String::new()
     }
@@ -86,29 +93,53 @@ fn parse_qr_session(d: &Value) -> QrSession {
     }
 }
 
-#[derive(Clone)]
-pub struct ZaloApiClient {
-    http: Client,
-    cookie_jar: Arc<Jar>,
-    state: Arc<RwLock<ApiState>>,
+fn reaction_type_for_icon(r_icon: &str) -> i32 {
+    match r_icon.trim() {
+        "" => -1,
+        "/-heart" | "❤️" | "❤" => 5,
+        "/-strong" | "👍" => 3,
+        ":>" | "😆" | "😂" => 0,
+        ":o" | "😮" => 32,
+        ":-((" | "😢" => 2,
+        ":-h" | "😠" => 1,
+        _ => 5,
+    }
 }
 
-struct ApiState {
-    imei: String,
-    computer_name: String,
-    endpoints: ServiceEndpoints,
+#[derive(Clone)]
+pub struct ZaloApiClient {
+    pub(crate) http: Client,
+    pub(crate) cookie_jar: Arc<Jar>,
+    pub(crate) state: Arc<RwLock<ApiState>>,
+}
+
+pub(crate) struct ApiState {
+    pub(crate) imei: String,
+    pub(crate) computer_name: String,
+    pub(crate) endpoints: ServiceEndpoints,
     /// Session auth cookie (`zpw_sek`) sent via `Cookie: zpw_sek=...`.
-    zpw_sek: Option<String>,
+    pub(crate) zpw_sek: Option<String>,
     /// Base64 AES-CBC encryption key (`zpw_enk`) returned by `getLoginInfo`.
-    zpw_enk: Option<String>,
-    sek_cipher: Option<ZpwSekCipher>,
-    uid: Option<String>,
-    cookies_map: HashMap<String, String>,
-    encrypt_param_enabled: bool,
+    pub(crate) zpw_enk: Option<String>,
+    pub(crate) sek_cipher: Option<ZpwSekCipher>,
+    pub(crate) uid: Option<String>,
+    pub(crate) send2me_id: Option<String>,
+    pub(crate) cookies_map: HashMap<String, String>,
+    pub(crate) encrypt_param_enabled: bool,
+    pub(crate) proxy_url: String,
 }
 
 impl ZaloApiClient {
     pub fn new(domain: &str, imei: String, computer_name: String) -> Result<Self> {
+        Self::new_with_proxy(domain, imei, computer_name, None)
+    }
+
+    pub fn new_with_proxy(
+        domain: &str,
+        imei: String,
+        computer_name: String,
+        proxy_url: Option<&str>,
+    ) -> Result<Self> {
         let cookie_jar = Arc::new(Jar::default());
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(client_type::USER_AGENT));
@@ -120,13 +151,18 @@ impl ZaloApiClient {
             headers.insert(REFERER, v);
         }
 
-        let http = Client::builder()
+        let clean_proxy = proxy_url.unwrap_or("").trim().to_string();
+        let mut builder = Client::builder()
             .cookie_provider(cookie_jar.clone())
             .default_headers(headers)
             .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(8)
-            .build()
-            .context("build reqwest client")?;
+            .pool_max_idle_per_host(8);
+        if !clean_proxy.is_empty() {
+            let proxy = reqwest::Proxy::all(&clean_proxy)
+                .with_context(|| format!("invalid proxy URL '{clean_proxy}'"))?;
+            builder = builder.proxy(proxy);
+        }
+        let http = builder.build().context("build reqwest client")?;
 
         Ok(Self {
             http,
@@ -139,14 +175,46 @@ impl ZaloApiClient {
                 zpw_enk: None,
                 sek_cipher: None,
                 uid: None,
+                send2me_id: None,
                 cookies_map: HashMap::new(),
                 encrypt_param_enabled: true,
+                proxy_url: clean_proxy,
             })),
         })
     }
 
+    pub fn proxy_url(&self) -> String {
+        self.state.read().proxy_url.clone()
+    }
+
     pub fn imei(&self) -> String {
         self.state.read().imei.clone()
+    }
+
+    pub fn computer_name(&self) -> String {
+        self.state.read().computer_name.clone()
+    }
+
+    pub fn uid(&self) -> Option<String> {
+        self.state.read().uid.clone()
+    }
+
+    pub fn send2me_id(&self) -> Option<String> {
+        self.state.read().send2me_id.clone()
+    }
+
+    pub fn session_meta(&self) -> SessionMeta {
+        SessionMeta {
+            send2me_id: self.send2me_id(),
+        }
+    }
+
+    pub fn encrypt_param_enabled(&self) -> bool {
+        self.state.read().encrypt_param_enabled
+    }
+
+    pub fn set_encrypt_param_enabled(&self, enabled: bool) {
+        self.state.write().encrypt_param_enabled = enabled;
     }
 
     pub fn endpoints(&self) -> ServiceEndpoints {
@@ -155,6 +223,11 @@ impl ZaloApiClient {
 
     pub fn override_endpoints(&self, endpoints: ServiceEndpoints) {
         self.state.write().endpoints = endpoints;
+    }
+
+    /// Returns `true` when an API JSON response signals a server kickout (`error_code == 600`).
+    pub fn is_kickout_response(val: &Value) -> bool {
+        val.get("error_code").and_then(|c| c.as_i64()) == Some(client_type::ERR_KICKOUT as i64)
     }
 
     /// Mirror Electron's `$zelectron.setAppCookie(zpw_sek)` (`main.js`):
@@ -258,6 +331,51 @@ impl ZaloApiClient {
         Ok(())
     }
 
+    /// Clear all stored session credentials, ciphers, and cookies cleanly (e.g., on logout or kickout).
+    pub fn clear_session(&self) {
+        let (domain, auth_url, prev_keys) = {
+            let mut st = self.state.write();
+            let keys: Vec<String> = st.cookies_map.keys().cloned().collect();
+            st.zpw_sek = None;
+            st.zpw_enk = None;
+            st.sek_cipher = None;
+            st.uid = None;
+            st.send2me_id = None;
+            st.cookies_map.clear();
+            (st.endpoints.base_domain.clone(), st.endpoints.auth.clone(), keys)
+        };
+
+        let mut expire_names = prev_keys;
+        if !expire_names.iter().any(|k| k == "zpw_sek") {
+            expire_names.push("zpw_sek".to_string());
+        }
+
+        for name in &expire_names {
+            for (base, dom) in [
+                ("https://zalo.me/", "zalo.me"),
+                ("https://chat.zalo.me/", "chat.zalo.me"),
+                ("https://zaloapp.com/", "zaloapp.com"),
+            ] {
+                if let Ok(url) = Url::parse(base) {
+                    self.cookie_jar.add_cookie_str(
+                        &format!("{name}=; Domain={dom}; Path=/; Max-Age=0"),
+                        &url,
+                    );
+                }
+            }
+            if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
+                self.cookie_jar.add_cookie_str(
+                    &format!("{name}=; Domain={domain}; Path=/; Max-Age=0"),
+                    &url,
+                );
+            }
+            if let Ok(url) = Url::parse(&auth_url) {
+                self.cookie_jar
+                    .add_cookie_str(&format!("{name}=; Path=/; Max-Age=0"), &url);
+            }
+        }
+    }
+
     pub fn cookie_header_for_ws(&self) -> String {
         let st = self.state.read();
         st.cookies_map
@@ -267,7 +385,7 @@ impl ZaloApiClient {
             .join("; ")
     }
 
-    fn record_response_cookies(&self, resp: &reqwest::Response) {
+    pub(crate) fn record_response_cookies(&self, resp: &reqwest::Response) {
         let mut st = self.state.write();
         for c in resp.cookies() {
             st.cookies_map
@@ -275,7 +393,7 @@ impl ZaloApiClient {
         }
     }
 
-    fn common_query(&self) -> String {
+    pub(crate) fn common_query(&self) -> String {
         format!(
             "zpw_ver={}&zpw_type={}",
             client_type::CLIENT_VERSION,
@@ -283,26 +401,39 @@ impl ZaloApiClient {
         )
     }
 
-    fn encode_sek(&self, payload: &Value) -> Result<String> {
+    pub(crate) fn encode_sek(&self, payload: &Value) -> Result<String> {
         let st = self.state.read();
         let cipher = st
             .sek_cipher
             .as_ref()
-            .ok_or_else(|| anyhow!("not authenticated: missing zpw_sek"))?;
+            .ok_or_else(|| anyhow!("not authenticated: missing zpw_enk/zpw_sek"))?;
         let s = serde_json::to_string(payload)?;
         cipher.encode_aes(&s)
     }
 
-    fn decrypt_if_needed(&self, val: Value) -> Value {
+    pub(crate) fn encode_sek_str(&self, raw: &str) -> Result<String> {
+        let st = self.state.read();
+        let cipher = st
+            .sek_cipher
+            .as_ref()
+            .ok_or_else(|| anyhow!("not authenticated: missing zpw_enk/zpw_sek"))?;
+        cipher.encode_aes(raw)
+    }
+
+    pub(crate) fn decrypt_if_needed(&self, val: Value) -> Value {
         if val.get("error_code").and_then(|c| c.as_i64()) == Some(0) {
             if let Some(data_str) = val.get("data").and_then(|d| d.as_str()) {
                 let st = self.state.read();
                 if let Some(cipher) = &st.sek_cipher {
                     if let Ok(pt) = cipher.decode_aes(data_str) {
                         if let Ok(parsed) = serde_json::from_str::<Value>(&pt) {
-                            // Real Zalo encrypted responses contain a full inner envelope
-                            // `{ "error_code": 0, "error_message": "...", "data": ... }` — do not double-wrap!
-                            if parsed.get("error_code").is_some() && parsed.get("data").is_some() {
+                            // Real Zalo encrypted responses contain an inner envelope
+                            // `{ "error_code": ..., "error_message": ..., "data"?: ... }`.
+                            // Return directly whenever `"error_code"` is present — EVEN without a `"data"` key!
+                            if parsed.get("error_code").is_some() {
+                                if Self::is_kickout_response(&parsed) {
+                                    warn!("Zalo HTTP API returned kickout error_code=600");
+                                }
                                 return parsed;
                             }
                             return json!({
@@ -314,8 +445,145 @@ impl ZaloApiClient {
                     }
                 }
             }
+        } else if Self::is_kickout_response(&val) {
+            warn!("Zalo HTTP API returned outer kickout error_code=600");
         }
         val
+    }
+
+    fn build_unencrypted_signed_params(api_name: &str, payload: &Value) -> BTreeMap<String, String> {
+        let mut params = BTreeMap::new();
+        if let Some(obj) = payload.as_object() {
+            for (k, v) in obj {
+                let val_str = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                params.insert(k.clone(), val_str);
+            }
+        }
+        params.insert("type".to_string(), client_type::API_TYPE_DESKTOP.to_string());
+        params.insert(
+            "client_version".to_string(),
+            client_type::CLIENT_VERSION.to_string(),
+        );
+        let sk = sign_key(api_name, &params);
+        params.insert("signkey".to_string(), sk);
+        params
+    }
+
+    /// Pre-auth signed GET supporting `ParamsEncryptor` AND automatic `19000` unencrypted fallback.
+    pub(crate) async fn auth_signed_get(
+        &self,
+        api_name: &str,
+        path: &str,
+        payload: &Value,
+    ) -> Result<Value> {
+        let (url_base, imei, enc_enabled) = {
+            let st = self.state.read();
+            (
+                st.endpoints.url_for(ServiceDomain::Auth, path),
+                st.imei.clone(),
+                st.encrypt_param_enabled,
+            )
+        };
+
+        if enc_enabled {
+            let now_ms = Utc::now().timestamp_millis();
+            let enc = ParamsEncryptor::new(client_type::API_TYPE_DESKTOP, &imei, now_ms)?;
+            let q = enc.build_signed_params(
+                api_name,
+                &payload.to_string(),
+                client_type::API_TYPE_DESKTOP,
+                client_type::CLIENT_VERSION,
+            )?;
+            let resp = self.http.get(&url_base).query(&q).send().await?;
+            self.record_response_cookies(&resp);
+            let outer: Value = resp
+                .json()
+                .await
+                .with_context(|| format!("parse {path} outer JSON"))?;
+            let outer_code = outer["error_code"].as_i64().unwrap_or(-1);
+            if outer_code == ERR_DISABLE_ENCRYPT_PARAM {
+                warn!("{path} returned error_code=19000 — disabling encrypt_param and retrying unencrypted");
+                self.state.write().encrypt_param_enabled = false;
+            } else if outer_code == 0 {
+                if let Some(s) = outer["data"].as_str() {
+                    let decrypted = enc.decrypt_response(s)?;
+                    let inner: Value = serde_json::from_str(&decrypted)
+                        .with_context(|| format!("parse {path} decrypted inner JSON"))?;
+                    return Ok(inner);
+                }
+                return Ok(outer);
+            } else {
+                return Ok(outer);
+            }
+        }
+
+        let plain_q = Self::build_unencrypted_signed_params(api_name, payload);
+        let resp = self.http.get(&url_base).query(&plain_q).send().await?;
+        self.record_response_cookies(&resp);
+        resp.json()
+            .await
+            .with_context(|| format!("parse {path} unencrypted JSON"))
+    }
+
+    /// Pre-auth signed POST supporting `ParamsEncryptor` AND automatic `19000` unencrypted fallback.
+    pub(crate) async fn auth_signed_post(
+        &self,
+        api_name: &str,
+        path: &str,
+        payload: &Value,
+    ) -> Result<Value> {
+        let (url_base, imei, enc_enabled) = {
+            let st = self.state.read();
+            (
+                st.endpoints.url_for(ServiceDomain::Auth, path),
+                st.imei.clone(),
+                st.encrypt_param_enabled,
+            )
+        };
+
+        if enc_enabled {
+            let now_ms = Utc::now().timestamp_millis();
+            let enc = ParamsEncryptor::new(client_type::API_TYPE_DESKTOP, &imei, now_ms)?;
+            let form = enc.build_signed_params(
+                api_name,
+                &payload.to_string(),
+                client_type::API_TYPE_DESKTOP,
+                client_type::CLIENT_VERSION,
+            )?;
+            let resp = self.http.post(&url_base).form(&form).send().await?;
+            self.record_response_cookies(&resp);
+            let outer: Value = resp
+                .json()
+                .await
+                .with_context(|| format!("parse {path} outer JSON"))?;
+            let outer_code = outer["error_code"].as_i64().unwrap_or(-1);
+            if outer_code == ERR_DISABLE_ENCRYPT_PARAM {
+                warn!("{path} returned error_code=19000 — disabling encrypt_param and retrying unencrypted");
+                self.state.write().encrypt_param_enabled = false;
+            } else if outer_code == 0 {
+                if let Some(s) = outer["data"].as_str() {
+                    if let Ok(pt) = enc.decrypt_response(s) {
+                        if let Ok(inner) = serde_json::from_str::<Value>(&pt) {
+                            return Ok(inner);
+                        }
+                    }
+                }
+                return Ok(outer);
+            } else {
+                return Ok(outer);
+            }
+        }
+
+        let plain_form = Self::build_unencrypted_signed_params(api_name, payload);
+        let resp = self.http.post(&url_base).form(&plain_form).send().await?;
+        self.record_response_cookies(&resp);
+        resp.json()
+            .await
+            .with_context(|| format!("parse {path} unencrypted JSON"))
     }
 
     // =========================================================================
@@ -374,16 +642,11 @@ impl ZaloApiClient {
 
     /// `GET /api/login/reqqr` — requests a real live Zalo QR code PNG + long-poll URLs!
     pub async fn request_qr(&self, language: Language) -> Result<QrSession> {
-        let (url_base, imei, comp) = {
+        let (imei, comp) = {
             let st = self.state.read();
-            (
-                st.endpoints.url_for(ServiceDomain::Auth, "/api/login/reqqr"),
-                st.imei.clone(),
-                st.computer_name.clone(),
-            )
+            (st.imei.clone(), st.computer_name.clone())
         };
         let now_ms = Utc::now().timestamp_millis();
-        let enc = ParamsEncryptor::new(client_type::API_TYPE_DESKTOP, &imei, now_ms)?;
         let payload = json!({
             "language": language.code(),
             "client_time": now_ms / 1000,
@@ -393,29 +656,17 @@ impl ZaloApiClient {
             "self_g": 0,
             "qr_form": 0,
         });
-        let q = enc.build_signed_params(
-            "reqqr",
-            &payload.to_string(),
-            client_type::API_TYPE_DESKTOP,
-            client_type::CLIENT_VERSION,
-        )?;
-
-        let resp = self.http.get(&url_base).query(&q).send().await?;
-        self.record_response_cookies(&resp);
-        let outer: Value = resp.json().await.context("parse reqqr outer JSON")?;
-        if outer["error_code"].as_i64().unwrap_or(-1) != 0 {
-            bail!("reqqr failed: {} ({})", outer["error_message"], outer["error_code"]);
-        }
-        let inner_str = outer["data"]
-            .as_str()
-            .ok_or_else(|| anyhow!("reqqr missing encrypted data"))?;
-        let decrypted = enc.decrypt_response(inner_str)?;
-        let inner: Value = serde_json::from_str(&decrypted).context("parse reqqr inner JSON")?;
+        let inner = self
+            .auth_signed_get("reqqr", "/api/login/reqqr", &payload)
+            .await?;
         if inner["error_code"].as_i64().unwrap_or(-1) != 0 {
-            bail!("reqqr inner error: {}", inner["error_message"]);
+            bail!(
+                "reqqr failed: {} ({})",
+                inner["error_message"],
+                inner["error_code"]
+            );
         }
-        let d = &inner["data"];
-        Ok(parse_qr_session(d))
+        Ok(parse_qr_session(&inner["data"]))
     }
 
     /// Execute a single long-poll GET to `chk_wait_scan` or `chk_wait_cfirm`.
@@ -653,7 +904,6 @@ impl ZaloApiClient {
                         .unwrap_or_default()
                         .to_string();
                     if !zpw_sek.is_empty() {
-                        // Critical: match Electron `$zelectron.setAppCookie(e.zpw_sek)` BEFORE getLoginInfo!
                         self.set_app_cookie(&zpw_sek);
                         info!("QR confirmed (uid={uid}): injected zpw_sek session cookie");
                     } else {
@@ -699,41 +949,21 @@ impl ZaloApiClient {
 
     /// `GET /api/login/getCaptcha`
     pub async fn get_captcha(&self) -> Result<Value> {
-        let (url_base, imei, comp) = {
+        let (imei, comp) = {
             let st = self.state.read();
-            (
-                st.endpoints.url_for(ServiceDomain::Auth, "/api/login/getCaptcha"),
-                st.imei.clone(),
-                st.computer_name.clone(),
-            )
+            (st.imei.clone(), st.computer_name.clone())
         };
         let now_ms = Utc::now().timestamp_millis();
-        let enc = ParamsEncryptor::new(client_type::API_TYPE_DESKTOP, &imei, now_ms)?;
         let payload = json!({
             "client_time": now_ms / 1000,
             "imei": imei,
             "computer_name": comp,
         });
-        let q = enc.build_signed_params(
-            "getcaptcha",
-            &payload.to_string(),
-            client_type::API_TYPE_DESKTOP,
-            client_type::CLIENT_VERSION,
-        )?;
-        let resp = self.http.get(&url_base).query(&q).send().await?;
-        self.record_response_cookies(&resp);
-        let outer: Value = resp.json().await?;
-        if let Some(s) = outer["data"].as_str() {
-            if let Ok(pt) = enc.decrypt_response(s) {
-                if let Ok(v) = serde_json::from_str(&pt) {
-                    return Ok(v);
-                }
-            }
-        }
-        Ok(outer)
+        self.auth_signed_get("getcaptcha", "/api/login/getCaptcha", &payload)
+            .await
     }
 
-    /// `POST /api/login/loginByPasswv2` (with exact PasswordCipher + ParamsEncryptor).
+    /// `POST /api/login/loginByPasswv2` (with exact PasswordCipher + ParamsEncryptor + 19000 fallback).
     pub async fn login_password_v2(
         &self,
         phone: &str,
@@ -743,18 +973,12 @@ impl ZaloApiClient {
         iso_country: &str,
         language: Language,
     ) -> Result<Value> {
-        let (url_base, imei, comp) = {
+        let (imei, comp) = {
             let st = self.state.read();
-            (
-                st.endpoints.url_for(ServiceDomain::Auth, "/api/login/loginByPasswv2"),
-                st.imei.clone(),
-                st.computer_name.clone(),
-            )
+            (st.imei.clone(), st.computer_name.clone())
         };
         let pw_cipher = PasswordCipher::new(phone, &imei)?;
         let enc_pw = pw_cipher.encrypt_password(password)?;
-        let now_ms = Utc::now().timestamp_millis();
-        let enc = ParamsEncryptor::new(client_type::API_TYPE_DESKTOP, &imei, now_ms)?;
         let payload = json!({
             "phone_num": phone,
             "iso_country_code": iso_country,
@@ -768,24 +992,9 @@ impl ZaloApiClient {
             "computer_name": comp,
             "imei": imei,
         });
-        let form = enc.build_signed_params(
-            "loginbypasswv2",
-            &payload.to_string(),
-            client_type::API_TYPE_DESKTOP,
-            client_type::CLIENT_VERSION,
-        )?;
-        let resp = self.http.post(&url_base).form(&form).send().await?;
-        self.record_response_cookies(&resp);
-        let outer: Value = resp.json().await?;
-        let parsed = if let Some(s) = outer["data"].as_str() {
-            if let Ok(pt) = enc.decrypt_response(s) {
-                serde_json::from_str::<Value>(&pt).unwrap_or(outer)
-            } else {
-                outer
-            }
-        } else {
-            outer
-        };
+        let parsed = self
+            .auth_signed_post("loginbypasswv2", "/api/login/loginByPasswv2", &payload)
+            .await?;
         if parsed["error_code"].as_i64() == Some(0) {
             if let Some(sek) = parsed["data"]["zpw_sek"].as_str() {
                 self.set_app_cookie(sek);
@@ -794,16 +1003,15 @@ impl ZaloApiClient {
         Ok(parsed)
     }
 
-    /// `GET /api/login/getLoginInfo` — retrieves `zpw_enk` (AES cipher key), `zpw_ws`, and `zpw_service_map_v3`.
+    /// `GET /api/login/getLoginInfo` — retrieves `zpw_enk` (AES cipher key), `zpw_ws`, `send2me_id`, and `zpw_service_map_v3`.
     pub async fn get_login_info(
         &self,
         language: Language,
         confirm_hint: Option<&QrConfirmData>,
     ) -> Result<LoginSession> {
-        let (url_base, imei, comp, domain, existing_endpoints, existing_sek) = {
+        let (imei, comp, domain, existing_endpoints, existing_sek) = {
             let st = self.state.read();
             (
-                st.endpoints.url_for(ServiceDomain::Auth, "/api/login/getLoginInfo"),
                 st.imei.clone(),
                 st.computer_name.clone(),
                 st.endpoints.base_domain.clone(),
@@ -815,29 +1023,15 @@ impl ZaloApiClient {
             )
         };
         let now_ms = Utc::now().timestamp_millis();
-        let enc = ParamsEncryptor::new(client_type::API_TYPE_DESKTOP, &imei, now_ms)?;
         let payload = json!({
             "imei": imei,
             "computer_name": comp,
             "language": language.code(),
             "ts": now_ms,
         });
-        let q = enc.build_signed_params(
-            "getlogininfo",
-            &payload.to_string(),
-            client_type::API_TYPE_DESKTOP,
-            client_type::CLIENT_VERSION,
-        )?;
-
-        let resp = self.http.get(&url_base).query(&q).send().await?;
-        self.record_response_cookies(&resp);
-        let outer: Value = resp.json().await.context("parse getLoginInfo outer JSON")?;
-        let inner: Value = if let Some(s) = outer["data"].as_str() {
-            serde_json::from_str(&enc.decrypt_response(s)?)
-                .context("parse getLoginInfo decrypted inner JSON")?
-        } else {
-            outer
-        };
+        let inner = self
+            .auth_signed_get("getlogininfo", "/api/login/getLoginInfo", &payload)
+            .await?;
         if inner["error_code"].as_i64().unwrap_or(-1) != 0 {
             bail!(
                 "getLoginInfo failed ({}): {}",
@@ -847,10 +1041,10 @@ impl ZaloApiClient {
         }
         let d = &inner["data"];
 
-        // UID can be string or integer, or absent in getLoginInfo (present in confirm_hint / send2me_id)
+        let send2me_id = json_val_to_string(&d["send2me_id"]);
         let mut uid = json_val_to_string(&d["uid"]);
-        if uid.is_empty() {
-            uid = json_val_to_string(&d["send2me_id"]);
+        if uid.is_empty() && !send2me_id.is_empty() {
+            uid = send2me_id.clone();
         }
         if uid.is_empty() {
             if let Some(h) = confirm_hint {
@@ -897,6 +1091,10 @@ impl ZaloApiClient {
             Some(endpoints.clone()),
             Some(cookies.clone()),
         )?;
+
+        if !send2me_id.is_empty() {
+            self.state.write().send2me_id = Some(send2me_id);
+        }
 
         let display_name = d["display_name"]
             .as_str()
@@ -951,13 +1149,68 @@ impl ZaloApiClient {
         path: &str,
         payload: &Value,
     ) -> Result<Value> {
+        self.call_encrypted_get_with_extra_query(domain, path, payload, &[])
+            .await
+    }
+
+    pub async fn call_encrypted_get_with_extra_query(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        payload: &Value,
+        extra_query: &[(&str, &str)],
+    ) -> Result<Value> {
         let enc_params = self.encode_sek(payload)?;
+        let base = self.state.read().endpoints.url_for(domain, path);
+        let mut url = format!(
+            "{base}?{}&params={}",
+            self.common_query(),
+            urlencoding::encode(&enc_params)
+        );
+        for (k, v) in extra_query {
+            url.push('&');
+            url.push_str(&urlencoding::encode(k));
+            url.push('=');
+            url.push_str(&urlencoding::encode(v));
+        }
+        let resp = self.http.get(&url).send().await?;
+        self.record_response_cookies(&resp);
+        let val: Value = resp.json().await?;
+        Ok(self.decrypt_if_needed(val))
+    }
+
+    pub(crate) async fn call_encrypted_get_empty_params(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+    ) -> Result<Value> {
+        let enc_params = self.encode_sek_str("")?;
         let base = self.state.read().endpoints.url_for(domain, path);
         let url = format!(
             "{base}?{}&params={}",
             self.common_query(),
             urlencoding::encode(&enc_params)
         );
+        let resp = self.http.get(&url).send().await?;
+        self.record_response_cookies(&resp);
+        let val: Value = resp.json().await?;
+        Ok(self.decrypt_if_needed(val))
+    }
+
+    pub(crate) async fn call_raw_get(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        extra_query: &[(&str, &str)],
+    ) -> Result<Value> {
+        let base = self.state.read().endpoints.url_for(domain, path);
+        let mut url = format!("{base}?{}", self.common_query());
+        for (k, v) in extra_query {
+            url.push('&');
+            url.push_str(&urlencoding::encode(k));
+            url.push('=');
+            url.push_str(&urlencoding::encode(v));
+        }
         let resp = self.http.get(&url).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
@@ -986,15 +1239,66 @@ impl ZaloApiClient {
         Ok(self.decrypt_if_needed(val))
     }
 
-    // =========================================================================
-    // TYPED FEATURE METHODS (PROFILE, FRIENDS, GROUPS, CHAT, MEDIA, POLL, TODO)
-    // =========================================================================
+    pub(crate) async fn call_encrypted_post_query(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        payload: &Value,
+        extra_query: &[(&str, &str)],
+    ) -> Result<Value> {
+        let enc_params = self.encode_sek(payload)?;
+        let base = self.state.read().endpoints.url_for(domain, path);
+        let mut url = format!(
+            "{base}?{}&params={}",
+            self.common_query(),
+            urlencoding::encode(&enc_params)
+        );
+        for (k, v) in extra_query {
+            url.push('&');
+            url.push_str(&urlencoding::encode(k));
+            url.push('=');
+            url.push_str(&urlencoding::encode(v));
+        }
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send()
+            .await?;
+        self.record_response_cookies(&resp);
+        let val: Value = resp.json().await?;
+        Ok(self.decrypt_if_needed(val))
+    }
+
+    /// Download raw bytes from a remote CDN URL (avatars, photos, voice clips, files).
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let resp = self.http.get(url).send().await?;
+        self.record_response_cookies(&resp);
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("download_bytes failed with HTTP {status} for {url}");
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
 
     pub async fn get_me(&self) -> Result<Value> {
-        self.call_encrypted_get(
+        let os_str = client_type::OS_CODE_LINUX.to_string();
+        self.call_encrypted_get_with_extra_query(
             ServiceDomain::Profile,
             "/api/social/profile/me",
             &json!({ "avatar_size": limits::AVATAR_SIZE, "imei": self.imei() }),
+            &[("os", &os_str)],
+        )
+        .await
+    }
+
+    pub async fn get_profile_me_v2(&self) -> Result<Value> {
+        let os_str = client_type::OS_CODE_LINUX.to_string();
+        self.call_encrypted_get_with_extra_query(
+            ServiceDomain::Profile,
+            "/api/social/profile/me-v2",
+            &json!({ "avatar_size": limits::AVATAR_SIZE, "imei": self.imei() }),
+            &[("os", &os_str)],
         )
         .await
     }
@@ -1016,15 +1320,8 @@ impl ZaloApiClient {
     }
 
     pub async fn get_group_list_v4(&self) -> Result<Value> {
-        let base = self
-            .state
-            .read()
-            .endpoints
-            .url_for(ServiceDomain::Group, "/api/group/getlg/v4");
-        let url = format!("{base}?{}", self.common_query());
-        let resp = self.http.get(&url).send().await?;
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        self.call_raw_get(ServiceDomain::Group, "/api/group/getlg/v4", &[])
+            .await
     }
 
     pub async fn get_group_info(&self, grid_ver_map: &HashMap<String, i64>) -> Result<Value> {
@@ -1043,6 +1340,18 @@ impl ZaloApiClient {
         message: &str,
         client_id: i64,
     ) -> Result<Value> {
+        self.send_text_with_ttl(conv_id, is_group, message, client_id, 0)
+            .await
+    }
+
+    pub async fn send_text_with_ttl(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        message: &str,
+        client_id: i64,
+        ttl: i64,
+    ) -> Result<Value> {
         if is_group {
             let grid = conv_id.trim_start_matches(limits::GROUPID_PREFIX);
             self.call_encrypted_post(
@@ -1053,6 +1362,7 @@ impl ZaloApiClient {
                     "clientId": client_id,
                     "grid": grid,
                     "visibility": 0,
+                    "ttl": ttl,
                     "imei": self.imei()
                 }),
             )
@@ -1065,6 +1375,7 @@ impl ZaloApiClient {
                     "message": message,
                     "clientId": client_id,
                     "toid": conv_id,
+                    "ttl": ttl,
                     "imei": self.imei()
                 }),
             )
@@ -1080,19 +1391,25 @@ impl ZaloApiClient {
         quote: &QuoteRef,
         client_id: i64,
     ) -> Result<Value> {
+        let qmsg_type = cli_msg_type::from_msg_type(quote.msg_type);
         let mut body = json!({
             "message": message,
             "clientId": client_id,
             "qmsgOwner": quote.from_uid,
             "qmsgId": quote.msg_id,
             "qmsgCliId": quote.cli_msg_id,
-            "qmsgType": quote.msg_type,
+            "qmsgType": qmsg_type,
             "qmsgTs": quote.ts_ms,
             "qmsg": quote.preview,
+            "qmsgTTL": 0,
+            "qmsgAttach": "{}",
+            "ttl": 0,
             "imei": self.imei(),
         });
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
+            body["visibility"] = json!(0);
+            body["language"] = json!("vi");
             self.call_encrypted_post(ServiceDomain::Group, "/api/group/quote", &body)
                 .await
         } else {
@@ -1110,12 +1427,47 @@ impl ZaloApiClient {
         cli_msg_id: &str,
         r_icon: &str,
     ) -> Result<Value> {
-        let react_list = json!([{
-            "gMsgID": msg_id,
-            "cMsgID": cli_msg_id,
+        let cli_msg_id_i64 = cli_msg_id.parse::<i64>().unwrap_or(0);
+        let r_type = reaction_type_for_icon(r_icon);
+        let client_id = Utc::now().timestamp_millis();
+        self.send_reaction_detailed(
+            conv_id,
+            is_group,
+            msg_id,
+            cli_msg_id_i64,
+            1,
+            r_icon,
+            r_type,
+            client_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_reaction_detailed(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        msg_id: &str,
+        cli_msg_id_i64: i64,
+        msg_type: i32,
+        r_icon: &str,
+        r_type: i32,
+        client_id: i64,
+    ) -> Result<Value> {
+        let inner_msg = serde_json::to_string(&json!({
+            "rMsg": [{
+                "gMsgID": msg_id,
+                "cMsgID": cli_msg_id_i64,
+                "msgType": msg_type,
+            }],
             "rIcon": r_icon,
-            "rType": 5,
-            "source": 6
+            "rType": r_type,
+            "source": 6,
+        }))?;
+        let react_list = json!([{
+            "message": inner_msg,
+            "clientId": client_id,
         }]);
         if is_group {
             self.call_encrypted_post(
@@ -1211,6 +1563,7 @@ impl ZaloApiClient {
             "cateId": cate_id,
             "type": sticker_type,
             "clientId": client_id,
+            "ttl": 0,
             "imei": self.imei(),
         });
         if is_group {
@@ -1260,6 +1613,7 @@ impl ZaloApiClient {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(fname);
         let form = reqwest::multipart::Form::new().part("fileContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
+        self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
         Ok(self.decrypt_if_needed(val))
     }
@@ -1272,6 +1626,33 @@ impl ZaloApiClient {
         allow_multi: bool,
         anonymous: bool,
     ) -> Result<Value> {
+        self.create_poll_ex(
+            group_id,
+            question,
+            options,
+            allow_multi,
+            true,
+            anonymous,
+            anonymous,
+            0,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_poll_ex(
+        &self,
+        group_id: &str,
+        question: &str,
+        options: &[String],
+        allow_multi: bool,
+        allow_add_new_option: bool,
+        is_anonymous: bool,
+        is_hide_vote_preview: bool,
+        expired_time: i64,
+        pin_act: bool,
+    ) -> Result<Value> {
         self.call_encrypted_post(
             ServiceDomain::GroupPoll,
             "/api/poll/create",
@@ -1280,7 +1661,13 @@ impl ZaloApiClient {
                 "question": question,
                 "options": options,
                 "allow_multi_choices": allow_multi,
-                "hide_vote_preview": anonymous,
+                "allow_add_new_option": allow_add_new_option,
+                "is_anonymous": is_anonymous,
+                "is_hide_vote_preview": is_hide_vote_preview,
+                "poll_type": 0,
+                "expired_time": expired_time,
+                "pinAct": pin_act,
+                "src": 0,
                 "imei": self.imei()
             }),
         )
@@ -1298,10 +1685,16 @@ impl ZaloApiClient {
             ServiceDomain::Board,
             "/api/board/personal/todo/create",
             &json!({
-                "title": title,
+                "content": title,
                 "description": description,
-                "assignees": assignees,
-                "due": due_ms.unwrap_or(0),
+                "assignees": serde_json::to_string(assignees)?,
+                "dueDate": due_ms.unwrap_or(-1),
+                "extra": "{}",
+                "dateDefaultType": 0,
+                "status": 0,
+                "watchers": "[]",
+                "schedule": "",
+                "src": -1,
                 "imei": self.imei()
             }),
         )
@@ -1323,14 +1716,47 @@ impl ZaloApiClient {
         .await
     }
 
+    /// `GET /api/login/logOut` with full Zalo PC query parameters + local credential & cookie clear.
     pub async fn logout(&self) -> Result<Value> {
-        let base = self
-            .state
-            .read()
-            .endpoints
-            .url_for(ServiceDomain::Auth, "/api/login/logOut");
-        let url = format!("{base}?{}", self.common_query());
+        let (base, imei, comp) = {
+            let st = self.state.read();
+            (
+                st.endpoints.url_for(ServiceDomain::Auth, "/api/login/logOut"),
+                st.imei.clone(),
+                st.computer_name.clone(),
+            )
+        };
+        let now_secs = Utc::now().timestamp();
+        let url = format!(
+            "{base}?{}&time={now_secs}&client_version={}&type={}&imei={}&computer_name={}",
+            self.common_query(),
+            client_type::CLIENT_VERSION,
+            client_type::API_TYPE_DESKTOP,
+            urlencoding::encode(&imei),
+            urlencoding::encode(&comp),
+        );
         let resp = self.http.get(&url).send().await?;
-        Ok(resp.json().await.unwrap_or(Value::Null))
+        self.record_response_cookies(&resp);
+        let val = resp.json().await.unwrap_or(Value::Null);
+        self.clear_session();
+        Ok(val)
+    }
+
+    /// `POST /api/v2/login/logOut` (encrypted Zalo PC v2 logout) + local credential & cookie clear.
+    pub async fn logout_v2(&self, language: Language, comp_id: Option<&str>) -> Result<Value> {
+        let mut payload = json!({
+            "time": Utc::now().timestamp(),
+            "imei": self.imei(),
+            "computer_name": self.computer_name(),
+            "language": language.code(),
+        });
+        if let Some(cid) = comp_id {
+            payload["compId"] = json!(cid);
+        }
+        let val = self
+            .call_encrypted_post(ServiceDomain::Auth, "/api/v2/login/logOut", &payload)
+            .await?;
+        self.clear_session();
+        Ok(val)
     }
 }

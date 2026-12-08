@@ -1,7 +1,9 @@
+pub mod api_methods;
 pub mod client;
 pub mod loopback;
 pub mod socket;
 
+pub use api_methods::*;
 pub use client::*;
 pub use loopback::*;
 pub use socket::*;
@@ -435,5 +437,1441 @@ mod tests {
             ),
             "expected clean TLS WS lifecycle event without panic, got {ev:?}"
         );
+    }
+
+    async fn read_full_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, std::collections::HashMap<String, String>, String)> {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let first = lines.next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let mut headers = std::collections::HashMap::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vv = v.trim().to_string();
+                if kl == "content-length" {
+                    content_len = vv.parse().unwrap_or(0);
+                }
+                headers.insert(kl, vv);
+            }
+        }
+        while raw.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_len)])
+            .to_string();
+        Some((method, target, headers, body))
+    }
+
+    fn parse_kv_pairs(s: &str) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        for pair in s.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let dec = urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                map.insert(k.to_string(), dec);
+            }
+        }
+        map
+    }
+
+    fn all_endpoints_to(base: &str) -> zalo_protocol::endpoints::ServiceEndpoints {
+        let mut ep = zalo_protocol::endpoints::ServiceEndpoints::for_domain("zalo.me");
+        ep.auth = base.to_string();
+        ep.chat = base.to_string();
+        ep.chat_e2e = base.to_string();
+        ep.group = base.to_string();
+        ep.group_e2e = base.to_string();
+        ep.group_poll = base.to_string();
+        ep.friend = base.to_string();
+        ep.profile = base.to_string();
+        ep.sticker = base.to_string();
+        ep.file = base.to_string();
+        ep.up_file = base.to_string();
+        ep.zcloud_up_file = base.to_string();
+        ep.media_store = base.to_string();
+        ep.voice_call = base.to_string();
+        ep.conversation = base.to_string();
+        ep.group_board = base.to_string();
+        ep.board = base.to_string();
+        ep.friend_board = base.to_string();
+        ep.label = base.to_string();
+        ep.alias = base.to_string();
+        ep.lan_friend = base.to_string();
+        ep.cloud = base.to_string();
+        ep.zcloud = base.to_string();
+        ep.zfamily = base.to_string();
+        ep.reaction = base.to_string();
+        ep.ai_features = base.to_string();
+        ep.quick_message = base.to_string();
+        ep.auto_reply = base.to_string();
+        ep.recent_search = base.to_string();
+        ep.catalog = base.to_string();
+        ep.sync_action = base.to_string();
+        ep.banner = base.to_string();
+        ep.aext = base.to_string();
+        ep.send_to_me_media = base.to_string();
+        ep
+    }
+
+    #[tokio::test]
+    async fn test_mock_http_zalo_26_11_12_encrypted_wire_parity() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::constants::{cli_msg_type, client_type, msg_type};
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::models::{Language, QuoteRef};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_http = format!("http://{addr}");
+        let enk_b64 = B64.encode([0x33u8; 32]);
+        let enk_srv = enk_b64.clone();
+
+        #[derive(Debug, Clone)]
+        struct RecordedReq {
+            method: String,
+            path: String,
+            query: std::collections::HashMap<String, String>,
+            decrypted_params: Option<Value>,
+        }
+        let recorded: Arc<Mutex<Vec<RecordedReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+
+        let server = tokio::spawn(async move {
+            let cipher = ZpwSekCipher::from_base64(&enk_srv).unwrap();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((method, target, _headers, body)) = read_full_http_request(&mut sock).await else {
+                    continue;
+                };
+                let (path, qstr) = target.split_once('?').unwrap_or((target.as_str(), ""));
+                let q = parse_kv_pairs(qstr);
+                let form = parse_kv_pairs(&body);
+
+                let enc_param = form.get("params").or_else(|| q.get("params"));
+                let decrypted = enc_param.and_then(|ep| {
+                    cipher
+                        .decode_aes(ep)
+                        .ok()
+                        .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                });
+
+                rec_srv.lock().unwrap().push(RecordedReq {
+                    method: method.clone(),
+                    path: path.to_string(),
+                    query: q.clone(),
+                    decrypted_params: decrypted.clone(),
+                });
+
+                if path == "/cdn/avatar.png" {
+                    let png_bytes = b"\x89PNG\r\n\x1a\nMOCK";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(png_bytes).await;
+                    continue;
+                }
+
+                let mut extra_hdr = String::new();
+                let resp_body = if path == "/api/social/profile/ping" {
+                    let inner_err = json!({
+                        "error_code": 600,
+                        "error_message": "Kickout session"
+                    });
+                    let ct = cipher.encode_aes(&inner_err.to_string()).unwrap();
+                    json!({ "error_code": 0, "data": ct }).to_string()
+                } else if path == "/api/group/getlg/v4" {
+                    extra_hdr = "Set-Cookie: zpw_grp_ck=grp_cookie_777; Path=/\r\n".to_string();
+                    let inner = json!({ "error_code": 0, "data": { "gridVerMap": {} } });
+                    let ct = cipher.encode_aes(&inner.to_string()).unwrap();
+                    json!({ "error_code": 0, "data": ct }).to_string()
+                } else if path == "/api/login/logOut" {
+                    extra_hdr = "Set-Cookie: zpw_logout_seen=1; Path=/\r\n".to_string();
+                    json!({ "error_code": 0, "error_message": "Logged out" }).to_string()
+                } else {
+                    let inner = json!({ "error_code": 0, "data": { "ok": true, "path": path } });
+                    let ct = cipher.encode_aes(&inner.to_string()).unwrap();
+                    json!({ "error_code": 0, "data": ct }).to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-wire-test".into(), "LinuxPC".into()).unwrap();
+        client
+            .set_session_credentials(
+                "99887766".into(),
+                "sek_live_token".into(),
+                enk_b64,
+                Some(all_endpoints_to(&base_http)),
+                None,
+            )
+            .unwrap();
+
+        client
+            .send_reaction("222222", false, "555001", "1733600001", "/-heart")
+            .await
+            .unwrap();
+        client
+            .send_reaction("g888001", true, "555002", "1733600002", "/-strong")
+            .await
+            .unwrap();
+
+        client
+            .create_todo(
+                "Hoàn thành parity",
+                "Chi tiết công việc",
+                &["222222".into(), "333333".into()],
+                Some(1735000000000),
+            )
+            .await
+            .unwrap();
+
+        client
+            .create_poll("g888001", "Ăn gì trưa nay?", &["Phở".into(), "Bún bò".into()], true, true)
+            .await
+            .unwrap();
+
+        let photo_quote = QuoteRef {
+            msg_id: "9001".into(),
+            cli_msg_id: "90010".into(),
+            from_uid: "222222".into(),
+            sender_name: "An".into(),
+            preview: "Ảnh đẹp".into(),
+            msg_type: msg_type::PHOTO,
+            ts_ms: 1733600000000,
+        };
+        client
+            .send_quote("222222", false, "Đẹp quá!", &photo_quote, 1001)
+            .await
+            .unwrap();
+        client
+            .send_quote("g888001", true, "Đồng ý!", &photo_quote, 1002)
+            .await
+            .unwrap();
+
+        client.send_text("222222", false, "Xin chào", 1003).await.unwrap();
+        client.send_sticker("222222", false, 42, 7, 3, 1004).await.unwrap();
+
+        client
+            .send_e2ee_message_1_1(
+                "222222",
+                &[json!({ "toId": "222222", "message": "BASE64_DR_CT", "platform": 1 })],
+                2001,
+            )
+            .await
+            .unwrap();
+        client
+            .send_e2ee_message_group("g888001", "BA_0x04_SENDER_KEY_CT", 2002)
+            .await
+            .unwrap();
+        client
+            .send_e2ee_receipt(false, E2eeReceiptKind::Delivered, json!({ "msgInfos": "[]" }))
+            .await
+            .unwrap();
+        client
+            .send_e2ee_receipt(true, E2eeReceiptKind::Seen, json!({ "msgInfos": "[]" }))
+            .await
+            .unwrap();
+
+        let kick_resp = client.ping_active(1).await.unwrap();
+        assert_eq!(kick_resp["error_code"].as_i64(), Some(600));
+        assert!(ZaloApiClient::is_kickout_response(&kick_resp));
+        assert!(kick_resp.get("data").is_none());
+
+        client.get_me().await.unwrap();
+        client.get_group_list_v4().await.unwrap();
+        assert!(
+            client.cookie_header_for_ws().contains("zpw_grp_ck=grp_cookie_777"),
+            "get_group_list_v4 must record Set-Cookie headers"
+        );
+
+        client.keep_alive().await.unwrap();
+        client.renew_session("rnw_tok_1").await.unwrap();
+        client.send_delivered_v2(false, json!([])).await.unwrap();
+        client.send_seen_v2(true, json!([])).await.unwrap();
+        client.get_group_history("g888001", 30).await.unwrap();
+        client.get_cloud_recent("g888001", "0", 50).await.unwrap();
+        client.get_profiles_v2(&["222222".into()], 0, Language::Vietnamese).await.unwrap();
+        client.create_group_v2("Nhóm Rust", &["222222".into()], 3001, Language::Vietnamese).await.unwrap();
+        client.update_pinned_convs(&["222222".into()], 1, 0).await.unwrap();
+        client.vote_poll(77, &[1, 2]).await.unwrap();
+        client.list_quick_messages(0, Language::Vietnamese).await.unwrap();
+        client.ai_translate_manual("Hello", "vi", None).await.unwrap();
+
+        let dl = client.download_bytes(&format!("{base_http}/cdn/avatar.png")).await.unwrap();
+        assert_eq!(&dl[..4], b"\x89PNG");
+
+        client.logout().await.unwrap();
+        assert!(client.cookie_header_for_ws().is_empty(), "logout must clear cookies");
+        assert!(client.uid().is_none(), "logout must clear uid");
+        assert!(client.send_text("222222", false, "should fail", 9999).await.is_err());
+
+        server.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        let find = |path: &str| {
+            reqs.iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("missing request to {path}"))
+        };
+
+        let rx1 = find("/api/message/reaction");
+        let p = rx1.decrypted_params.as_ref().unwrap();
+        assert_eq!(p["toid"], "222222");
+        let rl = p["react_list"].as_array().unwrap();
+        assert_eq!(rl.len(), 1);
+        assert!(rl[0]["clientId"].as_i64().is_some());
+        let inner_msg: Value = serde_json::from_str(rl[0]["message"].as_str().unwrap()).unwrap();
+        assert_eq!(inner_msg["rMsg"][0]["gMsgID"], "555001");
+        assert_eq!(inner_msg["rMsg"][0]["cMsgID"].as_i64(), Some(1733600001));
+        assert_eq!(inner_msg["rIcon"], "/-heart");
+        assert_eq!(inner_msg["rType"], 5);
+        assert_eq!(inner_msg["source"], 6);
+
+        let rxg = find("/api/group/reaction");
+        assert_eq!(rxg.decrypted_params.as_ref().unwrap()["grid"], "888001");
+
+        let todo = find("/api/board/personal/todo/create").decrypted_params.as_ref().unwrap();
+        assert_eq!(todo["content"], "Hoàn thành parity");
+        assert_eq!(todo["description"], "Chi tiết công việc");
+        assert_eq!(todo["assignees"].as_str().unwrap(), r#"["222222","333333"]"#);
+        assert_eq!(todo["dueDate"].as_i64(), Some(1735000000000));
+        assert_eq!(todo["extra"], "{}");
+        assert_eq!(todo["dateDefaultType"], 0);
+        assert_eq!(todo["status"], 0);
+        assert_eq!(todo["watchers"], "[]");
+        assert_eq!(todo["schedule"], "");
+        assert_eq!(todo["src"], -1);
+        assert_eq!(todo["imei"], "imei-wire-test");
+
+        let poll = find("/api/poll/create").decrypted_params.as_ref().unwrap();
+        assert_eq!(poll["group_id"], "888001");
+        assert_eq!(poll["question"], "Ăn gì trưa nay?");
+        assert_eq!(poll["allow_multi_choices"], true);
+        assert_eq!(poll["allow_add_new_option"], true);
+        assert_eq!(poll["is_anonymous"], true);
+        assert_eq!(poll["is_hide_vote_preview"], true);
+        assert_eq!(poll["poll_type"], 0);
+        assert_eq!(poll["expired_time"], 0);
+        assert_eq!(poll["pinAct"], false);
+        assert_eq!(poll["src"], 0);
+
+        let q1 = find("/api/message/quote").decrypted_params.as_ref().unwrap();
+        assert_eq!(q1["toid"], "222222");
+        assert_eq!(q1["qmsgType"].as_i64(), Some(cli_msg_type::PHOTO as i64));
+        assert_eq!(q1["qmsgTTL"], 0);
+        assert_eq!(q1["qmsgAttach"], "{}");
+        assert_eq!(q1["ttl"], 0);
+
+        let qg = find("/api/group/quote").decrypted_params.as_ref().unwrap();
+        assert_eq!(qg["grid"], "888001");
+        assert_eq!(qg["qmsgType"].as_i64(), Some(cli_msg_type::PHOTO as i64));
+        assert_eq!(qg["visibility"], 0);
+        assert_eq!(qg["language"], "vi");
+
+        let sms = find("/api/message/sms").decrypted_params.as_ref().unwrap();
+        assert_eq!(sms["ttl"], 0);
+        let stk = find("/api/message/sticker").decrypted_params.as_ref().unwrap();
+        assert_eq!(stk["ttl"], 0);
+        assert_eq!(stk["stickerId"], 42);
+
+        let e1 = find("/api/e2ee/pc/message/sms").decrypted_params.as_ref().unwrap();
+        assert_eq!(e1["destType"], 3);
+        assert_eq!(e1["threadId"], "222222");
+        assert_eq!(e1["clientId"], 2001);
+        let lp: Value = serde_json::from_str(e1["listParams"].as_str().unwrap()).unwrap();
+        assert_eq!(lp[0]["message"], "BASE64_DR_CT");
+
+        let eg = find("/api/e2ee/pc/group/sms").decrypted_params.as_ref().unwrap();
+        assert_eq!(eg["grid"], "888001");
+        assert_eq!(eg["clientId"], 2002);
+        assert_eq!(eg["message"], "BA_0x04_SENDER_KEY_CT");
+        assert_eq!(eg["visibility"], 0);
+
+        let me_req = find("/api/social/profile/me");
+        assert_eq!(
+            me_req.query.get("os").map(|s| s.as_str()),
+            Some("8"),
+            "get_me must send os=8 (OS_CODE_LINUX)"
+        );
+
+        let lo = find("/api/login/logOut");
+        assert_eq!(lo.method, "GET");
+        assert!(lo.query.get("time").and_then(|s| s.parse::<i64>().ok()).is_some());
+        assert_eq!(
+            lo.query.get("client_version").map(|s| s.as_str()),
+            Some(client_type::CLIENT_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            lo.query.get("type").map(|s| s.as_str()),
+            Some(client_type::API_TYPE_DESKTOP.to_string().as_str())
+        );
+        assert_eq!(lo.query.get("imei").map(|s| s.as_str()), Some("imei-wire-test"));
+        assert_eq!(lo.query.get("computer_name").map(|s| s.as_str()), Some("LinuxPC"));
+    }
+
+    #[tokio::test]
+    async fn test_mock_http_19000_unencrypted_fallback_and_send2me_id() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use serde_json::json;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::models::Language;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_http = format!("http://{addr}");
+        let enk_b64 = B64.encode([0x44u8; 32]);
+        let enk_srv = enk_b64.clone();
+
+        let server = tokio::spawn(async move {
+            let mut reqqr_hits = 0u32;
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((_method, target, _hdrs, _body)) = read_full_http_request(&mut sock).await else {
+                    continue;
+                };
+                let (path, qstr) = target.split_once('?').unwrap_or((target.as_str(), ""));
+                let q = parse_kv_pairs(qstr);
+
+                let resp_body = match path {
+                    "/api/login/reqqr" => {
+                        reqqr_hits += 1;
+                        if reqqr_hits == 1 {
+                            assert!(q.contains_key("zcid"), "1st attempt must use ParamsEncryptor");
+                            json!({ "error_code": 19000, "error_message": "Disable encrypt" }).to_string()
+                        } else {
+                            assert!(!q.contains_key("zcid"), "2nd attempt must be unencrypted");
+                            assert_eq!(q.get("imei").map(|s| s.as_str()), Some("imei-19000"));
+                            assert!(q.contains_key("signkey"));
+                            json!({
+                                "error_code": 0,
+                                "data": {
+                                    "token_id": "qr_plain_ok",
+                                    "base64_qr": "AA==",
+                                    "chk_wait_scan": "http://localhost/s",
+                                    "chk_wait_cfirm": "http://localhost/c",
+                                    "qr_timeout": 120,
+                                    "qr_retry": 2
+                                }
+                            })
+                            .to_string()
+                        }
+                    }
+                    "/api/login/getLoginInfo" => {
+                        assert!(!q.contains_key("zcid"));
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "uid": 776655,
+                                "send2me_id": "s2m_776655",
+                                "zpw_enk": enk_srv,
+                                "zpw_sek": "sek_plain_ok",
+                                "zpw_ws": []
+                            }
+                        })
+                        .to_string()
+                    }
+                    _ => json!({ "error_code": 404 }).to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-19000".into(), "Linux".into()).unwrap();
+        client.override_endpoints(all_endpoints_to(&base_http));
+        assert!(client.encrypt_param_enabled());
+
+        let qr = client.request_qr(Language::Vietnamese).await.unwrap();
+        assert_eq!(qr.token_id, "qr_plain_ok");
+        assert!(!client.encrypt_param_enabled(), "19000 must disable encrypt_param_enabled");
+
+        let sess = client.get_login_info(Language::Vietnamese, None).await.unwrap();
+        assert_eq!(sess.uid, "776655");
+        assert_eq!(client.send2me_id().as_deref(), Some("s2m_776655"));
+        assert_eq!(client.session_meta().send2me_id.as_deref(), Some("s2m_776655"));
+
+        let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+    }
+
+    #[tokio::test]
+    async fn test_mock_ws_zalo_26_11_12_full_realtime_parity() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::{encrypt_type, msg_type};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/ws");
+        let cipher_key_b64 = B64.encode([0x6Bu8; 32]);
+
+        let client_frames: Arc<Mutex<Vec<WireFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let cf_srv = client_frames.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            let send_double = |cmd: i32, sub_cmd: i32, inner_data: serde_json::Value, announce: Option<&str>| {
+                let double_env = json!({
+                    "error_code": 0,
+                    "error_message": "Successful.",
+                    "data": inner_data,
+                });
+                WireFrame::encode_server_frame(
+                    cmd,
+                    sub_cmd,
+                    &double_env,
+                    encrypt_type::AES_GCM_ZLIB,
+                    Some(&cipher_key_b64),
+                    announce,
+                )
+                .unwrap()
+            };
+
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::AUTHEN,
+                    1,
+                    json!({
+                        "uid": 99887766,
+                        "qCmds": [{ "cmd": 510, "subCmd": 1 }],
+                        "ctrl_qCmds": [{ "cmd": 603, "subCmd": 1 }]
+                    }),
+                    Some(&cipher_key_b64),
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::PUSH_MSG_1_1,
+                    1,
+                    json!({
+                        "msgs": [
+                            {
+                                "msgId": 90001001i64,
+                                "cliMsgId": 1733600001i64,
+                                "uidFrom": 222222i64,
+                                "idTo": 99887766i64,
+                                "dName": "Trần Bình",
+                                "msgType": "webchat",
+                                "content": "Chào bạn từ peer!",
+                                "ts": 1733600001000i64
+                            },
+                            {
+                                "msgId": 90001002i64,
+                                "cliMsgId": 1733600002i64,
+                                "uidFrom": "222222",
+                                "idTo": "99887766",
+                                "dName": "Trần Bình",
+                                "msgType": "chat.photo",
+                                "content": {
+                                    "title": "sunset.jpg",
+                                    "href": "https://cdn.zalo.me/sunset.jpg",
+                                    "thumb": "https://cdn.zalo.me/sunset_t.jpg",
+                                    "params": "{\"width\":1920,\"height\":1080}"
+                                },
+                                "ts": 1733600002000i64
+                            },
+                            {
+                                "msgId": 90001003i64,
+                                "cliMsgId": 1733600003i64,
+                                "uidFrom": "0",
+                                "idTo": "222222",
+                                "dName": "Me",
+                                "msgType": "webchat",
+                                "content": "Đồng bộ từ điện thoại",
+                                "ts": 1733600003000i64
+                            },
+                            {
+                                "msgId": 90001004i64,
+                                "cliMsgId": 1733600004i64,
+                                "uidFrom": "0",
+                                "idTo": "0",
+                                "dName": "Cloud của tôi",
+                                "msgType": "webchat",
+                                "content": "Ghi chú Cloud",
+                                "ts": 1733600004000i64
+                            },
+                            {
+                                "msgId": 90001005i64,
+                                "cliMsgId": 1733600005i64,
+                                "uidFrom": "222222",
+                                "idTo": "99887766",
+                                "msgType": "chat.undo",
+                                "content": "{\"globalMsgId\":90001001,\"cliMsgId\":1733600001}",
+                                "ts": 1733600005000i64
+                            }
+                        ]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::PUSH_STATUS_1_1,
+                    1,
+                    json!({
+                        "delivereds": [{ "msgId": 90001003i64, "threadId": "222222", "seen": 0, "deliveredUids": ["222222"] }],
+                        "seens": [{ "msgId": "90001003", "idTo": "222222" }]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::PUSH_STATUS_GROUP,
+                    1,
+                    json!({
+                        "groupSeens": [{ "groupId": 888001i64, "msgId": 777001i64, "seenUids": ["222222"] }]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::CTRL_ACTION,
+                    1,
+                    json!({
+                        "actions": [
+                            { "act_type": "typing", "act": "typing", "data": "\"uid\":\"222222\",\"ts\":\"1733600000000\"" },
+                            { "act_type": "typing", "act": "gtyping", "data": "\"uid\":\"333333\",\"gid\":\"888001\",\"ts\":\"1733600000000\"" },
+                            { "act_type": "profile", "act": "online_status", "data": "{\"uid\":\"222222\",\"lastOnline\":1733600099000}" }
+                        ]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::CTRL_PUSH_REACT,
+                    1,
+                    json!({
+                        "reacts": [{
+                            "uidFrom": "222222",
+                            "idTo": "99887766",
+                            "content": "{\"rMsg\":[{\"gMsgID\":\"90001003\",\"cMsgID\":1733600003}],\"rIcon\":\"/-heart\",\"rType\":5}"
+                        }],
+                        "reactGroups": [{
+                            "uidFrom": "333333",
+                            "idTo": "888001",
+                            "content": "{\"rMsg\":[{\"gMsgID\":\"777001\",\"cMsgID\":1}],\"rIcon\":\"\",\"rType\":-1}"
+                        }]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::CTRL_PUSH_CTRL,
+                    1,
+                    json!({
+                        "controls": [
+                            {
+                                "controlId": 10001,
+                                "content": "{\"act_type\":\"voip\",\"act\":\"ring\",\"data\":{\"callId\":\"call_77\",\"fromUid\":\"222222\"}}"
+                            },
+                            {
+                                "controlId": 10002,
+                                "content": { "act_type": "group", "act": "join", "data": { "groupId": "888001" } }
+                            },
+                            {
+                                "controlId": 10003,
+                                "content": { "act_type": "fr", "act": "accept", "data": { "uid": "444444" } }
+                            }
+                        ]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let ids_25: Vec<serde_json::Value> = (1..=25)
+                .map(|i| json!({ "msgId": 50000 + i, "actionId": 60000 + i }))
+                .collect();
+            ws.send(WsMsg::Binary(
+                send_double(
+                    signal_cmd::HAS_MSG,
+                    1,
+                    json!({
+                        "queueId": { "cmd": 510, "subCmd": 1, "queueName": "q_1_1" },
+                        "ids": ids_25
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                send_double(signal_cmd::E2EE_RECEIVE_ONEONE, 1, json!({ "msgs": [{ "msgId": "e1" }] }), None).into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMsg::Binary(
+                send_double(signal_cmd::E2EE_RECEIVE_GROUP, 1, json!({ "groupMsgs": [{ "msgId": "eg1" }] }), None).into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMsg::Binary(
+                send_double(signal_cmd::CLOUD_PUSH, 1, json!({ "cloudEvent": "sync" }), None).into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMsg::Binary(
+                send_double(signal_cmd::CLEAR_UNREADS_1_1, 1, json!({ "clearUnreads": [{ "uid": "222222" }] }), None).into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut pull_510_count = 0u32;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let WsMsg::Binary(bytes) = msg {
+                    if let Ok(f) = WireFrame::decode_raw(&bytes) {
+                        cf_srv.lock().unwrap().push(f.clone());
+                        if f.cmd as i32 == signal_cmd::PULL_MSG_1_1 {
+                            pull_510_count += 1;
+                            if pull_510_count == 1 {
+                                ws.send(WsMsg::Binary(
+                                    send_double(
+                                        signal_cmd::PULL_MSG_1_1,
+                                        1,
+                                        json!({
+                                            "more": true,
+                                            "lastActionId": "5001",
+                                            "msgs": [{
+                                                "msgId": "off_msg_1",
+                                                "uidFrom": "222222",
+                                                "idTo": "99887766",
+                                                "msgType": "webchat",
+                                                "content": "Tin nhắn offline trang 1"
+                                            }]
+                                        }),
+                                        None,
+                                    )
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            } else {
+                                ws.send(WsMsg::Binary(
+                                    send_double(
+                                        signal_cmd::PULL_MSG_1_1,
+                                        1,
+                                        json!({
+                                            "more": false,
+                                            "lastActionId": "5002",
+                                            "msgs": [{
+                                                "msgId": "off_msg_2",
+                                                "uidFrom": "222222",
+                                                "idTo": "99887766",
+                                                "msgType": "webchat",
+                                                "content": "Tin nhắn offline trang 2"
+                                            }]
+                                        }),
+                                        None,
+                                    )
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![ws_url],
+                cookie_header: "zpw_sek=live".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(0),
+            }
+            .with_uid("99887766")
+            .with_send2me_id("cloud_of_me"),
+        );
+
+        let mut events = Vec::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                Some(ev) = rx.recv() => {
+                    events.push(ev);
+                    let has_off_p2 = events.iter().any(|e| matches!(e, RealtimeEvent::IncomingMessage(m) if m.msg_id == "off_msg_2"));
+                    let has_clear = events.iter().any(|e| matches!(e, RealtimeEvent::ClearUnreads { .. }));
+                    if has_off_p2 && has_clear && events.len() >= 20 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        break;
+                    }
+                }
+            }
+        }
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::AuthenticatedQueues { q_cmds, ctrl_q_cmds }
+                if q_cmds.len() == 1 && ctrl_q_cmds.len() == 1
+        )));
+
+        let peer_msg = events
+            .iter()
+            .find_map(|e| match e {
+                RealtimeEvent::IncomingMessage(m) if m.msg_id == "90001001" => Some(m),
+                _ => None,
+            })
+            .expect("missing peer webchat message");
+        assert_eq!(peer_msg.conv_id, "222222");
+        assert!(!peer_msg.is_outgoing);
+        assert_eq!(peer_msg.msg_type, msg_type::TEXT);
+        assert_eq!(peer_msg.cli_msg_id, "1733600001");
+
+        let photo_msg = events
+            .iter()
+            .find_map(|e| match e {
+                RealtimeEvent::IncomingMessage(m) if m.msg_id == "90001002" => Some(m),
+                _ => None,
+            })
+            .expect("missing chat.photo message");
+        assert_eq!(photo_msg.msg_type, msg_type::PHOTO);
+        let att = photo_msg.attachment.as_ref().expect("expected Attachment");
+        assert_eq!(att.url.as_deref(), Some("https://cdn.zalo.me/sunset.jpg"));
+        assert_eq!(att.width, Some(1920));
+        assert_eq!(att.height, Some(1080));
+
+        let sync_out = events
+            .iter()
+            .find_map(|e| match e {
+                RealtimeEvent::IncomingMessage(m) if m.msg_id == "90001003" => Some(m),
+                _ => None,
+            })
+            .expect("missing multi-device outgoing sync message");
+        assert_eq!(sync_out.conv_id, "222222");
+        assert!(sync_out.is_outgoing);
+
+        let cloud_self = events
+            .iter()
+            .find_map(|e| match e {
+                RealtimeEvent::IncomingMessage(m) if m.msg_id == "90001004" => Some(m),
+                _ => None,
+            })
+            .expect("missing Cloud self-message");
+        assert_eq!(cloud_self.conv_id, "cloud_of_me");
+        assert!(cloud_self.is_outgoing);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::MessageRecalled { conv_id, msg_id }
+                if conv_id == "222222" && msg_id == "90001001"
+        )));
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::MessageStatusUpdate { conv_id, msg_id, status }
+                if conv_id == "222222" && msg_id == "90001003" && *status == msg_type::STATUS_DELIVERED
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::MessageStatusUpdate { conv_id, msg_id, status }
+                if conv_id == "222222" && msg_id == "90001003" && *status == msg_type::STATUS_SEEN
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::MessageStatusUpdate { conv_id, msg_id, status }
+                if conv_id == "g888001" && msg_id == "777001" && *status == msg_type::STATUS_SEEN
+        )));
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::TypingIndicator { conv_id, user_id, is_typing: true }
+                if conv_id == "222222" && user_id == "222222"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::TypingIndicator { conv_id, user_id, is_typing: true }
+                if conv_id == "g888001" && user_id == "333333"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::FriendPresence { user_id, is_online: true, last_seen_ms: 1733600099000 }
+                if user_id == "222222"
+        )));
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::ReactionUpdate { conv_id, reaction }
+                if conv_id == "222222" && reaction.msg_id == "90001003" && reaction.icon == "/-heart"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::ReactionRemoved { conv_id, msg_id, user_id, .. }
+                if conv_id == "g888001" && msg_id == "777001" && user_id == "333333"
+        )));
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::CallSignal { call_id, from_uid, action, .. }
+                if call_id == "call_77" && from_uid == "222222" && action == "ring"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::ControlEvent { control_id, act_type, act, .. }
+                if control_id == "10002" && act_type == "group" && act == "join"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::ControlEvent { control_id, act_type, act, .. }
+                if control_id == "10003" && act_type == "fr" && act == "accept"
+        )));
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::HasMessages { queue_id, ids } if queue_id == "q_1_1" && ids.len() == 25
+        )));
+        assert!(events.iter().any(|e| matches!(e, RealtimeEvent::E2eeFrame { cmd: 551, .. })));
+        assert!(events.iter().any(|e| matches!(e, RealtimeEvent::E2eeFrame { cmd: 552, .. })));
+        assert!(events.iter().any(|e| matches!(e, RealtimeEvent::CloudPush { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::ClearUnreads { conv_id, is_group: false } if conv_id == "222222"
+        )));
+        assert!(events.iter().any(|e| matches!(e, RealtimeEvent::IncomingMessage(m) if m.msg_id == "off_msg_2")));
+
+        let sent = client_frames.lock().unwrap().clone();
+        let pulls_510: Vec<&WireFrame> = sent
+            .iter()
+            .filter(|f| f.cmd as i32 == signal_cmd::PULL_MSG_1_1)
+            .collect();
+        assert_eq!(pulls_510.len(), 2, "expected 2 paginated PULL_MSG_1_1 frames");
+        assert_eq!(pulls_510[0].data["first"], true);
+        assert_eq!(pulls_510[0].data["lastId"], "1");
+        assert_eq!(pulls_510[1].data["first"], false);
+        assert_eq!(pulls_510[1].data["lastId"], "5001");
+
+        assert!(
+            sent.iter().any(|f| f.cmd as i32 == signal_cmd::CTRL_PULL_CTRL && f.data["first"] == true),
+            "expected automatic CTRL_PULL_CTRL (603) pull frame"
+        );
+
+        let get_msgs: Vec<&WireFrame> = sent
+            .iter()
+            .filter(|f| f.cmd as i32 == signal_cmd::GET_MSG)
+            .collect();
+        assert_eq!(get_msgs.len(), 2, "25 HAS_MSG IDs must split into 2 GET_MSG chunks (20 + 5)");
+        assert_eq!(get_msgs[0].sub_cmd, 0);
+        assert_eq!(get_msgs[0].data["ids"].as_array().unwrap().len(), 20);
+        assert_eq!(get_msgs[1].data["ids"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_mock_ws_auth_expired_on_kickout_600_and_close_3000_stops_reconnect() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::SinkExt;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::encrypt_type;
+
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ws_url = format!("ws://{addr}/ws");
+            let key = B64.encode([0x71u8; 32]);
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_srv = accepts.clone();
+
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    acc_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut ws = accept_async(stream).await.unwrap();
+                    let kick = WireFrame::encode_server_frame(
+                        signal_cmd::AUTHEN,
+                        1,
+                        &json!({ "error_code": 600, "error_message": "Kickout" }),
+                        encrypt_type::AES_GCM_ZLIB,
+                        Some(&key),
+                        Some(&key),
+                    )
+                    .unwrap();
+                    let _ = ws.send(WsMsg::Binary(kick.into())).await;
+                }
+            });
+
+            let (handle, mut rx) = socket::spawn_socket_engine(socket::SocketConfig {
+                ws_urls: vec![ws_url],
+                cookie_header: "zpw_sek=expired".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(5),
+            });
+
+            let mut saw_expired = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    ev = rx.recv() => match ev {
+                        Some(RealtimeEvent::AuthExpired) => {
+                            saw_expired = true;
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+            }
+            handle.shutdown();
+            srv.abort();
+            assert!(saw_expired, "expected RealtimeEvent::AuthExpired on error_code 600");
+            assert_eq!(accepts.load(Ordering::SeqCst), 1, "reconnect loop MUST stop after kickout 600");
+        }
+
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ws_url = format!("ws://{addr}/ws");
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_srv = accepts.clone();
+
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    acc_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut ws = accept_async(stream).await.unwrap();
+                    let _ = ws
+                        .send(WsMsg::Close(Some(CloseFrame {
+                            code: CloseCode::Library(3000),
+                            reason: "NOT_AUTHENTICATED".into(),
+                        })))
+                        .await;
+                }
+            });
+
+            let (handle, mut rx) = socket::spawn_socket_engine(socket::SocketConfig {
+                ws_urls: vec![ws_url],
+                cookie_header: "zpw_sek=bad".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(5),
+            });
+
+            let mut saw_expired = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    ev = rx.recv() => match ev {
+                        Some(RealtimeEvent::AuthExpired) => {
+                            saw_expired = true;
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+            }
+            handle.shutdown();
+            srv.abort();
+            assert!(saw_expired, "expected RealtimeEvent::AuthExpired on WS close 3000");
+            assert_eq!(accepts.load(Ordering::SeqCst), 1, "reconnect loop MUST stop after close 3000");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mock_ws_ping_timeout_triggers_reconnect() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::encrypt_type;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/ws");
+        let key = B64.encode([0x55u8; 32]);
+        let connects = Arc::new(AtomicUsize::new(0));
+        let conn_srv = connects.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let n = conn_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let k = key.clone();
+                tokio::spawn(async move {
+                    let mut ws = accept_async(stream).await.unwrap();
+                    let auth = WireFrame::encode_server_frame(
+                        signal_cmd::AUTHEN,
+                        1,
+                        &json!({ "uid": "ping_uid" }),
+                        encrypt_type::AES_GCM_ZLIB,
+                        Some(&k),
+                        Some(&k),
+                    )
+                    .unwrap();
+                    let _ = ws.send(WsMsg::Binary(auth.into())).await;
+                    while let Some(Ok(WsMsg::Binary(bytes))) = ws.next().await {
+                        if n >= 2 {
+                            if let Ok(f) = WireFrame::decode_raw(&bytes) {
+                                if f.cmd as i32 == signal_cmd::PING {
+                                    let pong = WireFrame::with_sub_cmd(signal_cmd::PING, 1, f.data).encode();
+                                    let _ = ws.send(WsMsg::Binary(pong.into())).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![ws_url],
+                cookie_header: "zpw_sek=test".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(2),
+            }
+            .with_ping_timeout_ms(120),
+        );
+
+        let mut saw_timeout_disconnect = false;
+        let mut saw_second_connect = false;
+        let mut auth_count = 0usize;
+        let deadline = tokio::time::sleep(Duration::from_secs(4));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                Some(ev) = rx.recv() => match ev {
+                    RealtimeEvent::Authenticated { .. } => {
+                        auth_count += 1;
+                        if auth_count == 1 {
+                            handle
+                                .send_frame(WireFrame::new(signal_cmd::PING, json!({ "eventId": 7777 })))
+                                .unwrap();
+                        } else {
+                            saw_second_connect = true;
+                            break;
+                        }
+                    }
+                    RealtimeEvent::Disconnected { reason } if reason.contains("PING_TIMEOUT") => {
+                        saw_timeout_disconnect = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        handle.shutdown();
+        srv.abort();
+        assert!(saw_timeout_disconnect, "expected PING_TIMEOUT disconnect");
+        assert!(saw_second_connect, "expected automatic reconnect after PING_TIMEOUT");
+        assert!(connects.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_mock_ws_rich_content_clear_react_pong_event_id_and_max_conn() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::{encrypt_type, msg_type};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/ws");
+        let key = B64.encode([0x49u8; 32]);
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let enc = |cmd: i32, data: serde_json::Value, ann: Option<&str>| {
+                WireFrame::encode_server_frame(
+                    cmd,
+                    1,
+                    &json!({ "error_code": 0, "data": data }),
+                    encrypt_type::AES_GCM_ZLIB,
+                    Some(&key),
+                    ann,
+                )
+                .unwrap()
+            };
+
+            ws.send(WsMsg::Binary(enc(signal_cmd::AUTHEN, json!({ "uid": "99887766" }), Some(&key)).into()))
+                .await
+                .unwrap();
+
+            ws.send(WsMsg::Binary(
+                enc(
+                    signal_cmd::PUSH_MSG_GROUP,
+                    json!({
+                        "groupMsgs": [
+                            {
+                                "msgId": "g_vid_1",
+                                "uidFrom": "222222",
+                                "idTo": "888001",
+                                "msgType": "chat.video.msg",
+                                "content": {
+                                    "title": "clip.mp4",
+                                    "href": "https://cdn.zalo.me/clip.mp4",
+                                    "thumb": "https://cdn.zalo.me/clip.jpg",
+                                    "params": "{\"duration\":12000,\"fileSize\":524288}"
+                                },
+                                "quote": {
+                                    "globalMsgId": "q_10",
+                                    "cliMsgId": "qc_10",
+                                    "ownerId": "333333",
+                                    "fromD": "Lan",
+                                    "msg": "Gửi clip đi",
+                                    "cliMsgType": 1,
+                                    "ts": 1733600000000i64
+                                },
+                                "mentions": "[{\"uid\":\"333333\",\"pos\":0,\"len\":4,\"dName\":\"Lan\"}]"
+                            },
+                            {
+                                "msgId": "g_file_1",
+                                "uidFrom": "222222",
+                                "idTo": "888001",
+                                "msgType": "share.file",
+                                "content": { "title": "report.pdf", "href": "https://cdn.zalo.me/report.pdf", "params": "{\"fileSize\":1024}" }
+                            },
+                            {
+                                "msgId": "g_voice_1",
+                                "uidFrom": "222222",
+                                "idTo": "888001",
+                                "msgType": "chat.voice",
+                                "content": { "href": "https://cdn.zalo.me/v.aac", "params": "{\"duration\":7}" }
+                            },
+                            {
+                                "msgId": "g_stk_1",
+                                "uidFrom": "222222",
+                                "idTo": "888001",
+                                "msgType": "chat.sticker",
+                                "content": { "id": 9901, "catId": 12 }
+                            },
+                            {
+                                "msgId": "g_poll_1",
+                                "uidFrom": "222222",
+                                "idTo": "888001",
+                                "msgType": "group.poll",
+                                "content": {
+                                    "poll_id": 505,
+                                    "question": "Họp lúc mấy giờ?",
+                                    "options": [
+                                        { "option_id": 1, "content": "9h", "voters": ["222222"] },
+                                        { "option_id": 2, "content": "10h", "voters": [] }
+                                    ],
+                                    "allow_multi_choices": true,
+                                    "is_anonymous": false
+                                }
+                            }
+                        ]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            ws.send(WsMsg::Binary(
+                enc(
+                    signal_cmd::CTRL_PUSH_CLEAR_REACT,
+                    json!({
+                        "reacts": [{
+                            "uidFrom": "222222",
+                            "idTo": "99887766",
+                            "content": "{\"rMsg\":[{\"gMsgID\":\"m_clear_1\"}],\"rIcon\":\"/-heart\",\"rType\":5}"
+                        }]
+                    }),
+                    None,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            while let Some(Ok(WsMsg::Binary(bytes))) = ws.next().await {
+                if let Ok(f) = WireFrame::decode_raw(&bytes) {
+                    if f.cmd as i32 == signal_cmd::PING {
+                        let wrong = WireFrame::with_sub_cmd(signal_cmd::PING, 1, json!({ "eventId": 999999 })).encode();
+                        let _ = ws.send(WsMsg::Binary(wrong.into())).await;
+                        let exact = WireFrame::with_sub_cmd(signal_cmd::PING, 1, f.data).encode();
+                        let _ = ws.send(WsMsg::Binary(exact.into())).await;
+                        let max_conn = enc(signal_cmd::MAX_CONNECTION, json!({}), None);
+                        let _ = ws.send(WsMsg::Binary(max_conn.into())).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![ws_url],
+                cookie_header: "zpw_sek=t".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(3),
+            }
+            .with_uid("99887766"),
+        );
+
+        let mut events = Vec::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                ev = rx.recv() => match ev {
+                    Some(e) => {
+                        if matches!(e, RealtimeEvent::Authenticated { .. }) {
+                            handle.send_frame(WireFrame::new(signal_cmd::PING, json!({ "eventId": 4242 }))).unwrap();
+                        }
+                        events.push(e);
+                    }
+                    None => break,
+                }
+            }
+        }
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        let find_msg = |id: &str| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    RealtimeEvent::IncomingMessage(m) if m.msg_id == id => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing msg {id}"))
+        };
+
+        let vid = find_msg("g_vid_1");
+        assert_eq!(vid.conv_id, "g888001");
+        assert_eq!(vid.msg_type, msg_type::VIDEO);
+        assert_eq!(vid.attachment.as_ref().unwrap().duration_secs, Some(12));
+        assert_eq!(vid.attachment.as_ref().unwrap().size_bytes, 524288);
+        assert_eq!(vid.quote.as_ref().unwrap().msg_id, "q_10");
+        assert_eq!(vid.mentions.len(), 1);
+        assert_eq!(vid.mentions[0].uid, "333333");
+
+        let file = find_msg("g_file_1");
+        assert_eq!(file.msg_type, msg_type::FILE);
+        assert_eq!(file.attachment.as_ref().unwrap().name, "report.pdf");
+
+        let voice = find_msg("g_voice_1");
+        assert_eq!(voice.msg_type, msg_type::VOICE);
+        assert_eq!(voice.attachment.as_ref().unwrap().duration_secs, Some(7));
+
+        let stk = find_msg("g_stk_1");
+        assert_eq!(stk.msg_type, msg_type::STICKER);
+        assert_eq!(stk.sticker_id.as_deref(), Some("9901"));
+
+        let poll = find_msg("g_poll_1");
+        assert_eq!(poll.msg_type, msg_type::POLL);
+        assert_eq!(poll.poll.as_ref().unwrap().id, "505");
+        assert_eq!(poll.poll.as_ref().unwrap().options.len(), 2);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RealtimeEvent::ReactionRemoved { conv_id, msg_id, .. }
+                if conv_id == "222222" && msg_id == "m_clear_1"
+        )));
+        let pong_count = events.iter().filter(|e| matches!(e, RealtimeEvent::Pong { .. })).count();
+        assert_eq!(pong_count, 1, "stale mismatched PONG eventId must be ignored, exact eventId emits 1 Pong");
+        assert!(events.iter().any(|e| matches!(e, RealtimeEvent::AuthExpired)));
     }
 }
