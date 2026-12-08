@@ -215,8 +215,9 @@ pub fn spawn_socket_engine_on(
         const BACKOFF_MS: [u64; 5] = [1000, 3000, 8000, 15000, 30000];
 
         loop {
-            if shutdown_rx.try_recv().is_ok() {
-                break;
+            match shutdown_rx.try_recv() {
+                Ok(()) | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {}
             }
             if config.ws_urls.is_empty() {
                 let _ = event_tx.send(RealtimeEvent::Disconnected {
@@ -226,13 +227,14 @@ pub fn spawn_socket_engine_on(
             }
 
             let raw_ep = &config.ws_urls[endpoint_idx % config.ws_urls.len()];
-            let sep = if raw_ep.contains('?') { '&' } else { '?' };
             let now_ms = Utc::now().timestamp_millis();
-            let full_url = format!(
-                "{raw_ep}{sep}zpw_ver={}&zpw_type={}&t={now_ms}",
-                client_type::CLIENT_VERSION,
-                client_type::API_TYPE_DESKTOP
-            );
+            let full_url = match build_ws_url(raw_ep, now_ms) {
+                Ok(u) => u,
+                Err(e) => {
+                    warn!("Invalid WebSocket endpoint ({raw_ep}): {e}");
+                    break;
+                }
+            };
 
             debug!("Connecting Zalo WebSocket: {full_url}");
             let req = match build_ws_request(&full_url, &config.domain, &config.cookie_header) {
@@ -243,7 +245,12 @@ pub fn spawn_socket_engine_on(
                 }
             };
 
-            match tokio_tungstenite::connect_async(req).await {
+            let connect_res = tokio::select! {
+                _ = shutdown_rx.recv() => break,
+                res = tokio_tungstenite::connect_async(req) => res,
+            };
+
+            match connect_res {
                 Ok((mut ws, _)) => {
                     info!("Zalo WebSocket connected to {raw_ep}");
                     retry_count = 0;
@@ -734,12 +741,30 @@ fn parse_maybe_json(v: &Value) -> Value {
     v.clone()
 }
 
+fn build_ws_url(raw_ep: &str, now_ms: i64) -> Result<String> {
+    let mut parsed = url::Url::parse(raw_ep.trim()).context("parse WS endpoint URL")?;
+    if parsed.path().is_empty() {
+        parsed.set_path("/");
+    }
+    parsed
+        .query_pairs_mut()
+        .append_pair("zpw_ver", &client_type::CLIENT_VERSION.to_string())
+        .append_pair("zpw_type", &client_type::API_TYPE_DESKTOP.to_string())
+        .append_pair("t", &now_ms.to_string());
+    Ok(parsed.into())
+}
+
 fn build_ws_request(
     url: &str,
     domain: &str,
     cookie_header: &str,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
-    let mut req = url.into_client_request().context("build WS request")?;
+    let mut parsed = url::Url::parse(url.trim()).context("parse WS request URL")?;
+    if parsed.path().is_empty() {
+        parsed.set_path("/");
+    }
+    let normalized: String = parsed.into();
+    let mut req = normalized.into_client_request().context("build WS request")?;
     let headers = req.headers_mut();
     headers.insert(
         "User-Agent",

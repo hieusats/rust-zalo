@@ -5,8 +5,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use parking_lot::RwLock;
-use reqwest::cookie::Jar;
-use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -106,10 +106,48 @@ fn reaction_type_for_icon(r_icon: &str) -> i32 {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ClearableCookieJar(RwLock<Jar>);
+
+impl ClearableCookieJar {
+    pub(crate) fn add_cookie_str(&self, cookie: &str, url: &Url) {
+        self.0.read().add_cookie_str(cookie, url);
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.write() = Jar::default();
+    }
+}
+
+impl CookieStore for ClearableCookieJar {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        self.0.read().set_cookies(cookie_headers, url);
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        self.0.read().cookies(url)
+    }
+}
+
+fn host_covered_by_apex(host: &str, apex: &str) -> bool {
+    host.eq_ignore_ascii_case(apex)
+        || (host.len() > apex.len()
+            && host.as_bytes()[host.len() - apex.len()..].eq_ignore_ascii_case(apex.as_bytes())
+            && host.as_bytes()[host.len() - apex.len() - 1] == b'.')
+}
+
+#[derive(Debug, Clone)]
+pub struct DetachedLogout {
+    url: String,
+    cookie_header: String,
+    domain: String,
+    proxy_url: String,
+}
+
 #[derive(Clone)]
 pub struct ZaloApiClient {
     pub(crate) http: Client,
-    pub(crate) cookie_jar: Arc<Jar>,
+    pub(crate) cookie_jar: Arc<ClearableCookieJar>,
     pub(crate) state: Arc<RwLock<ApiState>>,
 }
 
@@ -140,7 +178,7 @@ impl ZaloApiClient {
         computer_name: String,
         proxy_url: Option<&str>,
     ) -> Result<Self> {
-        let cookie_jar = Arc::new(Jar::default());
+        let cookie_jar = Arc::new(ClearableCookieJar::default());
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(client_type::USER_AGENT));
         let origin = format!("https://chat.{domain}");
@@ -230,8 +268,6 @@ impl ZaloApiClient {
         val.get("error_code").and_then(|c| c.as_i64()) == Some(client_type::ERR_KICKOUT as i64)
     }
 
-    /// Mirror Electron's `$zelectron.setAppCookie(zpw_sek)` (`main.js`):
-    /// inject `zpw_sek` cookie across `zalo.me`, `chat.zalo.me`, `zaloapp.com`, and active auth host.
     pub fn set_app_cookie(&self, zpw_sek: &str) {
         let trimmed = zpw_sek.trim();
         if trimmed.is_empty() {
@@ -247,7 +283,6 @@ impl ZaloApiClient {
 
         for (base, dom) in [
             ("https://zalo.me/", "zalo.me"),
-            ("https://chat.zalo.me/", "chat.zalo.me"),
             ("https://zaloapp.com/", "zaloapp.com"),
         ] {
             if let Ok(url) = Url::parse(base) {
@@ -255,14 +290,24 @@ impl ZaloApiClient {
                     .add_cookie_str(&format!("zpw_sek={trimmed}; Domain={dom}; Path=/"), &url);
             }
         }
-        if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
-            self.cookie_jar
-                .add_cookie_str(&format!("zpw_sek={trimmed}; Domain={domain}; Path=/"), &url);
+        let custom_domain = !domain.eq_ignore_ascii_case("zalo.me")
+            && !domain.eq_ignore_ascii_case("zaloapp.com");
+        if custom_domain {
+            if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
+                self.cookie_jar
+                    .add_cookie_str(&format!("zpw_sek={trimmed}; Domain={domain}; Path=/"), &url);
+            }
         }
-        // Also attach directly to active auth host (supports custom domains & localhost tests)
         if let Ok(url) = Url::parse(&auth_url) {
-            self.cookie_jar
-                .add_cookie_str(&format!("zpw_sek={trimmed}; Path=/"), &url);
+            let covered = url.host_str().is_some_and(|h| {
+                host_covered_by_apex(h, "zalo.me")
+                    || host_covered_by_apex(h, "zaloapp.com")
+                    || (custom_domain && host_covered_by_apex(h, &domain))
+            });
+            if !covered {
+                self.cookie_jar
+                    .add_cookie_str(&format!("zpw_sek={trimmed}; Path=/"), &url);
+            }
         }
     }
 
@@ -314,66 +359,44 @@ impl ZaloApiClient {
             self.set_app_cookie(&zpw_sek);
         }
 
-        // Apply all remaining cookies into reqwest cookie_jar
         let ck_snapshot = self.state.read().cookies_map.clone();
         if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
             for (k, v) in &ck_snapshot {
+                if k == "zpw_sek" {
+                    continue;
+                }
                 self.cookie_jar
                     .add_cookie_str(&format!("{k}={v}; Domain={domain}; Path=/"), &url);
             }
         }
         if let Ok(url) = Url::parse(&auth_url) {
-            for (k, v) in &ck_snapshot {
-                self.cookie_jar
-                    .add_cookie_str(&format!("{k}={v}; Path=/"), &url);
+            let covered = url
+                .host_str()
+                .is_some_and(|h| host_covered_by_apex(h, &domain));
+            if !covered {
+                for (k, v) in &ck_snapshot {
+                    if k == "zpw_sek" {
+                        continue;
+                    }
+                    self.cookie_jar
+                        .add_cookie_str(&format!("{k}={v}; Path=/"), &url);
+                }
             }
         }
         Ok(())
     }
 
-    /// Clear all stored session credentials, ciphers, and cookies cleanly (e.g., on logout or kickout).
     pub fn clear_session(&self) {
-        let (domain, auth_url, prev_keys) = {
+        {
             let mut st = self.state.write();
-            let keys: Vec<String> = st.cookies_map.keys().cloned().collect();
             st.zpw_sek = None;
             st.zpw_enk = None;
             st.sek_cipher = None;
             st.uid = None;
             st.send2me_id = None;
             st.cookies_map.clear();
-            (st.endpoints.base_domain.clone(), st.endpoints.auth.clone(), keys)
-        };
-
-        let mut expire_names = prev_keys;
-        if !expire_names.iter().any(|k| k == "zpw_sek") {
-            expire_names.push("zpw_sek".to_string());
         }
-
-        for name in &expire_names {
-            for (base, dom) in [
-                ("https://zalo.me/", "zalo.me"),
-                ("https://chat.zalo.me/", "chat.zalo.me"),
-                ("https://zaloapp.com/", "zaloapp.com"),
-            ] {
-                if let Ok(url) = Url::parse(base) {
-                    self.cookie_jar.add_cookie_str(
-                        &format!("{name}=; Domain={dom}; Path=/; Max-Age=0"),
-                        &url,
-                    );
-                }
-            }
-            if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
-                self.cookie_jar.add_cookie_str(
-                    &format!("{name}=; Domain={domain}; Path=/; Max-Age=0"),
-                    &url,
-                );
-            }
-            if let Ok(url) = Url::parse(&auth_url) {
-                self.cookie_jar
-                    .add_cookie_str(&format!("{name}=; Path=/; Max-Age=0"), &url);
-            }
-        }
+        self.cookie_jar.clear();
     }
 
     pub fn cookie_header_for_ws(&self) -> String {
@@ -388,8 +411,12 @@ impl ZaloApiClient {
     pub(crate) fn record_response_cookies(&self, resp: &reqwest::Response) {
         let mut st = self.state.write();
         for c in resp.cookies() {
-            st.cookies_map
-                .insert(c.name().to_string(), c.value().to_string());
+            if c.value().is_empty() || c.max_age().is_some_and(|d| d.is_zero()) {
+                st.cookies_map.remove(c.name());
+            } else {
+                st.cookies_map
+                    .insert(c.name().to_string(), c.value().to_string());
+            }
         }
     }
 
@@ -420,19 +447,17 @@ impl ZaloApiClient {
         cipher.encode_aes(raw)
     }
 
-    pub(crate) fn decrypt_if_needed(&self, val: Value) -> Value {
+    pub(crate) fn decrypt_if_needed(&self, path: &str, val: Value) -> Value {
         if val.get("error_code").and_then(|c| c.as_i64()) == Some(0) {
             if let Some(data_str) = val.get("data").and_then(|d| d.as_str()) {
                 let st = self.state.read();
                 if let Some(cipher) = &st.sek_cipher {
                     if let Ok(pt) = cipher.decode_aes(data_str) {
                         if let Ok(parsed) = serde_json::from_str::<Value>(&pt) {
-                            // Real Zalo encrypted responses contain an inner envelope
-                            // `{ "error_code": ..., "error_message": ..., "data"?: ... }`.
-                            // Return directly whenever `"error_code"` is present — EVEN without a `"data"` key!
                             if parsed.get("error_code").is_some() {
                                 if Self::is_kickout_response(&parsed) {
-                                    warn!("Zalo HTTP API returned kickout error_code=600");
+                                    let msg = parsed["error_message"].as_str().unwrap_or("");
+                                    warn!("Zalo HTTP API {path} returned kickout error_code=600: {msg}");
                                 }
                                 return parsed;
                             }
@@ -446,7 +471,8 @@ impl ZaloApiClient {
                 }
             }
         } else if Self::is_kickout_response(&val) {
-            warn!("Zalo HTTP API returned outer kickout error_code=600");
+            let msg = val["error_message"].as_str().unwrap_or("");
+            warn!("Zalo HTTP API {path} returned outer kickout error_code=600: {msg}");
         }
         val
     }
@@ -897,6 +923,9 @@ impl ZaloApiClient {
                     continue;
                 }
                 QrPollOutcome::Success(data) => {
+                    if is_cancelled() {
+                        bail!("QR login cancelled");
+                    }
                     let uid = json_val_to_string(&data["uid"]);
                     let dkey = data["dkey"].as_str().map(|s| s.to_string());
                     let zpw_sek = data["zpw_sek"]
@@ -1059,11 +1088,15 @@ impl ZaloApiClient {
             .ok_or_else(|| anyhow!("getLoginInfo missing zpw_enk encryption key"))?
             .to_string();
 
-        let zpw_sek = confirm_hint
-            .map(|h| h.zpw_sek.clone())
+        let zpw_sek = d["zpw_sek"]
+            .as_str()
             .filter(|s| !s.is_empty())
-            .or_else(|| d["zpw_sek"].as_str().map(|s| s.to_string()))
-            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                confirm_hint
+                    .map(|h| h.zpw_sek.clone())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or(existing_sek);
 
         let ws_urls: Vec<String> = d["zpw_ws"]
@@ -1176,7 +1209,7 @@ impl ZaloApiClient {
         let resp = self.http.get(&url).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     pub(crate) async fn call_encrypted_get_empty_params(
@@ -1194,7 +1227,7 @@ impl ZaloApiClient {
         let resp = self.http.get(&url).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     pub(crate) async fn call_raw_get(
@@ -1214,7 +1247,7 @@ impl ZaloApiClient {
         let resp = self.http.get(&url).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     pub async fn call_encrypted_post(
@@ -1236,7 +1269,7 @@ impl ZaloApiClient {
             .await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     pub(crate) async fn call_encrypted_post_query(
@@ -1267,13 +1300,11 @@ impl ZaloApiClient {
             .await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
-    /// Download raw bytes from a remote CDN URL (avatars, photos, voice clips, files).
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let resp = self.http.get(url).send().await?;
-        self.record_response_cookies(&resp);
         let status = resp.status();
         if !status.is_success() {
             bail!("download_bytes failed with HTTP {status} for {url}");
@@ -1615,7 +1646,7 @@ impl ZaloApiClient {
         let resp = self.http.post(&url).multipart(form).send().await?;
         self.record_response_cookies(&resp);
         let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(val))
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     pub async fn create_poll(
@@ -1716,7 +1747,79 @@ impl ZaloApiClient {
         .await
     }
 
-    /// `GET /api/login/logOut` with full Zalo PC query parameters + local credential & cookie clear.
+    fn build_logout_url(&self, base: &str, imei: &str, comp: &str) -> String {
+        let now_secs = Utc::now().timestamp();
+        format!(
+            "{base}?{}&time={now_secs}&client_version={}&type={}&imei={}&computer_name={}",
+            self.common_query(),
+            client_type::CLIENT_VERSION,
+            client_type::API_TYPE_DESKTOP,
+            urlencoding::encode(imei),
+            urlencoding::encode(comp),
+        )
+    }
+
+    pub fn prepare_detached_logout(&self) -> Option<DetachedLogout> {
+        let (base, imei, comp, domain, proxy_url, cookie_header) = {
+            let st = self.state.read();
+            let ck = st
+                .cookies_map
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if ck.is_empty() && st.zpw_sek.is_none() {
+                return None;
+            }
+            let cookie_header = if !ck.is_empty() {
+                ck
+            } else {
+                format!("zpw_sek={}", st.zpw_sek.as_deref().unwrap_or_default())
+            };
+            (
+                st.endpoints.url_for(ServiceDomain::Auth, "/api/login/logOut"),
+                st.imei.clone(),
+                st.computer_name.clone(),
+                st.endpoints.base_domain.clone(),
+                st.proxy_url.clone(),
+                cookie_header,
+            )
+        };
+        let url = self.build_logout_url(&base, &imei, &comp);
+        Some(DetachedLogout {
+            url,
+            cookie_header,
+            domain,
+            proxy_url,
+        })
+    }
+
+    pub async fn send_detached_logout(&self, req: DetachedLogout) -> Result<Value> {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(client_type::USER_AGENT));
+        let origin = format!("https://chat.{}", req.domain);
+        if let Ok(v) = HeaderValue::from_str(&origin) {
+            headers.insert(ORIGIN, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&format!("{origin}/")) {
+            headers.insert(REFERER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&req.cookie_header) {
+            headers.insert(COOKIE, v);
+        }
+        let mut builder = Client::builder()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(15));
+        if !req.proxy_url.is_empty() {
+            let proxy = reqwest::Proxy::all(&req.proxy_url)
+                .with_context(|| format!("invalid proxy URL '{}'", req.proxy_url))?;
+            builder = builder.proxy(proxy);
+        }
+        let http = builder.build().context("build detached logout client")?;
+        let resp = http.get(&req.url).send().await?;
+        Ok(resp.json().await.unwrap_or(Value::Null))
+    }
+
     pub async fn logout(&self) -> Result<Value> {
         let (base, imei, comp) = {
             let st = self.state.read();
@@ -1726,15 +1829,7 @@ impl ZaloApiClient {
                 st.computer_name.clone(),
             )
         };
-        let now_secs = Utc::now().timestamp();
-        let url = format!(
-            "{base}?{}&time={now_secs}&client_version={}&type={}&imei={}&computer_name={}",
-            self.common_query(),
-            client_type::CLIENT_VERSION,
-            client_type::API_TYPE_DESKTOP,
-            urlencoding::encode(&imei),
-            urlencoding::encode(&comp),
-        );
+        let url = self.build_logout_url(&base, &imei, &comp);
         let resp = self.http.get(&url).send().await?;
         self.record_response_cookies(&resp);
         let val = resp.json().await.unwrap_or(Value::Null);

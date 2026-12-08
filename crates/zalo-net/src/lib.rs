@@ -1874,4 +1874,391 @@ mod tests {
         assert_eq!(pong_count, 1, "stale mismatched PONG eventId must be ignored, exact eventId emits 1 Pong");
         assert!(events.iter().any(|e| matches!(e, RealtimeEvent::AuthExpired)));
     }
+
+    #[tokio::test]
+    async fn test_repro_ws_bare_origin_url_sends_root_slash_request_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (line_tx, line_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                let _ = line_tx.send(first_line);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let (handle, _rx) = socket::spawn_socket_engine(socket::SocketConfig {
+            ws_urls: vec![format!("ws://{addr}")],
+            cookie_header: "zpw_sek=test.1.a0.abc".into(),
+            domain: "zalo.me".into(),
+            ping_interval_secs: 60,
+            max_retries: Some(0),
+        });
+
+        let request_line = tokio::time::timeout(Duration::from_secs(3), line_rx)
+            .await
+            .expect("timed out waiting for WS handshake request")
+            .unwrap();
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        assert!(
+            request_line.starts_with("GET /?zpw_ver="),
+            "bare-origin WS endpoint must normalize to root '/' request-target, got: {request_line:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repro_ws_shutdown_cancels_inflight_connect_handshake() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((_held_sock, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(socket::SocketConfig {
+            ws_urls: vec![format!("ws://{addr}/ws")],
+            cookie_header: "zpw_sek=test.1.a0.abc".into(),
+            domain: "zalo.me".into(),
+            ping_interval_secs: 60,
+            max_retries: Some(0),
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("socket never connected to listener")
+            .unwrap();
+        handle.shutdown();
+
+        let closed = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+        srv.abort();
+        assert!(
+            matches!(closed, Ok(None)),
+            "shutdown() must cancel an in-flight WS connect_async immediately, got: {closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repro_set_app_cookie_no_duplicate_zpw_sek_and_clean_clear() {
+        use base64::Engine as _;
+        use reqwest::cookie::CookieStore;
+        use reqwest::header::HeaderValue;
+        use reqwest::Url;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client = ZaloApiClient::new("zalo.me", "imei-ck-test".into(), "Linux".into()).unwrap();
+        client.set_app_cookie("sek_single_token");
+        let enk = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        client
+            .set_session_credentials(
+                "10001".into(),
+                "sek_single_token".into(),
+                enk,
+                None,
+                None,
+            )
+            .unwrap();
+
+        for u in [
+            "https://tt-profile-wpa.chat.zalo.me/api/social/profile/me",
+            "https://wpa.zalo.me/api/login/getLoginInfo",
+            "https://label-wpa.api.zalo.me/api/convlabel/get",
+            "https://api.zaloapp.com/test",
+        ] {
+            let parsed = Url::parse(u).unwrap();
+            let hdr = client
+                .cookie_jar
+                .cookies(&parsed)
+                .expect("expected zpw_sek cookie");
+            let hdr_str = hdr.to_str().unwrap();
+            let count = hdr_str.matches("zpw_sek=").count();
+            assert_eq!(
+                count, 1,
+                "expected exactly 1 zpw_sek cookie for {u}, got {count}: {hdr_str:?}"
+            );
+        }
+
+        let sub_url = Url::parse("https://tt-profile-wpa.chat.zalo.me/api/social/profile/me").unwrap();
+        let sub_ck = HeaderValue::from_static("z_sub_only=stale_val; Path=/");
+        client
+            .cookie_jar
+            .set_cookies(&mut std::iter::once(&sub_ck), &sub_url);
+        assert!(
+            client
+                .cookie_jar
+                .cookies(&sub_url)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("z_sub_only=stale_val")
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cdn_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nSet-Cookie: cdn_tracker=third_party; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x89PNG";
+                let _ = sock.write_all(resp).await;
+            }
+        });
+        let _ = client
+            .download_bytes(&format!("http://{addr}/avatar.png"))
+            .await
+            .unwrap();
+        let _ = cdn_srv.await;
+        assert!(
+            !client.cookie_header_for_ws().contains("cdn_tracker="),
+            "download_bytes must not pollute Zalo session cookies: {}",
+            client.cookie_header_for_ws()
+        );
+
+        client.clear_session();
+        assert!(
+            client.cookie_jar.cookies(&sub_url).is_none(),
+            "clear_session must wipe cookies on arbitrary subdomains too, got: {:?}",
+            client.cookie_jar.cookies(&sub_url)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repro_sync_endpoints_archived_quickmsg_todo_cloud_wire_parity() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+        use zalo_protocol::models::Language;
+
+        let enk = B64.encode([0x33u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+
+        let bad_conv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_conv_base = format!("http://{}", bad_conv_listener.local_addr().unwrap());
+        let bad_conv_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = bad_conv_listener.accept().await else { break };
+                let _ = read_full_http_request(&mut sock).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+                    .await;
+            }
+        });
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", api_listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+        let api_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = api_listener.accept().await else { break };
+                let Some((method, path_q, _hdrs, body)) = read_full_http_request(&mut sock).await else {
+                    continue;
+                };
+                let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                let mut params_enc = None;
+                for pair in qs.split('&').chain(if method == "POST" { body.split('&') } else { "".split('&') }) {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "params" {
+                            params_enc = Some(urlencoding::decode(v).unwrap_or_default().into_owned());
+                        }
+                    }
+                }
+                let dec = params_enc
+                    .and_then(|e| cipher_srv.decode_aes(&e).ok())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
+                rec_srv.lock().unwrap().push((path.to_string(), dec));
+
+                let ok_body = r#"{"error_code":0,"error_message":"Successful.","data":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-sync-test".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.conversation = bad_conv_base;
+        ep.label = api_base.clone();
+        ep.quick_message = api_base.clone();
+        ep.board = api_base.clone();
+        ep.cloud = api_base.clone();
+        client
+            .set_session_credentials("222135".into(), "sek_sync".into(), enk, Some(ep), None)
+            .unwrap();
+        client.state.write().send2me_id = Some("222135".into());
+
+        client
+            .get_archived_convs()
+            .await
+            .expect("get_archived_convs must route to Label domain, not Conversation (404)");
+        client
+            .update_archived_convs(json!([]), 1, 0)
+            .await
+            .expect("update_archived_convs must route to Label domain, not Conversation (404)");
+        client.list_quick_messages(0, Language::Vietnamese).await.unwrap();
+        client.list_quick_messages(0, Language::English).await.unwrap();
+        client
+            .list_personal_todos("", 0, 50, json!({ "role": "all" }))
+            .await
+            .unwrap();
+        client.get_cloud_recent("222135", "0", 30).await.unwrap();
+
+        bad_conv_srv.abort();
+        api_srv.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        let arch = reqs
+            .iter()
+            .find(|(p, _)| p == "/api/archivedchat/list")
+            .expect("missing /api/archivedchat/list");
+        assert_eq!(arch.1["version"].as_i64(), Some(0));
+
+        let qms: Vec<&Value> = reqs
+            .iter()
+            .filter(|(p, _)| p == "/api/quickmessage/list")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(qms[0]["lang"].as_i64(), Some(0), "VI lang must be integer 0, got {}", qms[0]["lang"]);
+        assert_eq!(qms[1]["lang"].as_i64(), Some(1), "EN lang must be integer 1, got {}", qms[1]["lang"]);
+
+        let todo = reqs
+            .iter()
+            .find(|(p, _)| p == "/api/board/personal/list")
+            .expect("missing /api/board/personal/list");
+        assert!(
+            todo.1["queries"].is_string(),
+            "queries must be a JSON-encoded string, got {}",
+            todo.1["queries"]
+        );
+        assert_eq!(todo.1["type"].as_i64(), Some(1), "TODO_TYPE.TODO must be 1");
+
+        let cloud = reqs
+            .iter()
+            .find(|(p, _)| p == "/api/cm/getrecentv2")
+            .expect("missing /api/cm/getrecentv2");
+        assert_eq!(cloud.1["imei"].as_str(), Some("imei-sync-test"));
+        assert!(cloud.1["msgIds"].is_array());
+        assert_eq!(cloud.1["isOA"].as_i64(), Some(1));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check against wss://ws1-msg.chat.zalo.me"]
+    async fn test_live_ws_zalo_bare_origin_upgrades_past_501() {
+        let (handle, mut rx) = socket::spawn_socket_engine(socket::SocketConfig {
+            ws_urls: vec!["wss://ws1-msg.chat.zalo.me".into()],
+            cookie_header: "zpw_sek=test.123456.a0.abcdef123456".into(),
+            domain: "zalo.me".into(),
+            ping_interval_secs: 60,
+            max_retries: Some(0),
+        });
+        let ev = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .expect("timed out connecting to live wss://ws1-msg.chat.zalo.me")
+            .expect("socket stream ended unexpectedly");
+        handle.shutdown();
+        assert!(
+            matches!(ev, RealtimeEvent::Connected { .. }),
+            "expected live wss://ws1-msg.chat.zalo.me to complete 101 WebSocket upgrade, got: {ev:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_detached_logout_preserves_new_session_and_sends_old_cookie() {
+        use reqwest::cookie::CookieStore;
+        use reqwest::Url;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_http = format!("http://{addr}");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                if let Some((_method, target, headers, _body)) = read_full_http_request(&mut sock).await {
+                    let path = target.split('?').next().unwrap_or("").to_string();
+                    let cookie = headers.get("cookie").cloned().unwrap_or_default();
+                    let _ = seen_tx.send((path, cookie));
+                    let body = r#"{"error_code":0,"error_message":"Logged out"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: zpw_sek=; Path=/; Max-Age=0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-detached-logout".into(), "Linux".into()).unwrap();
+        client.override_endpoints(all_endpoints_to(&base_http));
+        client.set_app_cookie("old_sek");
+
+        let detached = client
+            .prepare_detached_logout()
+            .expect("expected detached logout snapshot for active session");
+
+        client.clear_session();
+        client.set_app_cookie("new_sek");
+
+        let res = client.send_detached_logout(detached).await.unwrap();
+        assert_eq!(res["error_code"].as_i64(), Some(0));
+
+        let (path, sent_cookie) = tokio::time::timeout(Duration::from_secs(2), seen_rx)
+            .await
+            .expect("timed out waiting for detached logout request")
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        assert_eq!(path, "/api/login/logOut");
+        assert!(
+            sent_cookie.contains("zpw_sek=old_sek"),
+            "detached logout must send old cookie, got: {sent_cookie:?}"
+        );
+        assert!(
+            !sent_cookie.contains("new_sek"),
+            "detached logout must not send new session cookie, got: {sent_cookie:?}"
+        );
+        assert!(
+            client.cookie_header_for_ws().contains("zpw_sek=new_sek"),
+            "detached logout must preserve new_sek in cookies_map, got: {:?}",
+            client.cookie_header_for_ws()
+        );
+        let jar_hdr = client
+            .cookie_jar
+            .cookies(&Url::parse("https://wpa.zalo.me/api/login/getLoginInfo").unwrap())
+            .expect("expected new_sek preserved in cookie_jar");
+        assert!(
+            jar_hdr.to_str().unwrap().contains("zpw_sek=new_sek"),
+            "detached logout must preserve new_sek in cookie_jar, got: {jar_hdr:?}"
+        );
+    }
 }

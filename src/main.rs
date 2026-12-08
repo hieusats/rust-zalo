@@ -14,10 +14,13 @@ use cpui::{Appearance, Context, Offscreen, Options};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 use zalo_core::ZaloEngine;
 use zalo_native::os_linux::{self, SingleInstanceGuard};
-use zalo_native::zlogger::{LogChannel, ZaloFileLogger};
+use zalo_native::zlogger::{LogChannel, LogLevel, ZaloFileLogger};
 use zalo_protocol::constants::window_size;
 use zalo_protocol::models::{AppTheme, Language, NavTab};
 
@@ -82,34 +85,126 @@ struct Cli {
     auto_exit_ms: Option<u64>,
 }
 
+struct EventMessageVisitor {
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl EventMessageVisitor {
+    fn new() -> Self {
+        Self {
+            message: None,
+            fields: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> String {
+        match (self.message, self.fields.is_empty()) {
+            (Some(msg), true) => msg,
+            (Some(msg), false) => format!("{msg} {}", self.fields.join(" ")),
+            (None, false) => self.fields.join(" "),
+            (None, true) => String::new(),
+        }
+    }
+}
+
+impl tracing::field::Visit for EventMessageVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+}
+
+struct ZaloFileTracingLayer {
+    logger: Arc<ZaloFileLogger>,
+}
+
+impl ZaloFileTracingLayer {
+    fn new(logger: Arc<ZaloFileLogger>) -> Self {
+        Self { logger }
+    }
+
+    fn channel_for_target(target: &str) -> LogChannel {
+        if target.starts_with("zalo_net::socket") {
+            LogChannel::Socket
+        } else if target.starts_with("zalo_net") {
+            LogChannel::Net
+        } else if target.starts_with("zalo_e2ee") {
+            LogChannel::E2EE
+        } else if target.starts_with("zalo_storage") {
+            LogChannel::Storage
+        } else if target.starts_with("zalo_rust") {
+            LogChannel::UI
+        } else {
+            LogChannel::Core
+        }
+    }
+
+    fn level_for(level: &tracing::Level) -> LogLevel {
+        match *level {
+            tracing::Level::ERROR => LogLevel::Error,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::INFO => LogLevel::Info,
+            tracing::Level::DEBUG | tracing::Level::TRACE => LogLevel::Debug,
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for ZaloFileTracingLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let meta = event.metadata();
+        let mut visitor = EventMessageVisitor::new();
+        event.record(&mut visitor);
+        let msg = visitor.finish();
+        if !msg.is_empty() {
+            let _ = self.logger.log(
+                Self::level_for(meta.level()),
+                Self::channel_for_target(meta.target()),
+                &msg,
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    if cli.install_desktop {
-        let exe = std::env::current_exe()?;
-        let path = os_linux::install_desktop_entry(&exe, false)?;
-        println!("Installed Linux desktop launcher at: {}", path.display());
-        return Ok(());
-    }
+    if cli.install_desktop || cli.benchmark || cli.self_test {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-    if cli.benchmark {
-        let report = ZaloEngine::run_benchmark_suite()?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
+        if cli.install_desktop {
+            let exe = std::env::current_exe()?;
+            let path = os_linux::install_desktop_entry(&exe, false)?;
+            println!("Installed Linux desktop launcher at: {}", path.display());
+            return Ok(());
+        }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+        if cli.benchmark {
+            let report = ZaloEngine::run_benchmark_suite()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
 
-    if cli.self_test {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
         return rt.block_on(run_full_self_test(
             cli.domain.as_deref().unwrap_or("zalo.me"),
         ));
@@ -119,6 +214,7 @@ fn main() -> Result<()> {
         match SingleInstanceGuard::try_acquire("zalo-rust", cli.deep_link.as_deref())? {
             Some(g) => Some(g),
             None => {
+                tracing_subscriber::fmt().with_env_filter(env_filter).init();
                 info!(
                     "Another Zalo Rust instance is already running; forwarded '{}'.",
                     cli.deep_link.as_deref().unwrap_or("FOCUS")
@@ -137,6 +233,16 @@ fn main() -> Result<()> {
     });
 
     let file_logger = ZaloFileLogger::new(data_dir.join("logs")).ok().map(Arc::new);
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(fmt::layer())
+        .with(file_logger.clone().map(ZaloFileTracingLayer::new))
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
     if let Some(ref fl) = file_logger {
         let _ = fl.info(
             LogChannel::Core,
