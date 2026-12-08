@@ -77,10 +77,12 @@ def mount_electron_appimage(appimage_path: str) -> tuple[subprocess.Popen[str], 
                 if Path(mount_dir).is_dir():
                     break
         if proc.poll() is not None:
-            raise RuntimeError(f"AppImage mount exited early: {err_file.read_text(encoding='utf-8')}")
+            err_msg = err_file.read_text(encoding="utf-8") if err_file.exists() else ""
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise RuntimeError(f"AppImage mount exited early: {err_msg}")
         time.sleep(0.05)
     if not mount_dir or not Path(mount_dir).is_dir():
-        proc.terminate()
+        unmount_electron_appimage(proc, tmp_dir)
         raise RuntimeError("Timed out mounting Zalo AppImage")
     return proc, mount_dir, tmp_dir
 
@@ -138,8 +140,12 @@ def collect_host_info(appimage_path: str, rust_bin: Path, mount_dir: str) -> dic
         "electron_mounted_tree_bytes": dir_size_bytes(Path(mount_dir)),
         "rust_binary_bytes": rust_bin.stat().st_size,
     }
-    win_installer = Path("/home/hieusats/dev/zalo-re/download/ZaloSetup-26.11.12.exe")
-    win_extracted = Path("/home/hieusats/dev/zalo-re/extracted/Zalo-26.11.12")
+    win_installer = Path(
+        os.environ.get("ZALO_WIN_INSTALLER", str(REPO_ROOT.parent / "download" / "ZaloSetup-26.11.12.exe"))
+    )
+    win_extracted = Path(
+        os.environ.get("ZALO_WIN_EXTRACTED", str(REPO_ROOT.parent / "extracted" / "Zalo-26.11.12"))
+    )
     if win_installer.is_file():
         sizes["win_26_11_12_installer_bytes"] = win_installer.stat().st_size
     if win_extracted.is_dir():

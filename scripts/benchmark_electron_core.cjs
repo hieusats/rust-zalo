@@ -23,7 +23,6 @@ if (!MOUNT_DIR || !fs.existsSync(MOUNT_DIR)) {
 const SQLITE_DIR = path.join(MOUNT_DIR, "app", "native", "nativelibs", "sqlite3");
 const SQLITE_UTIL_JS = path.join(MOUNT_DIR, "app", "main-dist", "utility-process-sqlite.js");
 const LIBSIGNAL_JS = path.join(MOUNT_DIR, "app", "pc-dist", "libs", "libsignal-protocol.static.js");
-const PROTO_PATH = path.join(MOUNT_DIR, "app", "pc-dist", "signal", "MessageProtocol.proto");
 
 const SAMPLE_JSON = '{"imei":"bench-imei","language":"vi","message":"Xin chào Zalo Rust"}';
 const TARGET_MSG = "Hiệu suất Zalo viết lại bằng Rust chạy siêu nhanh trên Linux!";
