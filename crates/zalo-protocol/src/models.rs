@@ -56,8 +56,12 @@ impl Default for NavTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConversationFilter {
     All,
+    Focused,
+    Other,
     Unread,
     Groups,
+    Archived,
+    Hidden,
     Label(i32),
 }
 
@@ -65,6 +69,43 @@ impl Default for ConversationFilter {
     fn default() -> Self {
         Self::All
     }
+}
+
+/// Companion metadata extensions for `Conversation` (hidden chats, Focused/Other tab,
+/// multi-pin list, multi-label IDs, manual unread mark).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMeta {
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub is_other_tab: bool,
+    #[serde(default)]
+    pub pinned_msg_ids: Vec<String>,
+    #[serde(default)]
+    pub label_ids: Vec<i32>,
+    #[serde(default)]
+    pub unread_marked: bool,
+}
+
+/// Companion metadata extensions for `Friend` (Official Account flag).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendMeta {
+    #[serde(default)]
+    pub is_oa: bool,
+}
+
+/// Companion metadata extensions for `SearchResult` (byte/char match highlight ranges).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMatchMeta {
+    #[serde(default)]
+    pub match_ranges: Vec<(usize, usize)>,
+}
+
+/// Companion metadata extensions for `LoginSession` (Cloud of My Own / Send2Me ID).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    #[serde(default)]
+    pub send2me_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,6 +477,8 @@ pub struct AppSettings {
     pub hardware_acceleration: bool,
     pub proxy_url: String,
     pub download_dir: String,
+    #[serde(default)]
+    pub hidden_chat_pin_hash: String,
 }
 
 impl Default for AppSettings {
@@ -458,6 +501,7 @@ impl Default for AppSettings {
             hardware_acceleration: true,
             proxy_url: String::new(),
             download_dir: String::new(),
+            hidden_chat_pin_hash: String::new(),
         }
     }
 }
@@ -495,6 +539,7 @@ pub enum SearchResultKind {
     Friend,
     Group,
     File,
+    Link,
 }
 
 /// Typed realtime events emitted by `ZaloSocketEngine`.
@@ -502,6 +547,7 @@ pub enum SearchResultKind {
 pub enum RealtimeEvent {
     Connected { endpoint: String },
     Authenticated { uid: String, cipher_key_present: bool },
+    AuthenticatedQueues { q_cmds: Vec<serde_json::Value>, ctrl_q_cmds: Vec<serde_json::Value> },
     Pong { rtt_ms: f64 },
     Disconnected { reason: String },
     AuthExpired,
@@ -509,8 +555,14 @@ pub enum RealtimeEvent {
     MessageStatusUpdate { conv_id: String, msg_id: String, status: i32 },
     MessageRecalled { conv_id: String, msg_id: String },
     ReactionUpdate { conv_id: String, reaction: Reaction },
+    ReactionRemoved { conv_id: String, msg_id: String, user_id: String, icon: String },
     TypingIndicator { conv_id: String, user_id: String, is_typing: bool },
     FriendPresence { user_id: String, is_online: bool, last_seen_ms: i64 },
     CallSignal { call_id: String, from_uid: String, action: String, payload: serde_json::Value },
+    ControlEvent { control_id: String, act_type: String, act: String, data: serde_json::Value },
+    E2eeFrame { cmd: u16, sub_cmd: u8, data: serde_json::Value },
+    CloudPush { data: serde_json::Value },
+    HasMessages { queue_id: String, ids: Vec<String> },
+    ClearUnreads { conv_id: String, is_group: bool },
     RawFrame { cmd: u16, sub_cmd: u8, data: serde_json::Value },
 }
