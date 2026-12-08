@@ -4302,4 +4302,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_repro_list_friends_and_groups_sort_alphabetically_ignoring_online_status() {
+        let db = ZaloStorage::open_in_memory("sort-friends-groups-seed").unwrap();
+        let make_friend = |uid: &str, name: &str, online: bool| Friend {
+            user_id: uid.into(),
+            display_name: name.into(),
+            alias: None,
+            phone: String::new(),
+            avatar_url: String::new(),
+            status_text: String::new(),
+            is_online: online,
+            last_online_ms: 0,
+            is_close_friend: false,
+            is_blocked: false,
+        };
+        for f in [
+            make_friend("f_duc", "Đức", true),
+            make_friend("f_an", "An", false),
+            make_friend("f_dung", "Dũng", false),
+            make_friend("f_binh", "Bình", true),
+        ] {
+            db.upsert_friend(&f).unwrap();
+        }
+        let friend_ids: Vec<String> = db
+            .list_friends()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.user_id)
+            .collect();
+        assert_eq!(
+            friend_ids,
+            vec!["f_an", "f_binh", "f_dung", "f_duc"],
+            "list_friends must sort alphabetically by Vietnamese name (not isOnline DESC)"
+        );
+
+        for (gid, gname) in [
+            ("g_duc", "Đức Team"),
+            ("g_dung", "Dũng Team"),
+            ("g_an", "An Team"),
+        ] {
+            db.upsert_group(&Group {
+                group_id: gid.into(),
+                name: gname.into(),
+                avatar_url: String::new(),
+                description: String::new(),
+                creator_id: String::new(),
+                member_count: 1,
+                members: vec![],
+                invite_link: None,
+                is_e2ee: false,
+                version: 1,
+            })
+            .unwrap();
+        }
+        let group_ids: Vec<String> = db
+            .list_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.group_id)
+            .collect();
+        assert_eq!(
+            group_ids,
+            vec!["g_an", "g_dung", "g_duc"],
+            "list_groups must sort cleanly in Vietnamese alphabetical order"
+        );
+    }
 }
