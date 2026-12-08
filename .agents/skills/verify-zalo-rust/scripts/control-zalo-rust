@@ -1,0 +1,548 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Isolated verification driver for Zalo Rust (CPUI Linux desktop + CLI).
+# Manages per-run Xvfb display, disposable --data-dir, --multi-instance isolation,
+# X11 input/screenshot capture, read-only SQLite checks, and safe PID-scoped cleanup.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+DEFAULT_BIN="$REPO_ROOT/target/release/zalo-rust"
+
+usage() {
+  cat <<'EOF'
+Usage: control-zalo-rust <command> [options]
+
+Commands:
+  launch [options]       Build (if needed) and launch an isolated zalo-rust GUI instance inside Xvfb.
+    --run-id ID          Run identifier (default: timestamp + pid)
+    --bin PATH           Path to zalo-rust binary (default: ./target/release/zalo-rust)
+    --demo               Start in seeded Demo Workspace
+    --theme light|dark   Initial theme (default: light)
+    --tab TAB            Initial tab: chats|contacts|todo|cloud|tools (default: chats)
+    --compact            Launch in compact 780x640 mode (--launch-compact-app)
+    --artifacts-dir DIR  Directory for proof artifacts (default: /tmp/zalo-rust-proof-<RUN_ID>)
+
+  doctor --run-id ID     Read-only health check for a running verification instance.
+  screenshot --run-id ID --out PATH
+                         Capture the isolated zalo-rust X11 window to PNG.
+  click --run-id ID X Y  Focus window and left-click at window-relative coordinates (X, Y).
+  click-target --run-id ID TARGET
+                         Focus window and click a named 1220x760 UI region.
+                         Targets: composer, send-btn, e2ee-toggle, search-box,
+                                  search-result-1, search-result-2,
+                                  tab-chats, tab-contacts, tab-todo, tab-cloud, tab-tools,
+                                  lang-toggle, theme-toggle, settings-btn,
+                                  conv-row-1, conv-row-2, conv-row-3,
+                                  todo-new-btn, todo-checkbox-1,
+                                  tools-benchmark-btn, tools-qm-shortcut, tools-qm-content, tools-qm-add
+  type --run-id ID TEXT  Focus window and type UTF-8/ASCII text into the active input.
+  key --run-id ID KEY    Focus window and send an X11 keysym (e.g. Return, Escape, BackSpace, ctrl+a).
+  db --run-id ID SQL     Run a read-only SQLite query against the run's isolated zalo_v26.db.
+  cli [options] -- ARGS  Run a one-shot CLI invocation of zalo-rust with isolated --data-dir.
+    --bin PATH           Path to zalo-rust binary (default: ./target/release/zalo-rust)
+    --data-dir DIR       Isolated data dir (auto-created temp dir if omitted, removed after command)
+    --no-data-dir        Do not inject --data-dir / --multi-instance (for --benchmark / --self-test)
+  cleanup --run-id ID    Kill only this run's APP_PID and XVFB_PID and remove disposable state.
+                         Never deletes the proof artifacts directory.
+EOF
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: required command '$cmd' is not installed or not on PATH" >&2
+    exit 1
+  fi
+}
+
+state_dir_for() {
+  echo "/tmp/zalo-rust-verify-$1"
+}
+
+load_state() {
+  local run_id="$1"
+  local sdir
+  sdir="$(state_dir_for "$run_id")"
+  local sfile="$sdir/state.env"
+  if [ ! -f "$sfile" ]; then
+    echo "ERROR: no active state file for run-id '$run_id' ($sfile)" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$sfile"
+}
+
+find_free_display() {
+  local d
+  for d in $(seq 50 150); do
+    if [ ! -e "/tmp/.X${d}-lock" ] && [ ! -S "/tmp/.X11-unix/X${d}" ]; then
+      echo "$d"
+      return 0
+    fi
+  done
+  echo "ERROR: no free Xvfb display found in :50..:150" >&2
+  exit 1
+}
+
+resolve_target_xy() {
+  case "$1" in
+    tab-chats)            echo "32 103" ;;
+    tab-contacts)         echo "32 157" ;;
+    tab-todo)             echo "32 211" ;;
+    tab-cloud)            echo "32 265" ;;
+    tab-tools)            echo "32 319" ;;
+    lang-toggle)          echo "32 589" ;;
+    theme-toggle)         echo "32 630" ;;
+    settings-btn)         echo "32 678" ;;
+    search-box)           echo "190 22" ;;
+    search-result-1)      echo "190 76" ;;
+    search-result-2)      echo "190 102" ;;
+    conv-row-1)           echo "190 145" ;;
+    conv-row-2)           echo "190 200" ;;
+    conv-row-3)           echo "190 255" ;;
+    composer)             echo "560 735" ;;
+    send-btn)             echo "895 735" ;;
+    e2ee-toggle)          echo "895 700" ;;
+    todo-new-btn)         echo "1135 36" ;;
+    todo-checkbox-1)      echo "104 105" ;;
+    tools-benchmark-btn)  echo "310 296" ;;
+    tools-qm-shortcut)    echo "140 638" ;;
+    tools-qm-content)     echo "550 638" ;;
+    tools-qm-add)         echo "1145 638" ;;
+    *)
+      echo "ERROR: unknown UI target '$1'" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cmd_launch() {
+  require_cmd Xvfb
+  require_cmd xdotool
+  require_cmd import
+  require_cmd sqlite3
+
+  local run_id="run-$(date +%Y%m%d-%H%M%S)-$$"
+  local bin_path="$DEFAULT_BIN"
+  local demo=0
+  local theme="light"
+  local tab="chats"
+  local compact=0
+  local artifacts_dir=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id)        run_id="$2"; shift 2 ;;
+      --bin)           bin_path="$2"; shift 2 ;;
+      --demo)          demo=1; shift ;;
+      --theme)         theme="$2"; shift 2 ;;
+      --tab)           tab="$2"; shift 2 ;;
+      --compact)       compact=1; shift ;;
+      --artifacts-dir) artifacts_dir="$2"; shift 2 ;;
+      *) echo "ERROR: unknown launch option '$1'" >&2; exit 1 ;;
+    esac
+  done
+
+  if [ -z "$artifacts_dir" ]; then
+    artifacts_dir="/tmp/zalo-rust-proof-$run_id"
+  fi
+
+  local sdir
+  sdir="$(state_dir_for "$run_id")"
+  if [ -e "$sdir" ]; then
+    echo "ERROR: run-id '$run_id' state directory already exists ($sdir); pick a new --run-id or run cleanup first" >&2
+    exit 1
+  fi
+
+  if [ ! -x "$bin_path" ]; then
+    echo "Building release binary at $bin_path..." >&2
+    (cd "$REPO_ROOT" && cargo build --release)
+  fi
+
+  local disp
+  disp="$(find_free_display)"
+  local data_dir="$sdir/data"
+  mkdir -p "$data_dir" "$artifacts_dir"
+
+  Xvfb ":${disp}" -screen 0 1280x800x24 -nolisten tcp >"$sdir/xvfb.log" 2>&1 &
+  local xvfb_pid=$!
+
+  local i
+  for i in $(seq 1 40); do
+    if [ -S "/tmp/.X11-unix/X${disp}" ]; then
+      break
+    fi
+    if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+      echo "ERROR: Xvfb failed to start; see $sdir/xvfb.log" >&2
+      cat "$sdir/xvfb.log" >&2 || true
+      exit 1
+    fi
+    sleep 0.1
+  done
+
+  local args=("--multi-instance" "--data-dir" "$data_dir" "--theme" "$theme" "--tab" "$tab")
+  if [ "$demo" -eq 1 ]; then
+    args+=("--demo")
+  fi
+  if [ "$compact" -eq 1 ]; then
+    args+=("--launch-compact-app")
+  fi
+
+  # Unset WAYLAND_DISPLAY so cpui/winit binds strictly to our isolated Xvfb X11 display.
+  env -u WAYLAND_DISPLAY DISPLAY=":${disp}" "$bin_path" "${args[@]}" >"$sdir/app.log" 2>&1 &
+  local app_pid=$!
+
+  local wid=""
+  for i in $(seq 1 60); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+      echo "ERROR: zalo-rust exited prematurely; see $sdir/app.log" >&2
+      cat "$sdir/app.log" >&2 || true
+      kill "$xvfb_pid" 2>/dev/null || true
+      exit 1
+    fi
+    wid="$(DISPLAY=":${disp}" xdotool search --pid "$app_pid" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$wid" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+
+  if [ -z "$wid" ]; then
+    echo "ERROR: timed out waiting for zalo-rust X11 window" >&2
+    kill "$app_pid" "$xvfb_pid" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Readiness check: SQLite DB initialized (89 tables; and seeded conversations if --demo)
+  local db_path="$data_dir/zalo_v26.db"
+  local ready=0
+  for i in $(seq 1 40); do
+    if [ -f "$db_path" ]; then
+      local tbl_cnt conv_cnt
+      tbl_cnt="$(sqlite3 -readonly -batch -noheader "$db_path" \
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'message_fts%';" 2>/dev/null || echo 0)"
+      conv_cnt="$(sqlite3 -readonly -batch -noheader "$db_path" \
+        "SELECT COUNT(*) FROM conversation;" 2>/dev/null || echo 0)"
+      if [ "$tbl_cnt" -ge 89 ] && { [ "$demo" -eq 0 ] || [ "$conv_cnt" -gt 0 ]; }; then
+        ready=1
+        break
+      fi
+    fi
+    sleep 0.1
+  done
+
+  if [ "$ready" -ne 1 ]; then
+    echo "ERROR: zalo-rust window opened, but SQLite DB did not finish initializing at $db_path" >&2
+    kill "$app_pid" "$xvfb_pid" 2>/dev/null || true
+    exit 1
+  fi
+
+  # Let first two paint passes settle
+  sleep 0.3
+
+  local expected_geom="1220x760"
+  if [ "$compact" -eq 1 ]; then
+    expected_geom="780x640"
+  fi
+  local bin_mtime
+  bin_mtime="$(stat -c %Y "$bin_path")"
+
+  cat >"$sdir/state.env" <<EOF
+RUN_ID=$(printf '%q' "$run_id")
+DISPLAY_NUM=$(printf '%q' "$disp")
+APP_PID=$(printf '%q' "$app_pid")
+XVFB_PID=$(printf '%q' "$xvfb_pid")
+WID=$(printf '%q' "$wid")
+BIN_PATH=$(printf '%q' "$bin_path")
+BIN_MTIME=$(printf '%q' "$bin_mtime")
+DATA_DIR=$(printf '%q' "$data_dir")
+DB_PATH=$(printf '%q' "$db_path")
+ARTIFACTS_DIR=$(printf '%q' "$artifacts_dir")
+DEMO_MODE=$(printf '%q' "$demo")
+EXPECTED_GEOM=$(printf '%q' "$expected_geom")
+EOF
+
+  echo "RUN_ID=$run_id"
+  echo "DISPLAY=:$disp"
+  echo "WID=$wid"
+  echo "APP_PID=$app_pid"
+  echo "XVFB_PID=$xvfb_pid"
+  echo "DATA_DIR=$data_dir"
+  echo "ARTIFACTS_DIR=$artifacts_dir"
+}
+
+cmd_doctor() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) echo "ERROR: unknown doctor option '$1'" >&2; exit 1 ;;
+    esac
+  done
+  [ -n "$run_id" ] || { echo "ERROR: doctor requires --run-id" >&2; exit 1; }
+  load_state "$run_id"
+
+  local ok=1
+
+  if kill -0 "$XVFB_PID" 2>/dev/null; then
+    echo "OK   xvfb_pid=$XVFB_PID display=:$DISPLAY_NUM"
+  else
+    echo "FAIL xvfb_pid=$XVFB_PID is not running"
+    ok=0
+  fi
+
+  if kill -0 "$APP_PID" 2>/dev/null; then
+    local rss_kb
+    rss_kb="$(awk '/^VmRSS:/ {print $2}' "/proc/$APP_PID/status" 2>/dev/null || echo 0)"
+    echo "OK   app_pid=$APP_PID rss_kb=$rss_kb"
+  else
+    echo "FAIL app_pid=$APP_PID is not running"
+    ok=0
+  fi
+
+  local win_name geom
+  win_name="$(DISPLAY=":$DISPLAY_NUM" xdotool getwindowname "$WID" 2>/dev/null || true)"
+  geom="$(DISPLAY=":$DISPLAY_NUM" xdotool getwindowgeometry "$WID" 2>/dev/null | awk '/Geometry:/ {print $2}' || true)"
+  if [ "$win_name" = "Zalo Rust 26.11.12 — Linux CPUI Native" ] && [ "$geom" = "$EXPECTED_GEOM" ]; then
+    echo "OK   window wid=$WID title=\"$win_name\" geometry=$geom"
+  else
+    echo "FAIL window wid=$WID title=\"$win_name\" geometry=\"$geom\" (expected $EXPECTED_GEOM)"
+    ok=0
+  fi
+
+  local cur_mtime
+  cur_mtime="$(stat -c %Y "$BIN_PATH" 2>/dev/null || echo 0)"
+  if [ "$cur_mtime" = "$BIN_MTIME" ]; then
+    echo "OK   binary=$BIN_PATH (matches launched build)"
+  else
+    echo "WARN binary=$BIN_PATH was rebuilt after launch (launched=$BIN_MTIME current=$cur_mtime)"
+  fi
+
+  case "$DATA_DIR" in
+    /tmp/zalo-rust-verify-*)
+      echo "OK   data_dir=$DATA_DIR (isolated)"
+      ;;
+    *)
+      echo "FAIL data_dir=$DATA_DIR is not an isolated verification directory"
+      ok=0
+      ;;
+  esac
+
+  if [ -f "$DB_PATH" ]; then
+    local tables convs msgs todos e2ee
+    tables="$(sqlite3 -readonly -batch -noheader "$DB_PATH" \
+      "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'message_fts%';")"
+    convs="$(sqlite3 -readonly -batch -noheader "$DB_PATH" "SELECT COUNT(*) FROM conversation;")"
+    msgs="$(sqlite3 -readonly -batch -noheader "$DB_PATH" "SELECT COUNT(*) FROM message;")"
+    todos="$(sqlite3 -readonly -batch -noheader "$DB_PATH" "SELECT COUNT(*) FROM todo;")"
+    e2ee="$(sqlite3 -readonly -batch -noheader "$DB_PATH" "SELECT COUNT(*) FROM e2ee_session;")"
+    if [ "$tables" -eq 89 ]; then
+      echo "OK   sqlite tables=$tables conversations=$convs messages=$msgs todos=$todos e2ee_sessions=$e2ee"
+    else
+      echo "FAIL sqlite tables=$tables (expected 89)"
+      ok=0
+    fi
+  else
+    echo "FAIL sqlite database missing at $DB_PATH"
+    ok=0
+  fi
+
+  local sock="${XDG_RUNTIME_DIR:-/tmp}/zalo-rust.sock"
+  if [ -S "$sock" ]; then
+    echo "INFO host single-instance socket exists ($sock) — bypassed via --multi-instance"
+  else
+    echo "OK   no single-instance socket created ($sock)"
+  fi
+
+  echo "INFO artifacts_dir=$ARTIFACTS_DIR"
+
+  [ "$ok" -eq 1 ]
+}
+
+cmd_screenshot() {
+  local run_id="" out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      --out)    out="$2"; shift 2 ;;
+      *) echo "ERROR: unknown screenshot option '$1'" >&2; exit 1 ;;
+    esac
+  done
+  [ -n "$run_id" ] && [ -n "$out" ] || { echo "ERROR: screenshot requires --run-id and --out" >&2; exit 1; }
+  load_state "$run_id"
+  mkdir -p "$(dirname "$out")"
+  DISPLAY=":$DISPLAY_NUM" import -window "$WID" "$out"
+  [ -s "$out" ] || { echo "ERROR: empty screenshot written to $out" >&2; exit 1; }
+  echo "SCREENSHOT=$out"
+}
+
+cmd_click() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$run_id" ] && [ $# -eq 2 ] || { echo "ERROR: click requires --run-id ID X Y" >&2; exit 1; }
+  local x="$1" y="$2"
+  load_state "$run_id"
+  DISPLAY=":$DISPLAY_NUM" xdotool windowfocus --sync "$WID"
+  DISPLAY=":$DISPLAY_NUM" xdotool mousemove --window "$WID" "$x" "$y" click 1
+  sleep 0.15
+}
+
+cmd_click_target() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$run_id" ] && [ $# -eq 1 ] || { echo "ERROR: click-target requires --run-id ID TARGET" >&2; exit 1; }
+  local xy
+  xy="$(resolve_target_xy "$1")"
+  # shellcheck disable=SC2086
+  cmd_click --run-id "$run_id" $xy
+}
+
+cmd_type() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$run_id" ] && [ $# -ge 1 ] || { echo "ERROR: type requires --run-id ID TEXT" >&2; exit 1; }
+  local text="$*"
+  load_state "$run_id"
+  DISPLAY=":$DISPLAY_NUM" xdotool windowfocus --sync "$WID"
+  DISPLAY=":$DISPLAY_NUM" xdotool type --window "$WID" --clearmodifiers --delay 20 "$text"
+  sleep 0.15
+}
+
+cmd_key() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$run_id" ] && [ $# -ge 1 ] || { echo "ERROR: key requires --run-id ID KEYSYM" >&2; exit 1; }
+  load_state "$run_id"
+  DISPLAY=":$DISPLAY_NUM" xdotool windowfocus --sync "$WID"
+  DISPLAY=":$DISPLAY_NUM" xdotool key --window "$WID" --clearmodifiers "$@"
+  sleep 0.2
+}
+
+cmd_db() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$run_id" ] && [ $# -ge 1 ] || { echo "ERROR: db requires --run-id ID SQL" >&2; exit 1; }
+  load_state "$run_id"
+  sqlite3 -readonly -batch -header "$DB_PATH" "$1"
+}
+
+cmd_cli() {
+  local bin_path="$DEFAULT_BIN"
+  local data_dir=""
+  local inject_isolation=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --bin)         bin_path="$2"; shift 2 ;;
+      --data-dir)    data_dir="$2"; shift 2 ;;
+      --no-data-dir) inject_isolation=0; shift ;;
+      --)            shift; break ;;
+      *) echo "ERROR: unknown cli option '$1' (pass zalo-rust args after --)" >&2; exit 1 ;;
+    esac
+  done
+  if [ ! -x "$bin_path" ]; then
+    (cd "$REPO_ROOT" && cargo build --release)
+  fi
+  local cleanup_tmp=0
+  if [ "$inject_isolation" -eq 1 ] && [ -z "$data_dir" ]; then
+    data_dir="$(mktemp -d /tmp/zalo-rust-cli.XXXXXX)"
+    cleanup_tmp=1
+  fi
+  local rc=0
+  if [ "$inject_isolation" -eq 1 ]; then
+    env -u WAYLAND_DISPLAY "$bin_path" --multi-instance --data-dir "$data_dir" "$@" || rc=$?
+  else
+    env -u WAYLAND_DISPLAY "$bin_path" "$@" || rc=$?
+  fi
+  if [ "$cleanup_tmp" -eq 1 ]; then
+    rm -rf "$data_dir"
+  fi
+  return "$rc"
+}
+
+cmd_cleanup() {
+  local run_id=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      *) echo "ERROR: unknown cleanup option '$1'" >&2; exit 1 ;;
+    esac
+  done
+  [ -n "$run_id" ] || { echo "ERROR: cleanup requires --run-id" >&2; exit 1; }
+  local sdir
+  sdir="$(state_dir_for "$run_id")"
+  if [ ! -d "$sdir" ]; then
+    echo "CLEANUP_NOOP=$sdir (already absent)"
+    return 0
+  fi
+
+  if [ -f "$sdir/state.env" ]; then
+    # shellcheck disable=SC1091
+    source "$sdir/state.env"
+    if [ -n "${APP_PID:-}" ] && kill -0 "$APP_PID" 2>/dev/null; then
+      kill "$APP_PID" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$APP_PID" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -9 "$APP_PID" 2>/dev/null || true
+    fi
+    if [ -n "${XVFB_PID:-}" ] && kill -0 "$XVFB_PID" 2>/dev/null; then
+      kill "$XVFB_PID" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$XVFB_PID" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -9 "$XVFB_PID" 2>/dev/null || true
+    fi
+  fi
+
+  rm -rf "$sdir"
+  echo "CLEANED_STATE=$sdir"
+  if [ -n "${ARTIFACTS_DIR:-}" ]; then
+    echo "PRESERVED_ARTIFACTS=$ARTIFACTS_DIR"
+  fi
+}
+
+[ $# -ge 1 ] || { usage; exit 1; }
+subcmd="$1"
+shift
+case "$subcmd" in
+  launch)       cmd_launch "$@" ;;
+  doctor)       cmd_doctor "$@" ;;
+  screenshot)   cmd_screenshot "$@" ;;
+  click)        cmd_click "$@" ;;
+  click-target) cmd_click_target "$@" ;;
+  type)         cmd_type "$@" ;;
+  key)          cmd_key "$@" ;;
+  db)           cmd_db "$@" ;;
+  cli)          cmd_cli "$@" ;;
+  cleanup)      cmd_cleanup "$@" ;;
+  -h|--help)    usage ;;
+  *) echo "ERROR: unknown command '$subcmd'" >&2; usage; exit 1 ;;
+esac
