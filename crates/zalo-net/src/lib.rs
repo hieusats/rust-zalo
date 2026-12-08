@@ -2712,7 +2712,10 @@ mod tests {
         assert_eq!(ph1.params["height"], 600);
         assert_eq!(ph1.params["desc"], "cap");
         assert_eq!(ph1.params["clientId"], 5001);
-        assert_eq!(ph1.params["imei"], "imei-mp-test");
+        assert!(
+            ph1.params.get("imei").is_none(),
+            "send_photo_multipart must omit extraneous imei"
+        );
         assert_eq!(ph1.params["ttl"], 0);
 
         let phg = find("/api/group/sendpt");
@@ -2758,5 +2761,411 @@ mod tests {
             reacts[1]["rMsg"][0]["msgType"].as_i64(),
             Some(cli_msg_type::from_msg_type(msg_type::PHOTO) as i64)
         );
+    }
+
+    #[tokio::test]
+    async fn test_repro_cloud_recent_and_old_require_nretry_zero() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+
+        let enk = B64.encode([0x61u8; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<(String, std::collections::HashMap<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((_method, path_q, _hdrs, _body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                let q = parse_kv_pairs(qs);
+                let has_nretry = q.get("nretry").map(|s| s.as_str()) == Some("0");
+                rec_srv.lock().unwrap().push((path.to_string(), q));
+
+                let body = if has_nretry {
+                    r#"{"error_code":0,"error_message":"Successful.","data":{"groupMsgs":[]}}"#
+                } else {
+                    r#"{"error_code":604,"error_message":"Invalid nretry"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-cloud-nretry".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.cloud = api_base;
+        client
+            .set_session_credentials("222135".into(), "sek_c1".into(), enk, Some(ep), None)
+            .unwrap();
+        client.set_send2me_id(Some("222135".into()));
+
+        let recent = client.get_cloud_recent("222135", "0", 30).await.unwrap();
+        let old = client.get_cloud_old("222135", "0", 30).await.unwrap();
+        srv.abort();
+
+        assert_eq!(recent["error_code"].as_i64(), Some(0), "get_cloud_recent failed without nretry=0: {recent}");
+        assert_eq!(old["error_code"].as_i64(), Some(0), "get_cloud_old failed without nretry=0: {old}");
+        let reqs = recorded.lock().unwrap().clone();
+        let rec_q = reqs.iter().find(|(p, _)| p == "/api/cm/getrecentv2").unwrap();
+        assert_eq!(rec_q.1.get("nretry").map(|s| s.as_str()), Some("0"));
+        let old_q = reqs.iter().find(|(p, _)| p == "/api/cm/getoldv2").unwrap();
+        assert_eq!(old_q.1.get("nretry").map(|s| s.as_str()), Some("0"));
+    }
+
+    #[tokio::test]
+    async fn test_repro_encrypted_http_checks_status_and_warns_on_decrypt_failure() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::endpoints::{ServiceDomain, ServiceEndpoints};
+
+        struct WarnCounter(Arc<AtomicUsize>);
+        impl tracing::Subscriber for WarnCounter {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let enk = B64.encode([0x62u8; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((_method, path_q, _hdrs, _body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let path = path_q.split('?').next().unwrap_or("");
+                let (status, ctype, body) = match path {
+                    "/api/err/html" => ("502 Bad Gateway", "text/html", "<html>Bad Gateway</html>"),
+                    "/api/err/json" => ("500 Internal Server Error", "application/json", r#"{"error_code":500,"error_message":"boom"}"#),
+                    "/api/err/postq" => ("503 Service Unavailable", "text/plain", "overloaded"),
+                    _ => ("200 OK", "application/json", r#"{"error_code":0,"data":"not_valid_base64!!!"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-http-err".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.chat = api_base.clone();
+        ep.file = api_base;
+        client
+            .set_session_credentials("222135".into(), "sek_e".into(), enk, Some(ep), None)
+            .unwrap();
+
+        let err_get = client
+            .call_encrypted_get(ServiceDomain::Chat, "/api/err/html", &json!({}))
+            .await
+            .expect_err("502 HTML on GET must fail");
+        assert!(
+            err_get.to_string().contains("502"),
+            "GET non-2xx error must report HTTP status, got: {err_get}"
+        );
+
+        let err_post = client
+            .call_encrypted_post(ServiceDomain::Chat, "/api/err/json", &json!({}))
+            .await
+            .expect_err("500 JSON on POST must fail before resp.json()");
+        assert!(
+            err_post.to_string().contains("500"),
+            "POST non-2xx error must report HTTP status, got: {err_post}"
+        );
+
+        let err_postq = client
+            .call_encrypted_post_query(ServiceDomain::Chat, "/api/err/postq", &json!({}), &[])
+            .await
+            .expect_err("503 on POST query must fail");
+        assert!(
+            err_postq.to_string().contains("503"),
+            "POST query non-2xx error must report HTTP status, got: {err_postq}"
+        );
+
+        let warn_count = Arc::new(AtomicUsize::new(0));
+        let sub = WarnCounter(warn_count.clone());
+        tracing::subscriber::with_default(sub, || {
+            let _ = client.decrypt_if_needed(
+                "/api/bad/cipher",
+                json!({ "error_code": 0, "data": "not_valid_base64!!!" }),
+            );
+            let bad_json_ct = client.encode_sek_str("not-json-at-all").unwrap();
+            let _ = client.decrypt_if_needed(
+                "/api/bad/json",
+                json!({ "error_code": 0, "data": bad_json_ct }),
+            );
+        });
+        assert!(
+            warn_count.load(Ordering::Relaxed) >= 2,
+            "decrypt_if_needed must emit tracing::warn! on decrypt and JSON parse failures, got {}",
+            warn_count.load(Ordering::Relaxed)
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_repro_send_wire_parity_nretry_quote_link_and_photo_multipart() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::constants::msg_type;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::models::QuoteRef;
+
+        let enk = B64.encode([0x63u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+
+        #[derive(Debug, Clone)]
+        struct ReqLog {
+            path: String,
+            query: std::collections::HashMap<String, String>,
+            params: Value,
+            body: String,
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<ReqLog>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((_method, path_q, _hdrs, body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                let q = parse_kv_pairs(qs);
+                let form = parse_kv_pairs(&body);
+                let enc_param = form.get("params").or_else(|| q.get("params"));
+                let dec = enc_param
+                    .and_then(|ep| cipher_srv.decode_aes(ep).ok())
+                    .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                    .unwrap_or(Value::Null);
+                rec_srv.lock().unwrap().push(ReqLog {
+                    path: path.to_string(),
+                    query: q,
+                    params: dec,
+                    body,
+                });
+
+                let ok_body = r#"{"error_code":0,"error_message":"Successful.","data":{"msgId":"123"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-send-parity".into(), "Linux".into()).unwrap();
+        client
+            .set_session_credentials(
+                "222135".into(),
+                "sek_sp".into(),
+                enk,
+                Some(all_endpoints_to(&api_base)),
+                None,
+            )
+            .unwrap();
+
+        client.send_text_with_ttl("333444", false, "hi", 101, 0).await.unwrap();
+        client.send_text_with_ttl("g888001", true, "hi grp", 102, 0).await.unwrap();
+
+        let text_quote = QuoteRef {
+            msg_id: "q1".into(),
+            cli_msg_id: "cq1".into(),
+            from_uid: "333444".into(),
+            sender_name: "An".into(),
+            preview: "Hello".into(),
+            msg_type: msg_type::TEXT,
+            ts_ms: 1733600000000,
+        };
+        let photo_quote = QuoteRef {
+            msg_id: "q2".into(),
+            cli_msg_id: "cq2".into(),
+            from_uid: "333444".into(),
+            sender_name: "An".into(),
+            preview: "Photo".into(),
+            msg_type: msg_type::PHOTO,
+            ts_ms: 1733600000001,
+        };
+        client.send_quote("333444", false, "reply text", &text_quote, 103).await.unwrap();
+        client.send_quote("g888001", true, "reply photo", &photo_quote, 104).await.unwrap();
+        client.send_sticker("333444", false, 10, 2, 3, 105).await.unwrap();
+        client.send_sticker("g888001", true, 11, 2, 3, 106).await.unwrap();
+        client.send_mention("g888001", "@An hi", json!([{"uid":"333444","pos":0,"len":3}]), 107).await.unwrap();
+        client
+            .send_link("333444", false, "https://rust-lang.org", "https://rust-lang.org", "Rust", "Lang", "", 108)
+            .await
+            .unwrap();
+        client
+            .send_link("g888001", true, "https://rust-lang.org", "https://rust-lang.org", "Rust", "Lang", "", 109)
+            .await
+            .unwrap();
+        client
+            .send_e2ee_message_1_1("333444", &[json!({"toId":"333444","message":"CT"})], 110)
+            .await
+            .unwrap();
+        client.send_e2ee_message_group("g888001", "GRP_CT", 111).await.unwrap();
+        client
+            .send_photo_multipart("333444", false, "shot.png", b"PNG".to_vec(), 100, 100, "", 112)
+            .await
+            .unwrap();
+        client
+            .send_photo_multipart("g888001", true, "anim.webp", b"WEBP".to_vec(), 100, 100, "", 113)
+            .await
+            .unwrap();
+        srv.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        let find = |path: &str| {
+            reqs.iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("missing request {path}"))
+        };
+
+        for path in [
+            "/api/message/sms",
+            "/api/group/sendmsg",
+            "/api/message/quote",
+            "/api/group/quote",
+            "/api/message/sticker",
+            "/api/group/sticker",
+            "/api/group/mention",
+            "/api/message/link",
+            "/api/group/sendlink",
+            "/api/e2ee/pc/message/sms",
+            "/api/e2ee/pc/group/sms",
+            "/api/message/photo",
+            "/api/group/sendpt",
+        ] {
+            let r = find(path);
+            assert_eq!(
+                r.query.get("nretry").map(|s| s.as_str()),
+                Some("0"),
+                "{path} must send &nretry=0 in query string"
+            );
+        }
+
+        let qt = find("/api/message/quote");
+        assert!(
+            qt.params.get("qmsgAttach").is_none(),
+            "TEXT quote must omit qmsgAttach, got: {}",
+            qt.params
+        );
+        let qp = find("/api/group/quote");
+        assert_eq!(qp.params["qmsgAttach"].as_str(), Some("{}"));
+
+        let link1 = find("/api/message/link");
+        assert_eq!(link1.params["toId"].as_str(), Some("333444"), "1:1 link must use camelCase toId");
+        assert!(link1.params.get("toid").is_none(), "1:1 link must not use lowercase toid");
+        assert_eq!(link1.params["mentionInfo"].as_str(), Some(""));
+
+        let ph_png = find("/api/message/photo");
+        assert!(
+            ph_png.body.to_ascii_lowercase().contains("content-type: image/png"),
+            "PNG photo multipart must set image/png MIME, got: {}",
+            ph_png.body
+        );
+        assert!(ph_png.params.get("imei").is_none(), "send_photo_multipart must omit imei");
+
+        let ph_webp = find("/api/group/sendpt");
+        assert!(
+            ph_webp.body.to_ascii_lowercase().contains("content-type: image/webp"),
+            "WebP photo multipart must set image/webp MIME, got: {}",
+            ph_webp.body
+        );
+        assert!(ph_webp.params.get("imei").is_none(), "group send_photo_multipart must omit imei");
+    }
+
+    #[tokio::test]
+    async fn test_repro_send_post_failover_rotates_overrides_on_connect_error() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_base = format!("http://{}", backup_listener.local_addr().unwrap());
+        let backup_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = backup_listener.accept().await {
+                if let Some((_m, _p, _h, _b)) = read_full_http_request(&mut sock).await {
+                    let body = r#"{"error_code":0,"error_message":"Successful.","data":{"msgId":"backup_ok"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let enk = B64.encode([0x64u8; 32]);
+        let client = ZaloApiClient::new("zalo.me", "imei-failover".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        let dead_base = format!("http://{dead_addr}");
+        ep.chat = dead_base.clone();
+        ep.overrides
+            .insert("chat".into(), vec![dead_base, backup_base]);
+        client
+            .set_session_credentials("222135".into(), "sek_fo".into(), enk, Some(ep), None)
+            .unwrap();
+
+        let res = client
+            .send_text("333444", false, "hello failover", 5001)
+            .await
+            .expect("send_text must fail over to backup chat override on connect refusal");
+        assert_eq!(res["data"]["msgId"].as_str(), Some("backup_ok"));
+        backup_srv.abort();
     }
 }

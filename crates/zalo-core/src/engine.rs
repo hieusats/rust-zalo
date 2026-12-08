@@ -2760,4 +2760,322 @@ mod tests {
             demo_cloud.content
         );
     }
+
+    #[test]
+    fn test_repro_group_placeholder_keeps_version_zero_and_does_not_clobber_existing_version() {
+        let dir = TempDirGuard::new("group_ver_bug");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            None,
+            Some(&json!({ "data": { "gridVerMap": { "9001": 42 } } })),
+        )
+        .unwrap();
+
+        let g_placeholder = eng.groups.iter().find(|g| g.group_id == "g9001").unwrap();
+        assert_eq!(
+            g_placeholder.version, 0,
+            "placeholder group must stay at version 0 so stale diffing triggers getmg-v2"
+        );
+
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "9001": {
+                        "name": "Nhóm Real",
+                        "version": 42
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            eng.groups.iter().find(|g| g.group_id == "g9001").unwrap().version,
+            42
+        );
+
+        eng.ingest_live_sync_data(
+            None,
+            Some(&json!({ "data": { "gridVerMap": { "9001": 99 } } })),
+        )
+        .unwrap();
+        assert_eq!(
+            eng.groups.iter().find(|g| g.group_id == "g9001").unwrap().version,
+            42,
+            "ingest_live_sync_data must not prematurely overwrite local group version before getmg-v2"
+        );
+    }
+
+    #[test]
+    fn test_repro_contacts_filter_invalid_and_detect_oa_and_blocked() {
+        let dir = TempDirGuard::new("contacts_oa_blk");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        let friends_json = json!({
+            "data": [
+                { "userId": "u_good", "displayName": "Bạn Thật", "isFr": 1, "isValid": 1 },
+                { "userId": "u_not_fr", "displayName": "Không Phải Bạn", "isFr": 0, "isValid": 1 },
+                { "userId": "u_invalid", "displayName": "Tài Khoản Khóa", "isFr": 1, "isValid": 0 },
+                { "userId": "u_oa_obj", "displayName": "ZaloPay OA", "oaInfo": { "oaId": "100" } },
+                { "userId": "u_oa_flag", "displayName": "Zalo Cloud OA", "isOA": 1 },
+                { "userId": "u_blocked", "displayName": "Người Bị Chặn", "isBlocked": 1 }
+            ]
+        });
+        let (fc, _) = eng.ingest_live_sync_data(Some(&friends_json), None).unwrap();
+        assert_eq!(fc, 4, "must skip isFr=0 and isValid=0 rows");
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_not_fr"));
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_invalid"));
+        assert!(eng.friend_meta.get("u_oa_obj").is_some_and(|m| m.is_oa));
+        assert!(eng.friend_meta.get("u_oa_flag").is_some_and(|m| m.is_oa));
+        assert!(
+            eng.storage.get_friend_meta("u_oa_obj").unwrap().is_oa,
+            "OA flag must persist in SQLite"
+        );
+        assert!(
+            eng.friends
+                .iter()
+                .find(|f| f.user_id == "u_blocked")
+                .unwrap()
+                .is_blocked
+        );
+        assert!(eng.blocked_friends.iter().any(|f| f.user_id == "u_blocked"));
+    }
+
+    #[test]
+    fn test_repro_stub_conversations_zero_timestamp_and_self_heal_existing_db() {
+        let dir = TempDirGuard::new("stub_ts_heal");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        eng.ingest_live_sync_data(
+            Some(&json!({
+                "data": [{
+                    "userId": "u_stub_fr",
+                    "displayName": "Stub Friend",
+                    "lastActionTime": 1_750_000_000_000i64
+                }]
+            })),
+            Some(&json!({
+                "data": { "gridVerMap": { "7771": 5 } }
+            })),
+        )
+        .unwrap();
+        eng.ingest_group_details(&json!({
+            "data": {
+                "gridInfoMap": {
+                    "7772": { "name": "Direct Group Detail", "version": 3 }
+                }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_stub_fr")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "new friend stub must start with last_message_time_ms = 0"
+        );
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g7771")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "new group stub must start with last_message_time_ms = 0"
+        );
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g7772")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "new group detail stub must start with last_message_time_ms = 0"
+        );
+
+        let poisoned = Conversation {
+            id: "u_poisoned".into(),
+            title: "Poisoned Stub".into(),
+            avatar_url: String::new(),
+            is_group: false,
+            is_cloud: false,
+            is_online: false,
+            pinned: false,
+            muted: false,
+            archived: false,
+            e2ee_enabled: false,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: String::new(),
+            last_message_sender: String::new(),
+            last_message_time_ms: 1_770_000_000_000,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+        eng.storage.upsert_conversation(&poisoned).unwrap();
+        eng.hydrate_from_storage().unwrap();
+
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_poisoned")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "legacy poisoned empty stub must self-heal to 0 in RAM"
+        );
+        assert_eq!(
+            eng.storage
+                .list_conversations()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == "u_poisoned")
+                .unwrap()
+                .last_message_time_ms,
+            0,
+            "legacy poisoned empty stub must self-heal to 0 in SQLite"
+        );
+    }
+
+    #[test]
+    fn test_repro_deterministic_zalo_pc_vietnamese_sorting_on_hydrate_and_sort() {
+        let dir = TempDirGuard::new("vn_sorting");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", None),
+            Some("s2m_1".into()),
+        )
+        .unwrap();
+
+        let make_conv = |id: &str, title: &str, pinned: bool, ts: i64, preview: &str| Conversation {
+            id: id.into(),
+            title: title.into(),
+            avatar_url: String::new(),
+            is_group: false,
+            is_cloud: false,
+            is_online: false,
+            pinned,
+            muted: false,
+            archived: false,
+            e2ee_enabled: false,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: preview.into(),
+            last_message_sender: if preview.is_empty() { String::new() } else { "A".into() },
+            last_message_time_ms: ts,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+
+        for c in [
+            make_conv("stub_duc", "Đức Anh", false, 0, ""),
+            make_conv("stub_anh", "Ánh Tuyết", false, 0, ""),
+            make_conv("stub_binh", "Bình Minh", false, 0, ""),
+            make_conv("stub_an", "An Nhiên", false, 0, ""),
+            make_conv("act_old", "Hoạt Động Cũ", false, 1_700_000_001_000, "old"),
+            make_conv("act_new", "Hoạt Động Mới", false, 1_700_000_005_000, "new"),
+            make_conv("pin_1", "Ghim 1", true, 1_700_000_000_500, "pinned"),
+        ] {
+            eng.storage.upsert_conversation(&c).unwrap();
+        }
+
+        let make_fr = |uid: &str, name: &str, alias: Option<&str>, online: bool| Friend {
+            user_id: uid.into(),
+            display_name: name.into(),
+            alias: alias.map(str::to_string),
+            phone: String::new(),
+            avatar_url: String::new(),
+            status_text: String::new(),
+            is_online: online,
+            last_online_ms: 0,
+            is_close_friend: false,
+            is_blocked: false,
+        };
+        for f in [
+            make_fr("f_duc", "Đức", None, true),
+            make_fr("f_binh", "Bình", None, false),
+            make_fr("f_anh", "Trần Z", Some("Ánh Alias"), false),
+            make_fr("f_an", "An", None, false),
+        ] {
+            eng.storage.upsert_friend(&f).unwrap();
+        }
+        for (gid, gname) in [("g_d", "Đội Dev"), ("g_a", "Ánh Sáng"), ("g_b", "Báo Cáo")] {
+            eng.storage
+                .upsert_group(&Group {
+                    group_id: gid.into(),
+                    name: gname.into(),
+                    avatar_url: String::new(),
+                    description: String::new(),
+                    creator_id: String::new(),
+                    member_count: 1,
+                    members: vec![],
+                    invite_link: None,
+                    is_e2ee: false,
+                    version: 1,
+                })
+                .unwrap();
+        }
+
+        eng.hydrate_from_storage().unwrap();
+
+        let non_cloud_ids: Vec<&str> = eng
+            .conversations
+            .iter()
+            .filter(|c| !c.is_cloud)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(
+            non_cloud_ids,
+            vec![
+                "pin_1",
+                "act_new",
+                "act_old",
+                "stub_an",
+                "stub_anh",
+                "stub_binh",
+                "stub_duc",
+            ],
+            "conversations must sort pinned DESC, activity DESC, time DESC, Vietnamese title ASC"
+        );
+
+        let friend_ids: Vec<&str> = eng.friends.iter().map(|f| f.user_id.as_str()).collect();
+        assert_eq!(
+            friend_ids,
+            vec!["f_an", "f_anh", "f_binh", "f_duc"],
+            "friends must sort by Vietnamese-folded effective_name after hydrate_from_storage"
+        );
+
+        let group_ids: Vec<&str> = eng.groups.iter().map(|g| g.group_id.as_str()).collect();
+        assert_eq!(
+            group_ids,
+            vec!["g_a", "g_b", "g_d"],
+            "groups must sort by Vietnamese-folded name after hydrate_from_storage"
+        );
+    }
 }

@@ -837,4 +837,32 @@ mod tests {
         assert_eq!(ep.base_for(ServiceDomain::ChatE2ee), "https://chat-wpa.zalo.me");
         assert_eq!(ep.base_for(ServiceDomain::GroupE2ee), "https://group-wpa.zalo.me");
     }
+
+    #[test]
+    fn test_repro_sync_and_group_member_endpoint_domains() {
+        assert_eq!(
+            lookup_endpoint("/api/message/cancel_pull_mobile_msg").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/message/get_crossdb").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/message/pull_mobile_msg").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/transfer-sync-v2/request-sync").unwrap().domain,
+            ServiceDomain::File
+        );
+        assert_eq!(
+            lookup_endpoint("/api/syncmsg/confirm").unwrap().domain,
+            ServiceDomain::Auth
+        );
+        assert_eq!(
+            lookup_endpoint("/api/social/group/members").unwrap().domain,
+            ServiceDomain::Profile
+        );
+    }
 }
