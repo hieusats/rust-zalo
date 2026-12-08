@@ -372,7 +372,13 @@ impl ModalsState {
                         }
                     });
 
-                    ui.separator();
+                    let divider_col =
+                        crate::theme::ZaloColors::for_theme(engine.settings.theme).border;
+                    ui.row()
+                        .w(1.0)
+                        .h_fill()
+                        .bg(divider_col)
+                        .children(|_| {});
 
                     // Right tab content
                     ui.scroll().fill().pr(6).children(|ui| {
@@ -1305,7 +1311,11 @@ impl ModalsState {
                             }
                         }
 
-                        for f in &engine.friends {
+                        for f in engine
+                            .friends
+                            .iter()
+                            .filter(|f| !engine.friend_meta.get(&f.user_id).is_some_and(|m| m.is_oa))
+                        {
                             let sel = self.todo_assignees.contains(&f.user_id);
                             let b = ui.button(f.effective_name()).small();
                             let hit = if sel {

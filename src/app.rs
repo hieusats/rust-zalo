@@ -27,6 +27,7 @@ use zalo_native::zcall::{AudioBackendInfo, NativeModuleStatus};
 use zalo_native::zlogger::{LogChannel, ZaloFileLogger};
 use zalo_net::QrScanResult;
 use zalo_protocol::constants::{forward_type, limits, msg_type};
+use zalo_protocol::endpoints::ServiceDomain;
 use zalo_protocol::models::*;
 
 use crate::doodle::DoodleState;
@@ -38,6 +39,15 @@ use crate::theme::{
 };
 
 const THUMB_CACHE_MAX: usize = 128;
+const IMAGE_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+pub(crate) const CLOUD_MAX_MSG_ID: &str = "9223372036854775808";
+
+#[derive(Debug, Clone)]
+pub(crate) enum DownloadOpenMode {
+    None,
+    System,
+    PhotoViewer { title: String },
+}
 
 /// Bounded LRU CPU bitmap cache (max 128 images) to prevent unbounded RAM growth.
 pub(crate) struct LruBitmapCache {
@@ -177,9 +187,14 @@ pub(crate) enum AsyncEvent {
     RemoteImageFailed(String),
     RemoteFileDownloaded {
         path: PathBuf,
-        open_after: bool,
+        open_mode: DownloadOpenMode,
         conv_id: Option<String>,
         msg_id: Option<String>,
+    },
+    StickerCategoriesLoaded(Vec<StickerCategory>),
+    StickerDetailLoaded {
+        sticker_id: String,
+        url: Option<String>,
     },
     RemoteFileDownloadFailed(String),
     ScreenshotCaptured {
@@ -311,7 +326,9 @@ pub struct ZaloCpuiApp {
 
     pub(crate) thumb_cache: LruBitmapCache,
     pub(crate) inflight_images: HashSet<String>,
-    pub(crate) failed_images: HashSet<String>,
+    pub(crate) failed_images: HashMap<String, Instant>,
+    pub(crate) sticker_url_cache: HashMap<String, String>,
+    pub(crate) inflight_stickers: HashSet<String>,
 
     // Modals & viewers
     pub(crate) doodle: DoodleState,
@@ -333,7 +350,7 @@ pub struct ZaloCpuiApp {
 impl ZaloCpuiApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        engine: ZaloEngine,
+        mut engine: ZaloEngine,
         rt: tokio::runtime::Handle,
         compact_mode: bool,
         initial_tab: NavTab,
@@ -342,6 +359,7 @@ impl ZaloCpuiApp {
         deep_link: Option<String>,
         file_logger: Option<Arc<ZaloFileLogger>>,
     ) -> Self {
+        apply_initial_tab_selection(&mut engine, initial_tab);
         let (async_tx, async_rx) = mpsc::unbounded_channel();
         let initial_draft = engine
             .active_conversation()
@@ -432,7 +450,9 @@ impl ZaloCpuiApp {
             ocr_tool_output: String::new(),
             thumb_cache: LruBitmapCache::new(THUMB_CACHE_MAX),
             inflight_images: HashSet::new(),
-            failed_images: HashSet::new(),
+            failed_images: HashMap::new(),
+            sticker_url_cache: HashMap::new(),
+            inflight_stickers: HashSet::new(),
             doodle: DoodleState::default(),
             photo_viewer: PhotoViewerState::default(),
             modals: ModalsState::new(),
@@ -492,8 +512,11 @@ impl ZaloCpuiApp {
                 .unwrap_or_default();
             self.pending_mentions.clear();
             self.reply_quote = None;
+            self.in_chat_search_open = false;
+            self.in_chat_search.clear();
             self.in_chat_hits.clear();
             self.in_chat_hit_idx = 0;
+            self.highlighted_msg_id = None;
             self.show_group_rename = false;
             self.show_group_add_member = false;
             self.jump_to_bottom_requested = true;
@@ -727,7 +750,7 @@ impl ZaloCpuiApp {
                 }
             }
 
-            let (onl, reqs, pins, mutes, arch, lbls, todos, qms, cloud) = tokio::join!(
+            let (onl, reqs, pins, mutes, arch, lbls, todos, qms, cloud, sticker_cats_raw) = tokio::join!(
                 api.get_online_friends(),
                 api.get_friend_requests(false),
                 api.get_pinned_convs(),
@@ -740,9 +763,10 @@ impl ZaloCpuiApp {
                     if cloud_id == "cloud_of_me" {
                         Ok(Value::Null)
                     } else {
-                        api.get_cloud_recent(&cloud_id, "0", 30).await
+                        api.get_cloud_recent(&cloud_id, CLOUD_MAX_MSG_ID, 30).await
                     }
                 },
+                api.get_sticker_categories(),
             );
 
             if let Ok(v) = onl {
@@ -772,6 +796,27 @@ impl ZaloCpuiApp {
             if let Ok(v) = cloud {
                 if !v.is_null() {
                     let _ = tx.send(AsyncEvent::CloudRecentLoaded(v));
+                }
+            }
+            if let Ok(v) = sticker_cats_raw {
+                let mut parsed = parse_sticker_categories_response(&v);
+                for cat in parsed.iter_mut().take(4) {
+                    if cat.stickers.is_empty() && cat.id > 0 {
+                        if let Ok(detail) = api
+                            .call_encrypted_get(
+                                ServiceDomain::Sticker,
+                                "/api/message/sticker/category/detail",
+                                &json!({ "cid": cat.id }),
+                            )
+                            .await
+                        {
+                            cat.stickers = parse_sticker_items_from_value(&detail, cat.id);
+                        }
+                    }
+                }
+                parsed.retain(|c| !c.stickers.is_empty());
+                if !parsed.is_empty() {
+                    let _ = tx.send(AsyncEvent::StickerCategoriesLoaded(parsed));
                 }
             }
             waker.wake();
@@ -965,6 +1010,8 @@ impl ZaloCpuiApp {
         self.thumb_cache.clear();
         self.inflight_images.clear();
         self.failed_images.clear();
+        self.sticker_url_cache.clear();
+        self.inflight_stickers.clear();
         self.qr_bitmap = None;
         self.qr_loaded_at = None;
         self.composer_text.clear();
@@ -1010,8 +1057,14 @@ impl ZaloCpuiApp {
         if let Some(bmp) = self.thumb_cache.get(trimmed) {
             return Some(bmp);
         }
-        if self.inflight_images.contains(trimmed) || self.failed_images.contains(trimmed) {
+        if self.inflight_images.contains(trimmed) {
             return None;
+        }
+        if let Some(failed_at) = self.failed_images.get(trimmed) {
+            if failed_at.elapsed() < IMAGE_RETRY_COOLDOWN {
+                return None;
+            }
+            self.failed_images.remove(trimmed);
         }
         self.inflight_images.insert(trimmed.to_string());
         let api = self.engine.api.clone();
@@ -1050,12 +1103,11 @@ impl ZaloCpuiApp {
         None
     }
 
-    /// Download a remote attachment URL into `settings.download_dir` off the UI thread.
     pub(crate) fn download_remote_attachment(
         &mut self,
         url: String,
         file_name: String,
-        open_after: bool,
+        open_mode: DownloadOpenMode,
         conv_id: Option<String>,
         msg_id: Option<String>,
         ui: &mut Ui<'_>,
@@ -1087,7 +1139,7 @@ impl ZaloCpuiApp {
                         Ok(()) => {
                             let _ = tx.send(AsyncEvent::RemoteFileDownloaded {
                                 path: dest,
-                                open_after,
+                                open_mode,
                                 conv_id,
                                 msg_id,
                             });
@@ -1253,40 +1305,7 @@ impl ZaloCpuiApp {
                 api.send_text(&conv_id, is_group, &content, client_id).await
             };
 
-            match res {
-                Ok(v) if v["error_code"].as_i64().unwrap_or(0) == 0 => {
-                    let srv_id = v["data"]["msgId"]
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .or_else(|| v["data"]["msgId"].as_i64().map(|n| n.to_string()))
-                        .unwrap_or_default();
-                    if !srv_id.is_empty() {
-                        let _ = tx.send(AsyncEvent::MessageSendConfirmed {
-                            conv_id,
-                            local_msg_id,
-                            server_msg_id: srv_id,
-                        });
-                    }
-                }
-                Ok(v) => {
-                    let reason = v["error_message"]
-                        .as_str()
-                        .unwrap_or("Send failed")
-                        .to_string();
-                    let _ = tx.send(AsyncEvent::MessageSendFailed {
-                        conv_id,
-                        msg_id: local_msg_id,
-                        reason,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AsyncEvent::MessageSendFailed {
-                        conv_id,
-                        msg_id: local_msg_id,
-                        reason: e.to_string(),
-                    });
-                }
-            }
+            emit_live_send_result(&tx, conv_id, local_msg_id, res);
             waker.wake();
         });
     }
@@ -1350,8 +1369,15 @@ impl ZaloCpuiApp {
                         .map(|c| c.is_group)
                         .unwrap_or(false);
                     let fpath = path.to_path_buf();
-                    let is_photo = sent.msg_type == msg_type::PHOTO || sent.msg_type == msg_type::DOODLE;
-                    let client_id = sent.timestamp_ms;
+                    let is_photo = matches!(
+                        sent.msg_type,
+                        msg_type::PHOTO | msg_type::DOODLE | msg_type::PHOTO_2
+                    );
+                    let img_dims = sent.attachment.as_ref().and_then(|a| a.width.zip(a.height));
+                    let client_id = sent
+                        .cli_msg_id
+                        .parse::<i64>()
+                        .unwrap_or(sent.timestamp_ms);
                     let local_msg_id = sent.msg_id.clone();
 
                     self.rt.spawn(async move {
@@ -1363,8 +1389,13 @@ impl ZaloCpuiApp {
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("photo.png")
                                         .to_string();
-                                    api.upload_photo(&cid, is_group, &fname, bytes, client_id)
-                                        .await
+                                    let (img_w, img_h) = img_dims.unwrap_or_else(|| {
+                                        image::image_dimensions(&fpath).unwrap_or((0, 0))
+                                    });
+                                    api.send_photo_multipart(
+                                        &cid, is_group, &fname, bytes, img_w, img_h, "", client_id,
+                                    )
+                                    .await
                                 }
                                 Err(e) => Err(anyhow::anyhow!(e)),
                             }
@@ -1372,14 +1403,8 @@ impl ZaloCpuiApp {
                             api.send_file_multipart(&cid, is_group, &fpath, client_id)
                                 .await
                         };
-                        if let Err(e) = res {
-                            let _ = tx.send(AsyncEvent::MessageSendFailed {
-                                conv_id: cid,
-                                msg_id: local_msg_id,
-                                reason: e.to_string(),
-                            });
-                            w.wake();
-                        }
+                        emit_live_send_result(&tx, cid, local_msg_id, res);
+                        w.wake();
                     });
                 }
             }
@@ -1761,6 +1786,11 @@ impl ZaloCpuiApp {
                     match self.engine.switch_account(&uid) {
                         Ok(()) => {
                             self.thumb_cache.clear();
+                            self.inflight_images.clear();
+                            self.failed_images.clear();
+                            self.sticker_url_cache.clear();
+                            self.inflight_stickers.clear();
+                            apply_initial_tab_selection(&mut self.engine, self.nav_tab);
                             self.composer_text = self
                                 .engine
                                 .active_conversation()
@@ -2085,6 +2115,12 @@ impl ZaloCpuiApp {
                     if let Err(e) = self.engine.activate_live_session(sess, s2m) {
                         warn!("activate_live_session error: {e}");
                     }
+                    apply_initial_tab_selection(&mut self.engine, self.nav_tab);
+                    self.composer_text = self
+                        .engine
+                        .active_conversation()
+                        .map(|c| c.draft_text.clone())
+                        .unwrap_or_default();
                     let w = ui.waker();
                     self.start_live_session_sync(w);
                     if let Some(dl) = self.pending_deep_link.take() {
@@ -2371,27 +2407,43 @@ impl ZaloCpuiApp {
                 }
                 AsyncEvent::RemoteImageLoaded { key, rgba, w, h } => {
                     self.inflight_images.remove(&key);
+                    self.failed_images.remove(&key);
                     if let Some(bmp) = Bitmap::from_rgba(w, h, rgba) {
                         self.thumb_cache.insert(key, bmp);
                     }
                 }
                 AsyncEvent::RemoteImageFailed(key) => {
                     self.inflight_images.remove(&key);
-                    self.failed_images.insert(key);
+                    self.failed_images.insert(key, Instant::now());
                 }
                 AsyncEvent::RemoteFileDownloaded {
                     path,
-                    open_after,
+                    open_mode,
                     conv_id,
                     msg_id,
                 } => {
-                    if let (Some(cid), Some(mid)) = (conv_id, msg_id) {
-                        if let Some(list) = self.engine.messages_by_conv.get_mut(&cid) {
-                            if let Some(m) = list.iter_mut().find(|m| m.msg_id == mid) {
+                    let path_str = path.to_string_lossy().to_string();
+                    if let (Some(ref cid), Some(ref mid)) = (&conv_id, &msg_id) {
+                        let mut updated = false;
+                        if let Some(list) = self.engine.messages_by_conv.get_mut(cid) {
+                            if let Some(m) = list.iter_mut().find(|m| {
+                                m.msg_id == *mid
+                                    || m.attachment.as_ref().is_some_and(|a| a.id == *mid)
+                            }) {
                                 if let Some(ref mut att) = m.attachment {
-                                    att.local_path = Some(path.to_string_lossy().to_string());
+                                    att.local_path = Some(path_str.clone());
                                 }
                                 let _ = self.engine.storage.upsert_message(m);
+                                updated = true;
+                            }
+                        }
+                        if !updated {
+                            if let Ok(Some(mut db_msg)) = self.engine.storage.get_message_by_id(mid)
+                            {
+                                if let Some(ref mut att) = db_msg.attachment {
+                                    att.local_path = Some(path_str.clone());
+                                }
+                                let _ = self.engine.storage.upsert_message(&db_msg);
                             }
                         }
                     }
@@ -2401,8 +2453,59 @@ impl ZaloCpuiApp {
                         path.display()
                     ))
                     .success();
-                    if open_after {
-                        let _ = zalo_native::zfile::open_with_system(&path.to_string_lossy());
+                    match open_mode {
+                        DownloadOpenMode::None => {}
+                        DownloadOpenMode::System => {
+                            let _ = zalo_native::zfile::open_with_system(&path_str);
+                        }
+                        DownloadOpenMode::PhotoViewer { title } => {
+                            let carousel_msgs = conv_id
+                                .as_deref()
+                                .and_then(|cid| self.engine.messages_by_conv.get(cid))
+                                .map(|v| v.as_slice())
+                                .unwrap_or_else(|| self.engine.active_messages());
+                            let carousel = crate::chat_view::build_photo_carousel(carousel_msgs);
+                            let viewer_title = if title.is_empty() {
+                                crate::chat_view::photo_display_title(Some(&path_str), "photo")
+                            } else {
+                                title
+                            };
+                            self.photo_viewer.open_file_with_carousel(
+                                ui,
+                                &path,
+                                viewer_title,
+                                carousel,
+                                lang,
+                            );
+                        }
+                    }
+                }
+                AsyncEvent::StickerCategoriesLoaded(cats) => {
+                    if self.is_live_session() && !cats.is_empty() {
+                        for cat in &cats {
+                            for st in &cat.stickers {
+                                if let Some(ref u) = st.url {
+                                    if !u.is_empty() {
+                                        self.sticker_url_cache.insert(st.id.clone(), u.clone());
+                                    }
+                                }
+                            }
+                        }
+                        self.engine.sticker_categories = cats;
+                        if self.active_sticker_cat != usize::MAX
+                            && self.active_sticker_cat >= self.engine.sticker_categories.len()
+                        {
+                            self.active_sticker_cat = 0;
+                        }
+                    }
+                }
+                AsyncEvent::StickerDetailLoaded { sticker_id, url } => {
+                    self.inflight_stickers.remove(&sticker_id);
+                    if let Some(u) = url {
+                        if !u.is_empty() {
+                            self.sticker_url_cache.insert(sticker_id, u.clone());
+                            let _ = self.get_or_fetch_remote_image(&u);
+                        }
                     }
                 }
                 AsyncEvent::RemoteFileDownloadFailed(e) => {
@@ -3206,6 +3309,12 @@ impl ZaloCpuiApp {
                             self.qr_poll_generation.fetch_add(1, Ordering::SeqCst);
                             self.abort_live_tasks();
                             let _ = self.engine.enter_demo_workspace();
+                            apply_initial_tab_selection(&mut self.engine, self.nav_tab);
+                            self.composer_text = self
+                                .engine
+                                .active_conversation()
+                                .map(|c| c.draft_text.clone())
+                                .unwrap_or_default();
                         }
                     });
 
@@ -3232,7 +3341,12 @@ impl ZaloCpuiApp {
                     self.render_right_info_panel(ui, colors);
                 }
             } else {
-                ui.column().fill().bg(colors.panel_bg).children(|ui| match self.nav_tab {
+                ui.column()
+                    .fill()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .bg(colors.panel_bg)
+                    .children(|ui| match self.nav_tab {
                     NavTab::Contacts => self.render_contacts_view(ui, colors),
                     NavTab::Todo => self.render_todo_view(ui, colors),
                     NavTab::Tools => self.render_tools_and_perf_view(ui, colors),
@@ -3347,6 +3461,13 @@ impl ZaloCpuiApp {
                         });
                     ui.tooltip(&resp, tip);
                     if resp.clicked() {
+                        if self.nav_tab != tab {
+                            self.in_chat_search_open = false;
+                            self.in_chat_search.clear();
+                            self.in_chat_hits.clear();
+                            self.in_chat_hit_idx = 0;
+                            self.highlighted_msg_id = None;
+                        }
                         self.nav_tab = tab;
                         if tab == NavTab::Cloud {
                             let cloud_id = self.engine.cloud_conversation_id();
@@ -3494,9 +3615,14 @@ impl ZaloCpuiApp {
             .gap(8)
             .children(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let search_placeholder = if self.compact_mode {
+                        bi(lang, "Tìm (Ctrl+K)", "Search (Ctrl+K)")
+                    } else {
+                        bi(lang, "Tìm kiếm (Ctrl+K)", "Search (Ctrl+K)")
+                    };
                     let search_resp = ui
                         .text_input(&mut self.search_query)
-                        .placeholder(self.engine.i18n.t(lang, "SEARCH_PLACEHOLDER"))
+                        .placeholder(search_placeholder)
                         .icon(IconName::Search)
                         .small()
                         .w_fill()
@@ -3683,34 +3809,41 @@ impl ZaloCpuiApp {
 
                     if !self.engine.labels.is_empty() {
                         let all_labels = self.engine.labels.clone();
-                        ui.row().w_fill().gap(4).items_center().children(|ui| {
-                            for lbl in all_labels.iter().take(3) {
+                        let max_pills = if self.compact_mode { 2 } else { 3 };
+                        let pill_max_w = if self.compact_mode { 88.0 } else { 82.0 };
+                        ui.row().w_fill().gap(4).items_center().overflow_hidden().children(|ui| {
+                            for lbl in all_labels.iter().take(max_pills) {
                                 let c = color_from_rgb(lbl.color_rgb);
                                 let active =
                                     self.conv_filter == ConversationFilter::Label(lbl.id);
                                 let (_, r) = ui
                                     .row()
+                                    .max_w(pill_max_w)
                                     .px(6)
                                     .py(2)
                                     .gap(4)
                                     .rounded_full()
                                     .items_center()
+                                    .overflow_hidden()
                                     .bg(if active { c } else { colors.surface })
                                     .children_with_response(|ui| {
                                         if !active {
                                             status_dot(ui, c, 6.5);
                                         }
-                                        ui.text(&lbl.name).text_size(11.0).text_color(if active {
-                                            Color::hex(0xFFFFFF)
-                                        } else {
-                                            colors.text_primary
-                                        });
+                                        ui.text(&lbl.name)
+                                            .text_size(11.0)
+                                            .truncate()
+                                            .text_color(if active {
+                                                Color::hex(0xFFFFFF)
+                                            } else {
+                                                colors.text_primary
+                                            });
                                     });
                                 if r.clicked() {
                                     self.conv_filter = ConversationFilter::Label(lbl.id);
                                 }
                             }
-                            if all_labels.len() > 3 {
+                            if all_labels.len() > max_pills {
                                 let (_, more_lbl) = ui
                                     .row()
                                     .px(5)
@@ -3718,7 +3851,7 @@ impl ZaloCpuiApp {
                                     .rounded_full()
                                     .bg(colors.surface)
                                     .children_with_response(|ui| {
-                                        ui.text(format!("+{}", all_labels.len() - 3))
+                                        ui.text(format!("+{}", all_labels.len() - max_pills))
                                             .text_size(10.5)
                                             .muted();
                                     });
@@ -3765,10 +3898,20 @@ impl ZaloCpuiApp {
                                 continue;
                             }
                             let selected = active_id.as_deref() == Some(c.id.as_str());
+                            let is_dark = self.engine.settings.theme == AppTheme::Dark;
                             let row_bg = if selected {
-                                colors.bubble_out
+                                if is_dark {
+                                    colors.primary.alpha(0.26)
+                                } else {
+                                    colors.bubble_out
+                                }
                             } else {
                                 Color::hex(0x000000).alpha(0.0)
+                            };
+                            let pin_color = if selected && is_dark {
+                                colors.link_text
+                            } else {
+                                colors.primary
                             };
                             let ava_bmp = conv_avatars.get(&c.id);
 
@@ -3804,7 +3947,7 @@ impl ZaloCpuiApp {
                                                 if c.pinned {
                                                     ui.icon(IconName::Pin)
                                                         .size(12)
-                                                        .text_color(colors.primary);
+                                                        .text_color(pin_color);
                                                 }
                                                 if c.e2ee_enabled {
                                                     ui.icon(IconName::Lock)
@@ -4062,20 +4205,190 @@ impl ZaloCpuiApp {
     }
 }
 
+pub(crate) fn apply_initial_tab_selection(engine: &mut ZaloEngine, tab: NavTab) {
+    if tab == NavTab::Cloud && engine.is_logged_in() {
+        let cloud_id = engine.cloud_conversation_id();
+        let _ = engine.select_conversation(&cloud_id);
+    }
+}
+
+pub(crate) fn emit_live_send_result(
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    conv_id: String,
+    local_msg_id: String,
+    res: anyhow::Result<Value>,
+) {
+    match res {
+        Ok(v) if v["error_code"].as_i64().unwrap_or(0) == 0 => {
+            let srv_id = v["data"]["msgId"]
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v["data"]["msgId"].as_i64().map(|n| n.to_string()))
+                .unwrap_or_default();
+            if !srv_id.is_empty() {
+                let _ = tx.send(AsyncEvent::MessageSendConfirmed {
+                    conv_id,
+                    local_msg_id,
+                    server_msg_id: srv_id,
+                });
+            }
+        }
+        Ok(v) => {
+            let reason = v["error_message"]
+                .as_str()
+                .unwrap_or("Send failed")
+                .to_string();
+            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                conv_id,
+                msg_id: local_msg_id,
+                reason,
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(AsyncEvent::MessageSendFailed {
+                conv_id,
+                msg_id: local_msg_id,
+                reason: e.to_string(),
+            });
+        }
+    }
+}
+
 pub(crate) fn build_seen_v2_payload(
     conv_id: &str,
-    _is_group: bool,
-    _is_cloud: bool,
-    _my_uid: &str,
+    is_group: bool,
+    is_cloud: bool,
+    my_uid: &str,
     last_msg: &Message,
 ) -> Option<Value> {
-    Some(json!({
-        "data": [{
-            "cMsgId": last_msg.cli_msg_id,
-            "gMsgId": last_msg.msg_id,
-            "idTo": conv_id,
-        }]
-    }))
+    if is_cloud {
+        return None;
+    }
+    let dest_id = if is_group {
+        conv_id.trim_start_matches(limits::GROUPID_PREFIX)
+    } else if last_msg.from_uid == my_uid {
+        conv_id
+    } else {
+        my_uid
+    };
+    let sender_id = if last_msg.from_uid.is_empty() {
+        conv_id
+    } else {
+        last_msg.from_uid.as_str()
+    };
+    let entry = json!({
+        "cmi": last_msg.cli_msg_id,
+        "gmi": last_msg.msg_id,
+        "si": sender_id,
+        "di": dest_id,
+        "mt": last_msg.msg_type.to_string(),
+        "st": 0,
+        "at": 0,
+        "cmd": 0,
+        "ts": last_msg.timestamp_ms,
+    });
+    let inner = if is_group {
+        json!({
+            "data": [entry],
+            "grid": conv_id.trim_start_matches(limits::GROUPID_PREFIX),
+        })
+    } else {
+        json!({
+            "data": [entry],
+            "senderId": conv_id,
+        })
+    };
+    let serialized = serde_json::to_string(&inner).ok()?;
+    Some(json!({ "msgInfos": serialized }))
+}
+
+fn json_val_to_i32(v: &Value) -> Option<i32> {
+    v.as_i64()
+        .map(|n| n as i32)
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i32>().ok()))
+}
+
+pub(crate) fn extract_sticker_image_url(v: &Value) -> Option<String> {
+    let data = v.get("data").unwrap_or(v);
+    let candidate = if let Some(arr) = data.as_array() {
+        arr.first().unwrap_or(data)
+    } else {
+        data
+    };
+    for key in ["stickerWebpUrl", "stickerUrl", "stickerSpriteUrl", "url"] {
+        if let Some(u) = candidate[key].as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(u.trim().to_string());
+        }
+    }
+    None
+}
+
+fn parse_sticker_items_from_value(raw: &Value, fallback_cate_id: i32) -> Vec<StickerItem> {
+    let arr = raw["data"]["stickers"]
+        .as_array()
+        .or_else(|| raw["data"]["list"].as_array())
+        .or_else(|| raw["data"].as_array())
+        .or_else(|| raw["stickers"].as_array())
+        .or_else(|| raw["list"].as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(sid) = json_val_to_i32(&item["id"]).or_else(|| json_val_to_i32(&item["stickerId"]))
+        else {
+            continue;
+        };
+        let cate_id = json_val_to_i32(&item["cateId"]).unwrap_or(fallback_cate_id);
+        let sticker_type = json_val_to_i32(&item["type"]).unwrap_or(1);
+        let url = extract_sticker_image_url(item);
+        let label = item["text"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("#{sid}"));
+        out.push(StickerItem {
+            id: sid.to_string(),
+            cate_id,
+            sticker_type,
+            label,
+            emoji_fallback: "✨".into(),
+            url,
+        });
+    }
+    out
+}
+
+fn parse_sticker_categories_response(raw: &Value) -> Vec<StickerCategory> {
+    let arr = raw["data"]["categories"]
+        .as_array()
+        .or_else(|| raw["data"]["cates"].as_array())
+        .or_else(|| raw["data"]["list"].as_array())
+        .or_else(|| raw["data"].as_array());
+    let Some(list) = arr else {
+        return Vec::new();
+    };
+    let mut cats = Vec::new();
+    for entry in list {
+        let Some(cid) = json_val_to_i32(&entry["id"]).or_else(|| json_val_to_i32(&entry["cateId"]))
+        else {
+            continue;
+        };
+        let name = entry["name"]
+            .as_str()
+            .or_else(|| entry["cateName"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Pack #{cid}"));
+        let stickers = parse_sticker_items_from_value(entry, cid);
+        cats.push(StickerCategory {
+            id: cid,
+            name,
+            stickers,
+        });
+    }
+    cats
 }
 
 #[cfg(test)]

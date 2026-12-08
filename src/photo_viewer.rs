@@ -52,10 +52,6 @@ impl PhotoViewerState {
         ui.open_dialog("photo_viewer");
     }
 
-    pub fn open_file(&mut self, ui: &mut Ui<'_>, path: &Path, title: String, lang: Language) {
-        self.open_file_with_carousel(ui, path, title, vec![], lang);
-    }
-
     fn load_current(&mut self, path: &Path, title: String, lang: Language) {
         self.path = Some(path.to_path_buf());
         self.title = title;
@@ -390,6 +386,7 @@ impl PhotoViewerState {
                         .p(8)
                         .children(|ui| {
                             ui.row()
+                                .w_fill()
                                 .min_w(w)
                                 .min_h(h)
                                 .center()

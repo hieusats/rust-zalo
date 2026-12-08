@@ -3,19 +3,23 @@
 //! Group Management, Board Notes/Reminders, Polls, Auto-delete TTL, Hide/Block/Delete).
 
 use chrono::Utc;
-use cpui::{Color, FileDialog, IconName, Key, Side, Ui};
+use cpui::{Align, Color, FileDialog, IconName, Key, Side, Ui};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zalo_core::e2ee_bridge::E2eeConvState;
 use zalo_core::emoji::{suggest_emojis, QUICK_REACTIONS};
 use zalo_core::features::extract_first_url;
 use zalo_protocol::constants::{limits, msg_type};
+use zalo_protocol::endpoints::ServiceDomain;
 use zalo_protocol::models::*;
 
-use crate::app::{AsyncEvent, CloudCategoryFilter, InfoMediaTab, ZaloCpuiApp};
+use crate::app::{
+    emit_live_send_result, extract_sticker_image_url, AsyncEvent, CloudCategoryFilter,
+    DownloadOpenMode, InfoMediaTab, ZaloCpuiApp, CLOUD_MAX_MSG_ID,
+};
 use crate::modals::HiddenPinMode;
 use crate::theme::{
     bi, color_from_rgb, format_date_divider, format_due_date, format_full_time, format_short_time,
@@ -53,7 +57,7 @@ impl ZaloCpuiApp {
         let mut pin_action: Option<(String, bool)> = None;
         let mut retry_action: Option<String> = None;
         let mut open_photo: Option<(PathBuf, String)> = None;
-        let mut download_file_req: Option<(String, String, bool, String)> = None;
+        let mut download_file_req: Option<(String, String, DownloadOpenMode, String)> = None;
         let mut play_voice_req: Option<(String, Option<String>, Option<String>)> = None;
         let mut ai_translate_req: Option<(String, String)> = None;
         let mut ai_voice2text_req: Option<(String, String)> = None;
@@ -68,32 +72,112 @@ impl ZaloCpuiApp {
         let mut voice_record_toggle = false;
 
         let conv_ava_bmp = self.get_or_fetch_remote_image(&conv.avatar_url);
+        let active_group = if conv.is_group {
+            self.engine.groups.iter().find(|g| g.group_id == conv.id).cloned()
+        } else {
+            None
+        };
+        let is_live = self.is_live_session();
 
         let all_msgs = self.engine.active_messages().to_vec();
         let mut msg_thumbs: HashMap<String, cpui::Bitmap> = HashMap::new();
-        let mut photo_carousel: Vec<(PathBuf, String)> = Vec::new();
+        let mut sender_avatars: HashMap<String, cpui::Bitmap> = HashMap::new();
+        let photo_carousel = build_photo_carousel(&all_msgs);
         let max_auto_bytes = self
             .engine
             .settings
             .auto_download_media_mb
             .saturating_mul(1024 * 1024);
+
+        let mut friend_avatar_urls: HashMap<String, String> = HashMap::new();
+        for f in &self.engine.friends {
+            if !f.avatar_url.is_empty() {
+                friend_avatar_urls.insert(f.user_id.clone(), f.avatar_url.clone());
+            }
+        }
+        if let Some(ref g) = active_group {
+            for mem in &g.members {
+                if !mem.avatar_url.is_empty() {
+                    friend_avatar_urls
+                        .entry(mem.user_id.clone())
+                        .or_insert_with(|| mem.avatar_url.clone());
+                }
+            }
+        }
+
+        let mut sticker_urls_to_resolve: Vec<(String, i32)> = Vec::new();
+
         for m in &all_msgs {
+            if !m.is_outgoing && !sender_avatars.contains_key(&m.from_uid) {
+                if let Some(url) = friend_avatar_urls.get(&m.from_uid) {
+                    if let Some(bmp) = self.get_or_fetch_remote_image(url) {
+                        sender_avatars.insert(m.from_uid.clone(), bmp);
+                    }
+                }
+            }
+
+            if is_sticker_msg_type(m.msg_type) {
+                let direct_url = m
+                    .attachment
+                    .as_ref()
+                    .and_then(|a| {
+                        a.thumb_url
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| a.url.as_deref().filter(|s| !s.is_empty()))
+                    })
+                    .map(str::to_string);
+                if let Some(url) = direct_url {
+                    if let Some(bmp) = self.get_or_fetch_remote_image(&url) {
+                        msg_thumbs.insert(m.msg_id.clone(), bmp);
+                    }
+                } else if let Some(ref sid_str) = m.sticker_id {
+                    if let Some(cached_url) = self.sticker_url_cache.get(sid_str).cloned() {
+                        if let Some(bmp) = self.get_or_fetch_remote_image(&cached_url) {
+                            msg_thumbs.insert(m.msg_id.clone(), bmp);
+                        }
+                    } else if let Some(pack_url) = self
+                        .engine
+                        .sticker_categories
+                        .iter()
+                        .flat_map(|c| c.stickers.iter())
+                        .find(|s| &s.id == sid_str)
+                        .and_then(|s| s.url.clone())
+                        .filter(|u| !u.is_empty())
+                    {
+                        self.sticker_url_cache.insert(sid_str.clone(), pack_url.clone());
+                        if let Some(bmp) = self.get_or_fetch_remote_image(&pack_url) {
+                            msg_thumbs.insert(m.msg_id.clone(), bmp);
+                        }
+                    } else if is_live && !self.inflight_stickers.contains(sid_str) {
+                        if let Ok(sid_num) = sid_str.parse::<i32>() {
+                            self.inflight_stickers.insert(sid_str.clone());
+                            sticker_urls_to_resolve.push((sid_str.clone(), sid_num));
+                        }
+                    }
+                }
+            }
+
             if let Some(att) = &m.attachment {
-                if m.msg_type == msg_type::PHOTO || m.msg_type == msg_type::DOODLE || m.msg_type == msg_type::GIF {
+                if is_inline_photo_type(m.msg_type) {
                     if let Some(lp) = &att.local_path {
-                        photo_carousel.push((PathBuf::from(lp), att.name.clone()));
                         if let Some(bmp) = self.get_or_load_thumb(lp) {
                             msg_thumbs.insert(m.msg_id.clone(), bmp);
                         }
-                    } else if let Some(url) = &att.url {
-                        let within_auto_limit =
-                            att.size_bytes == 0 || att.size_bytes <= max_auto_bytes;
-                        if within_auto_limit {
-                            if let Some(bmp) = self.get_or_fetch_remote_image(url) {
+                    } else {
+                        let thumb_opt = att.thumb_url.as_deref().filter(|s| !s.is_empty());
+                        let full_opt = att.url.as_deref().filter(|s| !s.is_empty());
+                        if let Some(url) = thumb_opt.or(full_opt) {
+                            let within_auto_limit = thumb_opt.is_some()
+                                || att.size_bytes == 0
+                                || att.size_bytes <= max_auto_bytes;
+                            if within_auto_limit {
+                                if let Some(bmp) = self.get_or_fetch_remote_image(url) {
+                                    msg_thumbs.insert(m.msg_id.clone(), bmp);
+                                }
+                            } else if let Some(bmp) = self.thumb_cache.get(url.trim()) {
                                 msg_thumbs.insert(m.msg_id.clone(), bmp);
                             }
-                        } else if let Some(bmp) = self.thumb_cache.get(url.trim()) {
-                            msg_thumbs.insert(m.msg_id.clone(), bmp);
                         }
                     }
                 } else if m.msg_type == msg_type::VIDEO {
@@ -106,17 +190,38 @@ impl ZaloCpuiApp {
             }
         }
 
+        for (sid_str, sid_num) in sticker_urls_to_resolve {
+            let api = self.engine.api.clone();
+            let tx = self.async_tx.clone();
+            let w = ui.waker();
+            self.rt.spawn(async move {
+                let url = api
+                    .call_encrypted_get(
+                        ServiceDomain::Sticker,
+                        "/api/message/sticker/sticker_detail",
+                        &json!({ "sid": sid_num }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| extract_sticker_image_url(&v));
+                let _ = tx.send(AsyncEvent::StickerDetailLoaded {
+                    sticker_id: sid_str,
+                    url,
+                });
+                w.wake();
+            });
+        }
+
         let pinned_msgs = self.engine.list_pinned_messages(&conv.id);
         let e2ee_state = self.engine.e2ee_state_for(&conv.id);
         let ws_connected = self.engine.perf.ws_connected;
-        let is_live = self.is_live_session();
-        let active_group = if conv.is_group {
-            self.engine.groups.iter().find(|g| g.group_id == conv.id).cloned()
-        } else {
-            None
-        };
 
-        ui.column().fill().bg(colors.chat_bg).children(|ui| {
+        ui.column()
+            .fill()
+            .min_w(0)
+            .overflow_hidden()
+            .bg(colors.chat_bg)
+            .children(|ui| {
             // 0. Optional inline dismissible Status / AuthExpired Banner (strictly inside chat pane top,
             // so left rail, sidebar, and bottom composer coordinates never move!)
             if let Some(banner) = self.engine.status_banner.clone() {
@@ -343,7 +448,11 @@ impl ZaloCpuiApp {
                     });
 
                     if conv.is_cloud {
-                        let total_bytes: u64 = all_msgs
+                        let filtered_msgs: Vec<&Message> = all_msgs
+                            .iter()
+                            .filter(|m| matches_cloud_filter(m, self.cloud_filter))
+                            .collect();
+                        let total_bytes: u64 = filtered_msgs
                             .iter()
                             .filter_map(|m| m.attachment.as_ref().map(|a| a.size_bytes))
                             .sum();
@@ -368,7 +477,7 @@ impl ZaloCpuiApp {
                             ui.spacer();
                             ui.text(format_args!(
                                 "{} {} • {}",
-                                all_msgs.len(),
+                                filtered_msgs.len(),
                                 bi(lang, "mục", "items"),
                                 zalo_native::zfile::format_bytes(total_bytes)
                             ))
@@ -547,11 +656,13 @@ impl ZaloCpuiApp {
 
                         let mut prev_day: Option<(i32, u32, u32)> = None;
                         let mut prev_ts: i64 = 0;
+                        let mut shown_count: usize = 0;
 
                         for m in &all_msgs {
                             if conv.is_cloud && !matches_cloud_filter(m, self.cloud_filter) {
                                 continue;
                             }
+                            shown_count += 1;
                             let is_search_hit = !filter_folded.is_empty()
                                 && (matched_ids.contains(m.msg_id.as_str())
                                     || zalo_storage::fold_vietnamese(&m.content)
@@ -596,6 +707,11 @@ impl ZaloCpuiApp {
                                 };
                                 row.children(|ui| {
                                     if !m.is_outgoing {
+                                        let sender_bmp = sender_avatars.get(&m.from_uid).or_else(|| {
+                                            (!conv.is_group)
+                                                .then_some(conv_ava_bmp.as_ref())
+                                                .flatten()
+                                        });
                                         zalo_avatar_with_bitmap(
                                             ui,
                                             &m.from_uid,
@@ -603,7 +719,7 @@ impl ZaloCpuiApp {
                                             30.0,
                                             false,
                                             false,
-                                            None,
+                                            sender_bmp,
                                             colors,
                                         );
                                     }
@@ -622,9 +738,11 @@ impl ZaloCpuiApp {
                                     } else {
                                         colors.border
                                     };
+                                    let bubble_max_w = if self.compact_mode { 330.0 } else { 440.0 };
 
                                     ui.column()
-                                        .max_w(440)
+                                        .max_w(bubble_max_w)
+                                        .min_w(0)
                                         .bg(bubble_bg)
                                         .border(if is_highlighted { 2 } else { 1 }, bubble_border)
                                         .rounded_lg()
@@ -663,8 +781,21 @@ impl ZaloCpuiApp {
                                                 ui.text(self.engine.i18n.t(lang, "RECALLED_MSG"))
                                                     .italic()
                                                     .muted();
-                                            } else if m.msg_type == msg_type::STICKER || m.msg_type == msg_type::STICKER_2 {
-                                                ui.text(&m.content).text_size(22.0).font_semibold();
+                                            } else if is_sticker_msg_type(m.msg_type) {
+                                                if let Some(bmp) = msg_thumbs.get(&m.msg_id) {
+                                                    let (bw, bh) = bmp.size();
+                                                    let (sw, sh) =
+                                                        inline_photo_display_size(bw, bh, 120.0, 120.0);
+                                                    ui.row()
+                                                        .size(sw, sh)
+                                                        .rounded_sm()
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.image(bmp).size(sw, sh);
+                                                        });
+                                                } else {
+                                                    ui.text(&m.content).text_size(22.0).font_semibold();
+                                                }
                                             } else if m.msg_type == msg_type::VOICE {
                                                 let playing = self.playing_voice_id.as_deref() == Some(m.msg_id.as_str());
                                                 let dur = m.attachment.as_ref().and_then(|a| a.duration_secs).unwrap_or(10).max(1);
@@ -762,20 +893,36 @@ impl ZaloCpuiApp {
                                                         0.0
                                                     };
                                                     ui.key(&opt.id, |ui| {
-                                                        if ui
-                                                            .button(format!(
-                                                                "{} ({} {} — {:.0}%)",
-                                                                opt.text,
-                                                                opt.voter_ids.len(),
-                                                                bi(lang, "phiếu", "votes"),
-                                                                ratio * 100.0
-                                                            ))
-                                                            .outline()
-                                                            .small()
+                                                        let (_, opt_resp) = ui
+                                                            .row()
                                                             .w_fill()
-                                                            .disabled(poll.closed)
-                                                            .clicked()
-                                                        {
+                                                            .min_w(0)
+                                                            .px(8)
+                                                            .py(5)
+                                                            .gap(6)
+                                                            .items_center()
+                                                            .bg(colors.surface)
+                                                            .border(1, colors.border)
+                                                            .rounded_md()
+                                                            .hover(|s| {
+                                                                if poll.closed {
+                                                                    s
+                                                                } else {
+                                                                    s.border(1, colors.primary)
+                                                                }
+                                                            })
+                                                            .children_with_response(|ui| {
+                                                                ui.text(&opt.text).text_sm().w_fill();
+                                                                ui.text(format!(
+                                                                    "{} {} ({:.0}%)",
+                                                                    opt.voter_ids.len(),
+                                                                    bi(lang, "phiếu", "votes"),
+                                                                    ratio * 100.0
+                                                                ))
+                                                                .text_size(11.0)
+                                                                .muted();
+                                                            });
+                                                        if !poll.closed && opt_resp.clicked() {
                                                             vote_action = Some((
                                                                 m.msg_id.clone(),
                                                                 poll.id.clone(),
@@ -812,7 +959,7 @@ impl ZaloCpuiApp {
                                                         }
                                                     });
                                                 }
-                                                ui.row().w_fill().gap(6).children(|ui| {
+                                                ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
                                                     if ui
                                                         .button(bi(lang, "Xem người chọn", "View Voters"))
                                                         .icon(IconName::Users)
@@ -904,19 +1051,43 @@ impl ZaloCpuiApp {
 
                                                 if let Some(att) = &m.attachment {
                                                     if att.mime_type == "text/uri-list" {
-                                                    } else if m.msg_type == msg_type::PHOTO
-                                                        || m.msg_type == msg_type::DOODLE
-                                                        || m.msg_type == msg_type::GIF
-                                                    {
+                                                    } else if is_inline_photo_type(m.msg_type) {
+                                                        let remote_dl_url = att
+                                                            .url
+                                                            .as_deref()
+                                                            .filter(|s| !s.is_empty())
+                                                            .or_else(|| {
+                                                                att.thumb_url
+                                                                    .as_deref()
+                                                                    .filter(|s| !s.is_empty())
+                                                            });
+                                                        let dl_name = if att.name.trim().is_empty() {
+                                                            format!("{}.jpg", m.msg_id)
+                                                        } else {
+                                                            att.name.clone()
+                                                        };
                                                         if let Some(bmp) = msg_thumbs.get(&m.msg_id) {
                                                             let (bw, bh) = bmp.size();
-                                                            let (disp_w, disp_h) = inline_photo_display_size(bw, bh, 300.0, 360.0);
+                                                            let max_photo_w = if self.compact_mode {
+                                                                250.0
+                                                            } else {
+                                                                300.0
+                                                            };
+                                                            let (disp_w, disp_h) =
+                                                                inline_photo_display_size(
+                                                                    bw,
+                                                                    bh,
+                                                                    max_photo_w,
+                                                                    360.0,
+                                                                );
                                                             let (_, img_resp) = ui
                                                                 .row()
+                                                                .size(disp_w, disp_h)
                                                                 .rounded_md()
                                                                 .overflow_hidden()
                                                                 .children_with_response(|ui| {
-                                                                    ui.image(bmp).size(disp_w, disp_h);
+                                                                    ui.image(bmp)
+                                                                        .size(disp_w, disp_h);
                                                                 });
                                                             ui.tooltip(
                                                                 &img_resp,
@@ -928,22 +1099,36 @@ impl ZaloCpuiApp {
                                                             );
                                                             if img_resp.clicked() {
                                                                 if let Some(lp) = &att.local_path {
-                                                                    open_photo = Some((PathBuf::from(lp), att.name.clone()));
-                                                                } else if let Some(url) = &att.url {
+                                                                    open_photo = Some((
+                                                                        PathBuf::from(lp),
+                                                                        photo_display_title(
+                                                                            Some(lp),
+                                                                            &dl_name,
+                                                                        ),
+                                                                    ));
+                                                                } else if let Some(url) =
+                                                                    remote_dl_url
+                                                                {
                                                                     download_file_req = Some((
-                                                                        url.clone(),
-                                                                        att.name.clone(),
-                                                                        true,
+                                                                        url.to_string(),
+                                                                        dl_name.clone(),
+                                                                        DownloadOpenMode::PhotoViewer {
+                                                                            title: dl_name,
+                                                                        },
                                                                         m.msg_id.clone(),
                                                                     ));
                                                                 }
                                                             }
-                                                        } else if let Some(url) = &att.url {
+                                                        } else if let Some(url) = remote_dl_url {
                                                             if ui
                                                                 .button(format!(
                                                                     "{} ({})",
-                                                                    bi(lang, "Tải hình ảnh", "Download photo"),
-                                                                    truncate_str(&att.name, 24)
+                                                                    bi(
+                                                                        lang,
+                                                                        "Tải hình ảnh",
+                                                                        "Download photo"
+                                                                    ),
+                                                                    truncate_str(&dl_name, 24)
                                                                 ))
                                                                 .icon(IconName::Image)
                                                                 .small()
@@ -951,9 +1136,11 @@ impl ZaloCpuiApp {
                                                                 .clicked()
                                                             {
                                                                 download_file_req = Some((
-                                                                    url.clone(),
-                                                                    att.name.clone(),
-                                                                    true,
+                                                                    url.to_string(),
+                                                                    dl_name.clone(),
+                                                                    DownloadOpenMode::PhotoViewer {
+                                                                        title: dl_name,
+                                                                    },
                                                                     m.msg_id.clone(),
                                                                 ));
                                                             }
@@ -998,7 +1185,7 @@ impl ZaloCpuiApp {
                                                                 download_file_req = Some((
                                                                     url.clone(),
                                                                     att.name.clone(),
-                                                                    true,
+                                                                    DownloadOpenMode::System,
                                                                     m.msg_id.clone(),
                                                                 ));
                                                             }
@@ -1051,7 +1238,7 @@ impl ZaloCpuiApp {
                                                                 download_file_req = Some((
                                                                     url.clone(),
                                                                     att.name.clone(),
-                                                                    true,
+                                                                    DownloadOpenMode::System,
                                                                     m.msg_id.clone(),
                                                                 ));
                                                             }
@@ -1139,23 +1326,35 @@ impl ZaloCpuiApp {
                                                         .ghost()
                                                         .tooltip(bi(lang, "Tùy chọn tin nhắn", "Message actions"))
                                                         .response();
-                                                    ui.dropdown_menu(&more).children(|ui| {
-                                                        for emo in QUICK_REACTIONS {
-                                                            if ui
-                                                                .menu_item(format!(
-                                                                    "{} {emo}",
-                                                                    bi(lang, "Thả cảm xúc", "React")
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                react_action = Some((
-                                                                    m.msg_id.clone(),
-                                                                    m.cli_msg_id.clone(),
-                                                                    (*emo).to_string(),
-                                                                ));
-                                                            }
-                                                        }
+                                                    ui.popover(&more).align(Align::End).children(|ui| {
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .gap(2)
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .children(|ui| {
+                                                                for emo in QUICK_REACTIONS {
+                                                                    if ui
+                                                                        .button(*emo)
+                                                                        .small()
+                                                                        .ghost()
+                                                                        .tooltip(format!(
+                                                                            "{} {emo}",
+                                                                            bi(lang, "Thả cảm xúc", "React")
+                                                                        ))
+                                                                        .clicked()
+                                                                    {
+                                                                        react_action = Some((
+                                                                            m.msg_id.clone(),
+                                                                            m.cli_msg_id.clone(),
+                                                                            (*emo).to_string(),
+                                                                        ));
+                                                                        ui.close_popover();
+                                                                    }
+                                                                }
+                                                            });
                                                         ui.menu_separator();
+                                                        ui.column().w_fill().gap(0).children(|ui| {
                                                         if ui
                                                             .menu_item(self.engine.i18n.t(lang, "REPLY"))
                                                             .icon(IconName::Quote)
@@ -1253,12 +1452,33 @@ impl ZaloCpuiApp {
                                                             recall_action =
                                                                 Some((m.msg_id.clone(), m.cli_msg_id.clone()));
                                                         }
+                                                        });
                                                     });
                                                 }
                                             });
                                         });
                                 });
                             });
+                        }
+
+                        if conv.is_cloud && shown_count == 0 {
+                            ui.column()
+                                .w_fill()
+                                .py(40)
+                                .gap(6)
+                                .center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Cloud)
+                                        .size(28)
+                                        .text_color(colors.text_secondary);
+                                    ui.text(bi(
+                                        lang,
+                                        "Không có mục nào trong danh mục này.",
+                                        "No items match this Cloud filter.",
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
                         }
                     });
                 });
@@ -1285,9 +1505,10 @@ impl ZaloCpuiApp {
             ui.key("chat_composer_area", |ui| {
             ui.column()
                 .w_fill()
+                .min_w(0)
                 .bg(colors.panel_bg)
                 .border(1, colors.border)
-                .px(12)
+                .px(if self.compact_mode { 8 } else { 12 })
                 .py(8)
                 .gap(6)
                 .children(|ui| {
@@ -1439,7 +1660,12 @@ impl ZaloCpuiApp {
 
                     // Toolbar row (fits on 1 single row at 580px so E2EE stays at (895, 700)!)
                     ui.key("composer_toolbar", |ui| {
-                    ui.row().w_fill().gap(4).items_center().flex_wrap().children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(if self.compact_mode { 2 } else { 4 })
+                        .items_center()
+                        .flex_wrap()
+                        .children(|ui| {
                         let emo_btn = ui
                             .button(self.engine.i18n.t(lang, "EMOJI_BTN"))
                             .icon(IconName::Smile)
@@ -1463,7 +1689,7 @@ impl ZaloCpuiApp {
 
                                 if !self.emoji_search.trim().is_empty() {
                                     let found = suggest_emojis(&self.emoji_search);
-                                    ui.scroll().w_fill().h(170).children(|ui| {
+                                    ui.scroll().w_fill().h(130).children(|ui| {
                                         if found.is_empty() {
                                             ui.text(bi(lang, "Không tìm thấy emoji phù hợp", "No matching emojis"))
                                                 .text_sm()
@@ -1484,7 +1710,7 @@ impl ZaloCpuiApp {
                                         for (ci, c) in cats.iter().enumerate() {
                                             let b = ui.button(&c.icon).small().tooltip(&c.name);
                                             let hit = if self.active_emoji_cat == ci {
-                                                b.primary().clicked()
+                                                b.outline().clicked()
                                             } else {
                                                 b.ghost().clicked()
                                             };
@@ -1496,7 +1722,7 @@ impl ZaloCpuiApp {
                                     let idx = self.active_emoji_cat.min(cats.len().saturating_sub(1));
                                     if let Some(cat) = cats.get(idx) {
                                         ui.text(&cat.name).text_size(11.5).font_semibold().muted();
-                                        ui.scroll().w_fill().h(180).children(|ui| {
+                                        ui.scroll().w_fill().h(130).children(|ui| {
                                             ui.flow().w_fill().gap(3).children(|ui| {
                                                 for emo in &cat.emojis {
                                                     if ui.button(emo).small().ghost().clicked() {
@@ -1568,18 +1794,44 @@ impl ZaloCpuiApp {
                                         }
                                     });
                                 } else if let Some(cat) = cats.get(self.active_sticker_cat) {
-                                    ui.flow().w_fill().gap(4).children(|ui| {
-                                        for st in &cat.stickers {
-                                            if ui
-                                                .button(format!("{} {}", st.emoji_fallback, st.label))
-                                                .small()
-                                                .outline()
-                                                .clicked()
-                                            {
-                                                send_sticker_req = Some(st.clone());
-                                                ui.close_popover();
+                                    ui.scroll().w_fill().max_h(210).children(|ui| {
+                                        ui.flow().w_fill().gap(4).children(|ui| {
+                                            for st in &cat.stickers {
+                                                let stk_bmp = st
+                                                    .url
+                                                    .as_deref()
+                                                    .filter(|u| !u.is_empty())
+                                                    .and_then(|u| self.get_or_fetch_remote_image(u));
+                                                if let Some(bmp) = stk_bmp {
+                                                    let (bw, bh) = bmp.size();
+                                                    let (sw, sh) =
+                                                        inline_photo_display_size(bw, bh, 48.0, 48.0);
+                                                    let (_, r) = ui
+                                                        .row()
+                                                        .size(54, 54)
+                                                        .center()
+                                                        .rounded_md()
+                                                        .border(1, colors.border)
+                                                        .hover(|s| s.bg(colors.surface))
+                                                        .children_with_response(|ui| {
+                                                            ui.image(&bmp).size(sw, sh);
+                                                        });
+                                                    ui.tooltip(&r, &st.label);
+                                                    if r.clicked() {
+                                                        send_sticker_req = Some(st.clone());
+                                                        ui.close_popover();
+                                                    }
+                                                } else if ui
+                                                    .button(format!("{} {}", st.emoji_fallback, st.label))
+                                                    .small()
+                                                    .outline()
+                                                    .clicked()
+                                                {
+                                                    send_sticker_req = Some(st.clone());
+                                                    ui.close_popover();
+                                                }
                                             }
-                                        }
+                                        });
                                     });
                                 }
                             });
@@ -1804,7 +2056,12 @@ impl ZaloCpuiApp {
                     let is_multiline = self.composer_text.contains('\n');
                     let multiline_rows = self.composer_text.lines().count().clamp(2, 4) as u32;
                     ui.key("composer_input_row", |ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(if self.compact_mode { 6 } else { 8 })
+                        .items_center()
+                        .children(|ui| {
                         let hint = format!("{}{}", self.engine.i18n.t(lang, "COMPOSER_HINT"), conv.title);
                         let inp_el = ui
                             .text_input(&mut self.composer_text)
@@ -1822,7 +2079,11 @@ impl ZaloCpuiApp {
                             }
                         }
 
-                        if comp_resp.changed() && is_live && self.engine.settings.send_typing_indicator {
+                        if comp_resp.changed()
+                            && is_live
+                            && !conv.is_cloud
+                            && self.engine.settings.send_typing_indicator
+                        {
                             let should_send = self
                                 .last_typing_sent
                                 .as_ref()
@@ -1913,15 +2174,32 @@ impl ZaloCpuiApp {
                         if self.is_live_session() {
                             if let Some(lp) = sent.attachment.as_ref().and_then(|a| a.local_path.clone()) {
                                 let api = self.engine.api.clone();
+                                let tx = self.async_tx.clone();
+                                let w = ui.waker();
                                 let cid = conv.id.clone();
                                 let is_grp = conv.is_group;
-                                let client_id = sent.timestamp_ms;
+                                let client_id = sent
+                                    .cli_msg_id
+                                    .parse::<i64>()
+                                    .unwrap_or(sent.timestamp_ms);
+                                let local_msg_id = sent.msg_id.clone();
+                                let fname = Path::new(&lp)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("voice.wav")
+                                    .to_string();
                                 self.rt.spawn(async move {
-                                    if let Ok(bytes) = tokio::fs::read(&lp).await {
-                                        let _ = api
-                                            .upload_voice(&cid, is_grp, "voice.wav", bytes, client_id)
-                                            .await;
-                                    }
+                                    let res = match tokio::fs::read(&lp).await {
+                                        Ok(bytes) => {
+                                            api.send_voice_multipart(
+                                                &cid, is_grp, &fname, bytes, client_id,
+                                            )
+                                            .await
+                                        }
+                                        Err(e) => Err(anyhow::anyhow!(e)),
+                                    };
+                                    emit_live_send_result(&tx, cid, local_msg_id, res);
+                                    w.wake();
                                 });
                             }
                         }
@@ -1938,30 +2216,143 @@ impl ZaloCpuiApp {
         if let Some(st) = send_sticker_req {
             if let Ok(sent) = self.engine.send_sticker_message(&conv.id, &st) {
                 if self.is_live_session() {
-                    let api = self.engine.api.clone();
-                    let cid = conv.id.clone();
-                    let is_grp = conv.is_group;
-                    let sid = st.id.parse::<i32>().unwrap_or(1);
-                    let cate_id = st.cate_id;
-                    let stype = st.sticker_type;
-                    let client_id = sent.timestamp_ms;
-                    self.rt.spawn(async move {
-                        let _ = api
-                            .send_sticker(&cid, is_grp, sid, cate_id, stype, client_id)
-                            .await;
-                    });
+                    if let Ok(sid) = st.id.parse::<i32>() {
+                        let api = self.engine.api.clone();
+                        let tx = self.async_tx.clone();
+                        let w = ui.waker();
+                        let cid = conv.id.clone();
+                        let is_grp = conv.is_group;
+                        let cate_id = st.cate_id;
+                        let stype = st.sticker_type;
+                        let client_id = sent
+                            .cli_msg_id
+                            .parse::<i64>()
+                            .unwrap_or(sent.timestamp_ms);
+                        let local_msg_id = sent.msg_id.clone();
+                        self.rt.spawn(async move {
+                            let res = api
+                                .send_sticker(&cid, is_grp, sid, cate_id, stype, client_id)
+                                .await;
+                            emit_live_send_result(&tx, cid, local_msg_id, res);
+                            w.wake();
+                        });
+                    }
                 }
             }
         }
         if let Some((title, url)) = send_gif_req {
-            let text = format!("[GIF] {title} {url}");
-            self.composer_text = text;
-            self.trigger_send_composer(ui);
+            let now = Utc::now().timestamp_millis();
+            let my_uid = self
+                .engine
+                .session
+                .as_ref()
+                .map(|s| s.uid.clone())
+                .unwrap_or_default();
+            let my_name = self
+                .engine
+                .session
+                .as_ref()
+                .map(|s| s.profile.display_name.clone())
+                .unwrap_or_else(|| "Bạn".into());
+            let seq = self.engine.active_messages().len();
+            let gif_msg = Message {
+                msg_id: format!("gif_{now}_{seq}"),
+                cli_msg_id: now.to_string(),
+                conv_id: conv.id.clone(),
+                from_uid: my_uid,
+                sender_name: my_name,
+                msg_type: msg_type::GIF,
+                content: title.clone(),
+                timestamp_ms: now,
+                status: msg_type::STATUS_SENT,
+                is_outgoing: true,
+                is_recalled: false,
+                is_starred: false,
+                is_pinned: false,
+                e2ee_status: 0,
+                quote: None,
+                mentions: vec![],
+                reactions: vec![],
+                attachment: Some(Attachment {
+                    id: format!("gif_{now}_{seq}"),
+                    name: title.clone(),
+                    mime_type: "image/gif".into(),
+                    size_bytes: 0,
+                    url: Some(url.clone()),
+                    thumb_url: Some(url.clone()),
+                    local_path: None,
+                    width: None,
+                    height: None,
+                    duration_secs: None,
+                    ocr_text: None,
+                    transfer_progress: Some(1.0),
+                }),
+                poll: None,
+                sticker_id: None,
+                ttl_secs: conv.auto_delete_ttl_secs,
+            };
+            let _ = self.engine.storage.upsert_message(&gif_msg);
+            self.engine
+                .messages_by_conv
+                .entry(conv.id.clone())
+                .or_default()
+                .push(gif_msg.clone());
+            if let Some(c) = self.engine.conversations.iter_mut().find(|c| c.id == conv.id) {
+                c.last_message_preview = format!("[GIF] {title}");
+                c.last_message_sender = "Bạn".into();
+                c.last_message_time_ms = now;
+                let _ = self.engine.storage.upsert_conversation(c);
+            }
+            self.engine.sort_conversations();
+            self.jump_to_bottom_requested = true;
+            if self.is_live_session() {
+                let api = self.engine.api.clone();
+                let tx = self.async_tx.clone();
+                let w = ui.waker();
+                let cid = conv.id.clone();
+                let is_grp = conv.is_group;
+                let local_msg_id = gif_msg.msg_id.clone();
+                self.rt.spawn(async move {
+                    let res = api
+                        .send_link(&cid, is_grp, &title, &url, &title, "GIF", &url, now)
+                        .await;
+                    emit_live_send_result(&tx, cid, local_msg_id, res);
+                    w.wake();
+                });
+            }
         }
         if load_older_req {
             match self.engine.load_older_messages(&conv.id, 50) {
                 Ok(0) => {
-                    ui.toast(bi(lang, "Đã tải toàn bộ lịch sử tin nhắn", "All message history loaded"));
+                    if self.is_live_session() && conv.is_cloud {
+                        let oldest_msg_id = self
+                            .engine
+                            .active_messages()
+                            .iter()
+                            .find(|m| {
+                                !m.msg_id.is_empty()
+                                    && m.msg_id.chars().all(|c| c.is_ascii_digit())
+                            })
+                            .map(|m| m.msg_id.clone())
+                            .unwrap_or_else(|| CLOUD_MAX_MSG_ID.to_string());
+                        let api = self.engine.api.clone();
+                        let tx = self.async_tx.clone();
+                        let w = ui.waker();
+                        let cid = conv.id.clone();
+                        self.rt.spawn(async move {
+                            if let Ok(v) = api.get_cloud_old(&cid, &oldest_msg_id, 30).await {
+                                let _ = tx.send(AsyncEvent::CloudRecentLoaded(v));
+                                w.wake();
+                            }
+                        });
+                        ui.toast(bi(
+                            lang,
+                            "Đang tải thêm lịch sử Cloud...",
+                            "Loading older Cloud history...",
+                        ));
+                    } else {
+                        ui.toast(bi(lang, "Đã tải toàn bộ lịch sử tin nhắn", "All message history loaded"));
+                    }
                 }
                 Ok(n) => {
                     ui.toast(format!(
@@ -1977,13 +2368,46 @@ impl ZaloCpuiApp {
             }
         }
         if let Some((mid, cli_mid, icon)) = react_action {
+            let my_uid = self
+                .engine
+                .session
+                .as_ref()
+                .map(|s| s.uid.clone())
+                .unwrap_or_default();
+            let target_msg_type = self
+                .engine
+                .messages_by_conv
+                .get(&conv.id)
+                .and_then(|list| list.iter().find(|m| m.msg_id == mid))
+                .map(|m| m.msg_type)
+                .unwrap_or(msg_type::TEXT);
             self.engine.toggle_reaction(&conv.id, &mid, &icon);
             if self.is_live_session() {
+                let has_reaction = self
+                    .engine
+                    .messages_by_conv
+                    .get(&conv.id)
+                    .and_then(|list| list.iter().find(|m| m.msg_id == mid))
+                    .is_some_and(|m| {
+                        m.reactions
+                            .iter()
+                            .any(|r| r.user_id == my_uid && r.icon == icon)
+                    });
+                let wire_icon = if has_reaction { icon } else { String::new() };
                 let api = self.engine.api.clone();
                 let cid = conv.id.clone();
                 let is_grp = conv.is_group;
                 self.rt.spawn(async move {
-                    let _ = api.send_reaction(&cid, is_grp, &mid, &cli_mid, &icon).await;
+                    let _ = api
+                        .send_reaction_for_msg(
+                            &cid,
+                            is_grp,
+                            &mid,
+                            &cli_mid,
+                            target_msg_type,
+                            &wire_icon,
+                        )
+                        .await;
                 });
             }
         }
@@ -2051,21 +2475,30 @@ impl ZaloCpuiApp {
             }
         }
         if let Some((mid, cli_mid)) = delete_for_me_action {
+            let my_uid = self
+                .engine
+                .session
+                .as_ref()
+                .map(|s| s.uid.clone())
+                .unwrap_or_default();
+            let owner_id = self
+                .engine
+                .messages_by_conv
+                .get(&conv.id)
+                .and_then(|list| list.iter().find(|m| m.msg_id == mid))
+                .map(|m| m.from_uid.clone())
+                .unwrap_or_else(|| my_uid.clone());
             if self.engine.delete_message_for_me(&conv.id, &mid).is_ok() {
                 ui.toast(bi(lang, "Đã xóa tin nhắn ở phía bạn", "Message deleted for you")).success();
                 if self.is_live_session() {
                     let api = self.engine.api.clone();
                     let cid = conv.id.clone();
                     let is_grp = conv.is_group;
-                    let cli_i64 = cli_mid.parse::<i64>().unwrap_or_else(|_| Utc::now().timestamp_millis());
-                    let my_uid = self
-                        .engine
-                        .session
-                        .as_ref()
-                        .map(|s| s.uid.clone())
-                        .unwrap_or_default();
+                    let cli_i64 = cli_mid
+                        .parse::<i64>()
+                        .unwrap_or_else(|_| Utc::now().timestamp_millis());
                     let msgs_payload =
-                        build_delete_message_payload(&cid, is_grp, &my_uid, &mid, &cli_mid, &my_uid);
+                        build_delete_message_payload(&cid, is_grp, &my_uid, &mid, &cli_mid, &owner_id);
                     self.rt.spawn(async move {
                         let _ = api
                             .delete_message(&cid, is_grp, cli_i64, msgs_payload, true)
@@ -2103,11 +2536,11 @@ impl ZaloCpuiApp {
             self.photo_viewer
                 .open_file_with_carousel(ui, &p, title, photo_carousel, lang);
         }
-        if let Some((url, name, open_after, mid)) = download_file_req {
+        if let Some((url, name, open_mode, mid)) = download_file_req {
             self.download_remote_attachment(
                 url,
                 name,
-                open_after,
+                open_mode,
                 Some(conv.id.clone()),
                 Some(mid),
                 ui,
@@ -2131,7 +2564,7 @@ impl ZaloCpuiApp {
                 self.download_remote_attachment(
                     url,
                     format!("{mid}.opus"),
-                    false,
+                    DownloadOpenMode::None,
                     Some(conv.id.clone()),
                     Some(mid),
                     ui,
@@ -2237,7 +2670,7 @@ impl ZaloCpuiApp {
         let conv_ava_bmp = self.get_or_fetch_remote_image(&conv.avatar_url);
 
         let mut open_photo: Option<(PathBuf, String)> = None;
-        let mut download_req: Option<(String, String)> = None;
+        let mut download_req: Option<(String, String, DownloadOpenMode, Option<String>)> = None;
         let mut mute_clicked = false;
         let mut pin_clicked = false;
         let mut label_toggle: Option<i32> = None;
@@ -2373,7 +2806,7 @@ impl ZaloCpuiApp {
                                 ui.row().gap(4).children(|ui| {
                                     if conv.label_id.is_some()
                                         && ui
-                                            .button(self.engine.i18n.t(lang, "DELETE"))
+                                            .button(bi(lang, "Xóa nhãn", "Clear"))
                                             .small()
                                             .ghost()
                                             .clicked()
@@ -2654,96 +3087,98 @@ impl ZaloCpuiApp {
                             ui.separator();
                         }
 
-                        ui.text(self.engine.i18n.t(lang, "BOARD_SECTION"))
-                            .font_semibold()
-                            .text_sm();
-                        for topic in self
-                            .engine
-                            .board_topics
-                            .iter()
-                            .filter(|t| t.conv_id == conv.id)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                        {
-                            ui.key(&topic.id, |ui| {
-                                ui.card().w_fill().p(8).gap(3).children(|ui| {
-                                    ui.row().w_fill().gap(5).items_center().children(|ui| {
-                                        ui.icon(if topic.is_reminder {
-                                            IconName::AlarmClock
-                                        } else {
-                                            IconName::FileText
-                                        })
-                                        .size(13)
-                                        .text_color(colors.primary);
-                                        ui.text(&topic.title).font_semibold().text_sm().w_fill().truncate();
-                                        if ui
-                                            .button(self.engine.i18n.t(lang, "DELETE"))
-                                            .icon(IconName::Trash)
-                                            .icon_only()
-                                            .small()
-                                            .ghost()
-                                            .clicked()
-                                        {
-                                            del_board_req = Some(topic.id.clone());
+                        if conv.is_group {
+                            ui.text(self.engine.i18n.t(lang, "BOARD_SECTION"))
+                                .font_semibold()
+                                .text_sm();
+                            for topic in self
+                                .engine
+                                .board_topics
+                                .iter()
+                                .filter(|t| t.conv_id == conv.id)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                            {
+                                ui.key(&topic.id, |ui| {
+                                    ui.card().w_fill().p(8).gap(3).children(|ui| {
+                                        ui.row().w_fill().gap(5).items_center().children(|ui| {
+                                            ui.icon(if topic.is_reminder {
+                                                IconName::AlarmClock
+                                            } else {
+                                                IconName::FileText
+                                            })
+                                            .size(13)
+                                            .text_color(colors.primary);
+                                            ui.text(&topic.title).font_semibold().text_sm().w_fill().truncate();
+                                            if ui
+                                                .button(self.engine.i18n.t(lang, "DELETE"))
+                                                .icon(IconName::Trash)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .clicked()
+                                            {
+                                                del_board_req = Some(topic.id.clone());
+                                            }
+                                        });
+                                        if !topic.body.is_empty() {
+                                            ui.text(&topic.body).text_size(12.0).muted();
+                                        }
+                                        if let Some(rms) = topic.reminder_ms {
+                                            ui.text(format!("⏰ {}", format_due_date(rms, lang)))
+                                                .text_size(11.0)
+                                                .text_color(colors.primary);
                                         }
                                     });
-                                    if !topic.body.is_empty() {
-                                        ui.text(&topic.body).text_size(12.0).muted();
+                                });
+                            }
+
+                            ui.collapsible(bi(
+                                lang,
+                                "Thêm ghi chú / nhắc hẹn",
+                                "Add Note / Reminder",
+                            ))
+                            .children(|ui| {
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text_input(&mut self.new_board_title)
+                                        .placeholder(bi(lang, "Tiêu đề", "Title"))
+                                        .small();
+                                    ui.text_input(&mut self.new_board_body)
+                                        .placeholder(bi(lang, "Nội dung", "Details"))
+                                        .small();
+                                    ui.checkbox(
+                                        &mut self.new_board_is_reminder,
+                                        bi(lang, "Đặt làm Nhắc hẹn", "Create as Reminder"),
+                                    );
+                                    if self.new_board_is_reminder {
+                                        ui.row().gap(4).children(|ui| {
+                                            for (h, lbl) in [(1u64, "+1h"), (24, "+24h"), (168, "+7d")] {
+                                                let b = ui.button(lbl).small();
+                                                let hit = if self.new_board_due_hours == h {
+                                                    b.primary().clicked()
+                                                } else {
+                                                    b.outline().clicked()
+                                                };
+                                                if hit {
+                                                    self.new_board_due_hours = h;
+                                                }
+                                            }
+                                        });
                                     }
-                                    if let Some(rms) = topic.reminder_ms {
-                                        ui.text(format!("⏰ {}", format_due_date(rms, lang)))
-                                            .text_size(11.0)
-                                            .text_color(colors.primary);
+                                    if ui
+                                        .button(self.engine.i18n.t(lang, "SAVE"))
+                                        .small()
+                                        .primary()
+                                        .disabled(self.new_board_title.trim().is_empty())
+                                        .clicked()
+                                    {
+                                        add_board_req = true;
                                     }
                                 });
                             });
+
+                            ui.separator();
                         }
-
-                        ui.collapsible(bi(
-                            lang,
-                            "Thêm ghi chú / nhắc hẹn",
-                            "Add Note / Reminder",
-                        ))
-                        .children(|ui| {
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text_input(&mut self.new_board_title)
-                                    .placeholder(bi(lang, "Tiêu đề", "Title"))
-                                    .small();
-                                ui.text_input(&mut self.new_board_body)
-                                    .placeholder(bi(lang, "Nội dung", "Details"))
-                                    .small();
-                                ui.checkbox(
-                                    &mut self.new_board_is_reminder,
-                                    bi(lang, "Đặt làm Nhắc hẹn", "Create as Reminder"),
-                                );
-                                if self.new_board_is_reminder {
-                                    ui.row().gap(4).children(|ui| {
-                                        for (h, lbl) in [(1u64, "+1h"), (24, "+24h"), (168, "+7d")] {
-                                            let b = ui.button(lbl).small();
-                                            let hit = if self.new_board_due_hours == h {
-                                                b.primary().clicked()
-                                            } else {
-                                                b.outline().clicked()
-                                            };
-                                            if hit {
-                                                self.new_board_due_hours = h;
-                                            }
-                                        }
-                                    });
-                                }
-                                if ui
-                                    .button(self.engine.i18n.t(lang, "SAVE"))
-                                    .small()
-                                    .primary()
-                                    .disabled(self.new_board_title.trim().is_empty())
-                                    .clicked()
-                                {
-                                    add_board_req = true;
-                                }
-                            });
-                        });
-
-                        ui.separator();
 
                         ui.tabs(
                             &mut self.info_media_tab,
@@ -2765,24 +3200,39 @@ impl ZaloCpuiApp {
                                         for img in &conv_mfl.media {
                                             ui.key(&img.media_id, |ui| {
                                                 if let Some(bmp) = media_bmps.get(&img.media_id) {
+                                                    let (bw, bh) = bmp.size();
+                                                    let scale = (72.0 / (bw.max(1) as f32))
+                                                        .min(72.0 / (bh.max(1) as f32));
+                                                    let tw = (bw as f32 * scale).max(1.0);
+                                                    let th = (bh as f32 * scale).max(1.0);
                                                     let (_, r) = ui
                                                         .row()
                                                         .size(72, 72)
+                                                        .center()
+                                                        .bg(colors.surface)
                                                         .rounded_sm()
                                                         .overflow_hidden()
                                                         .children_with_response(|ui| {
-                                                            ui.image(bmp).size(72, 72);
+                                                            ui.image(bmp).size(tw, th);
                                                         });
                                                     if r.clicked() {
                                                         if let Some(ref lp) = img.local_path {
                                                             open_photo = Some((
                                                                 PathBuf::from(lp),
-                                                                photo_display_title(Some(lp), &img.media_id),
+                                                                photo_display_title(
+                                                                    Some(lp),
+                                                                    &img.media_id,
+                                                                ),
                                                             ));
                                                         } else if !img.url.is_empty() {
+                                                            let fname = format!("{}.jpg", img.media_id);
                                                             download_req = Some((
                                                                 img.url.clone(),
-                                                                format!("{}.jpg", img.media_id),
+                                                                fname.clone(),
+                                                                DownloadOpenMode::PhotoViewer {
+                                                                    title: fname,
+                                                                },
+                                                                Some(img.media_id.clone()),
                                                             ));
                                                         }
                                                     }
@@ -2796,12 +3246,20 @@ impl ZaloCpuiApp {
                                                     if let Some(ref lp) = img.local_path {
                                                         open_photo = Some((
                                                             PathBuf::from(lp),
-                                                            photo_display_title(Some(lp), &img.media_id),
+                                                            photo_display_title(
+                                                                Some(lp),
+                                                                &img.media_id,
+                                                            ),
                                                         ));
                                                     } else if !img.url.is_empty() {
+                                                        let fname = format!("{}.jpg", img.media_id);
                                                         download_req = Some((
                                                             img.url.clone(),
-                                                            format!("{}.jpg", img.media_id),
+                                                            fname.clone(),
+                                                            DownloadOpenMode::PhotoViewer {
+                                                                title: fname,
+                                                            },
+                                                            Some(img.media_id.clone()),
                                                         ));
                                                     }
                                                 }
@@ -2833,8 +3291,12 @@ impl ZaloCpuiApp {
                                                 if let Some(ref lp) = f.local_path {
                                                     let _ = zalo_native::zfile::open_with_system(lp);
                                                 } else if let Some(ref url) = f.url {
-                                                    download_req =
-                                                        Some((url.clone(), f.name.clone()));
+                                                    download_req = Some((
+                                                        url.clone(),
+                                                        f.name.clone(),
+                                                        DownloadOpenMode::System,
+                                                        Some(f.media_id.clone()),
+                                                    ));
                                                 }
                                             }
                                         });
@@ -3132,12 +3594,63 @@ impl ZaloCpuiApp {
             self.delete_conv_and_sync(&conv.id);
         }
         if let Some((p, title)) = open_photo {
-            self.photo_viewer.open_file(ui, &p, title, lang);
+            let carousel = build_photo_carousel(self.engine.active_messages());
+            self.photo_viewer
+                .open_file_with_carousel(ui, &p, title, carousel, lang);
         }
-        if let Some((url, name)) = download_req {
-            self.download_remote_attachment(url, name, true, None, None, ui);
+        if let Some((url, name, open_mode, mid)) = download_req {
+            self.download_remote_attachment(
+                url,
+                name,
+                open_mode,
+                Some(conv.id.clone()),
+                mid,
+                ui,
+            );
         }
     }
+}
+
+fn is_inline_photo_type(mt: i32) -> bool {
+    matches!(
+        mt,
+        msg_type::PHOTO
+            | msg_type::PHOTO_2
+            | msg_type::PHOTO_GROUP
+            | msg_type::DOODLE
+            | msg_type::GIF
+    )
+}
+
+fn is_sticker_msg_type(mt: i32) -> bool {
+    matches!(
+        mt,
+        msg_type::STICKER
+            | msg_type::STICKER_2
+            | msg_type::AI_STICKER
+            | msg_type::FSS_STICKER
+            | msg_type::NATIVE_STICKER
+            | msg_type::PHOTO_STICKER
+    )
+}
+
+pub(crate) fn build_photo_carousel(msgs: &[Message]) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for m in msgs {
+        if is_inline_photo_type(m.msg_type) {
+            if let Some(att) = &m.attachment {
+                if let Some(lp) = &att.local_path {
+                    let fallback = if att.name.trim().is_empty() {
+                        m.msg_id.as_str()
+                    } else {
+                        att.name.as_str()
+                    };
+                    out.push((PathBuf::from(lp), photo_display_title(Some(lp), fallback)));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn matches_cloud_filter(m: &Message, filter: CloudCategoryFilter) -> bool {
@@ -3145,9 +3658,14 @@ fn matches_cloud_filter(m: &Message, filter: CloudCategoryFilter) -> bool {
         CloudCategoryFilter::All => true,
         CloudCategoryFilter::Photos => matches!(
             m.msg_type,
-            msg_type::PHOTO | msg_type::PHOTO_2 | msg_type::DOODLE | msg_type::VIDEO | msg_type::GIF
+            msg_type::PHOTO
+                | msg_type::PHOTO_2
+                | msg_type::PHOTO_GROUP
+                | msg_type::DOODLE
+                | msg_type::VIDEO
+                | msg_type::GIF
         ),
-        CloudCategoryFilter::Files => m.msg_type == msg_type::FILE,
+        CloudCategoryFilter::Files => matches!(m.msg_type, msg_type::FILE | msg_type::FOLDER),
         CloudCategoryFilter::Links => {
             m.msg_type == msg_type::LINK_CLIENT || extract_first_url(&m.content).is_some()
         }
@@ -3172,24 +3690,43 @@ fn active_at_mention_query(text: &str) -> Option<(usize, &str)> {
     Some((at_pos, after))
 }
 
-pub(crate) fn inline_photo_display_size(bw: u32, bh: u32, max_w: f32, _max_h: f32) -> (f32, f32) {
-    let scale = (max_w / (bw.max(1) as f32)).min(1.0);
-    (bw as f32 * scale, bh as f32 * scale)
+pub(crate) fn inline_photo_display_size(bw: u32, bh: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let w = bw.max(1) as f32;
+    let h = bh.max(1) as f32;
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    ((w * scale).max(1.0), (h * scale).max(1.0))
 }
 
 pub(crate) fn build_delete_message_payload(
-    _conv_id: &str,
-    _is_group: bool,
-    _my_uid: &str,
+    conv_id: &str,
+    is_group: bool,
+    my_uid: &str,
     msg_id: &str,
-    _cli_msg_id: &str,
-    _owner_id: &str,
+    cli_msg_id: &str,
+    owner_id: &str,
 ) -> serde_json::Value {
-    json!([{ "msgId": msg_id }])
+    let dest_id = if is_group {
+        conv_id.trim_start_matches(limits::GROUPID_PREFIX)
+    } else if owner_id == my_uid {
+        conv_id
+    } else {
+        my_uid
+    };
+    json!([{
+        "cliMsgId": cli_msg_id,
+        "globalMsgId": msg_id,
+        "ownerId": owner_id,
+        "destId": dest_id,
+    }])
 }
 
-pub(crate) fn photo_display_title(_local_path: Option<&str>, fallback_id: &str) -> String {
-    fallback_id.to_string()
+pub(crate) fn photo_display_title(local_path: Option<&str>, fallback_id: &str) -> String {
+    local_path
+        .and_then(|lp| Path::new(lp).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_id.to_string())
 }
 
 #[cfg(test)]

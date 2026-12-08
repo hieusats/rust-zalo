@@ -51,8 +51,7 @@ impl DoodleState {
             .title(bi(lang, "Vẽ Doodle Zalo", "Zalo Doodle Painter"))
             .children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
-                    ui.row().w_fill().gap(6).items_center().flex_wrap().children(|ui| {
-                        ui.text(bi(lang, "Màu:", "Color:")).text_sm().muted();
+                    ui.row().w_fill().gap(4).items_center().flex_wrap().children(|ui| {
                         for hex in [
                             0x0068FF, 0x081B3A, 0xEF4444, 0x22C55E, 0xF59E0B, 0x8B5CF6, 0xFFFFFF,
                         ] {
@@ -60,7 +59,7 @@ impl DoodleState {
                             let selected = !self.eraser && self.active_color == c;
                             let (_, resp) = ui
                                 .row()
-                                .size(22, 22)
+                                .size(19, 19)
                                 .rounded_full()
                                 .bg(c)
                                 .border(
@@ -93,13 +92,18 @@ impl DoodleState {
 
                         if ui
                             .button(if self.dark_bg {
-                                bi(lang, "Nền tối", "Dark BG")
+                                bi(lang, "Tối", "Dark")
                             } else {
-                                bi(lang, "Nền sáng", "Light BG")
+                                bi(lang, "Sáng", "Light")
                             })
                             .icon(if self.dark_bg { IconName::Moon } else { IconName::Sun })
                             .small()
                             .outline()
+                            .tooltip(if self.dark_bg {
+                                bi(lang, "Nền tối", "Dark BG")
+                            } else {
+                                bi(lang, "Nền sáng", "Light BG")
+                            })
                             .clicked()
                         {
                             self.dark_bg = !self.dark_bg;
@@ -167,13 +171,33 @@ impl DoodleState {
                     let (cw, ch) = (460.0_f32, 280.0_f32);
                     let strokes_snapshot = self.strokes.clone();
                     let bg = self.canvas_bg_color();
+                    let border_col = if self.dark_bg {
+                        Color::hex(0x334155)
+                    } else {
+                        Color::hex(0xCBD5E1)
+                    };
                     let resp = ui.canvas(cw, ch).paint(move |p| {
                         let (w, h) = p.size();
-                        p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, bg);
+                        p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, border_col);
+                        p.rounded(
+                            Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0)),
+                            7.0,
+                            bg,
+                        );
                         for (maybe_color, width, pts) in &strokes_snapshot {
                             let stroke_color = maybe_color.unwrap_or(bg);
-                            for seg in pts.windows(2) {
-                                p.line(seg[0], seg[1], *width, stroke_color);
+                            if pts.len() == 1 {
+                                let (x, y) = pts[0];
+                                let r = (*width * 0.5).max(1.0);
+                                p.rounded(
+                                    Rect::new(x - r, y - r, r * 2.0, r * 2.0),
+                                    r,
+                                    stroke_color,
+                                );
+                            } else {
+                                for seg in pts.windows(2) {
+                                    p.line(seg[0], seg[1], *width, stroke_color);
+                                }
                             }
                         }
                     });
@@ -254,28 +278,35 @@ impl DoodleState {
             let cr = (color.r * 255.0).clamp(0.0, 255.0) as u8;
             let cg = (color.g * 255.0).clamp(0.0, 255.0) as u8;
             let cb = (color.b * 255.0).clamp(0.0, 255.0) as u8;
-            for seg in pts.windows(2) {
-                let (x0, y0) = seg[0];
-                let (x1, y1) = seg[1];
-                let dist = ((x1 - x0).hypot(y1 - y0)).ceil().max(1.0) as i32;
-                for s in 0..=dist {
-                    let t = s as f32 / dist as f32;
-                    let cx = (x0 + (x1 - x0) * t) as i32;
-                    let cy = (y0 + (y1 - y0) * t) as i32;
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if dx * dx + dy * dy <= r * r {
-                                let x = cx + dx;
-                                let y = cy + dy;
-                                if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
-                                    let idx = ((y as u32 * w + x as u32) * 4) as usize;
-                                    rgba[idx] = cr;
-                                    rgba[idx + 1] = cg;
-                                    rgba[idx + 2] = cb;
-                                    rgba[idx + 3] = 255;
-                                }
+            let stamp_disc = |buf: &mut [u8], cx: i32, cy: i32| {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx * dx + dy * dy <= r * r {
+                            let x = cx + dx;
+                            let y = cy + dy;
+                            if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
+                                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                                buf[idx] = cr;
+                                buf[idx + 1] = cg;
+                                buf[idx + 2] = cb;
+                                buf[idx + 3] = 255;
                             }
                         }
+                    }
+                }
+            };
+            if pts.len() == 1 {
+                stamp_disc(&mut rgba, pts[0].0 as i32, pts[0].1 as i32);
+            } else {
+                for seg in pts.windows(2) {
+                    let (x0, y0) = seg[0];
+                    let (x1, y1) = seg[1];
+                    let dist = ((x1 - x0).hypot(y1 - y0)).ceil().max(1.0) as i32;
+                    for s in 0..=dist {
+                        let t = s as f32 / dist as f32;
+                        let cx = (x0 + (x1 - x0) * t) as i32;
+                        let cy = (y0 + (y1 - y0) * t) as i32;
+                        stamp_disc(&mut rgba, cx, cy);
                     }
                 }
             }
