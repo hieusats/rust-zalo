@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      package_version:
+        description: "Optional version override passed to scripts/ci/package-linux.sh"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-lint:
+    name: Check and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build headers and shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-0 \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb1 \
+            libxcb1-dev \
+            libxcursor1 \
+            libxi6 \
+            shellcheck
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint shell scripts
+        run: |
+          bash -n scripts/ci/*.sh .agents/skills/verify-zalo-rust/scripts/control-zalo-rust
+          shellcheck -S warning scripts/ci/*.sh
+          shellcheck -S error .agents/skills/verify-zalo-rust/scripts/control-zalo-rust
+
+      - name: Run cargo check with warnings denied
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run cargo clippy correctness and suspicious lints
+        run: cargo clippy --workspace --all-targets --locked -- -A warnings -D clippy::correctness -D clippy::suspicious
+
+  formal-e2ee-tla:
+    name: Formal E2EE TLA+ verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache tla2tools.jar v1.7.4
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/zalo-tla
+          key: tla2tools-v1.7.4
+
+      - name: Run TLC model checker
+        run: ./scripts/ci/check-tla.sh
+
+  test-xvfb-and-package:
+    name: Release tests, Xvfb E2E, and Linux packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build, runtime, Xvfb E2E, and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-0 \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb1 \
+            libxcb1-dev \
+            libxcursor1 \
+            libxi6 \
+            ffmpeg \
+            tesseract-ocr \
+            tesseract-ocr-vie \
+            libjxl-tools \
+            xvfb \
+            xdotool \
+            imagemagick \
+            sqlite3 \
+            fonts-dejavu-core \
+            file \
+            dpkg-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace release tests
+        run: cargo test --workspace --release --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run isolated CLI and Xvfb GUI verification
+        env:
+          PROOF_DIR: ${{ runner.temp }}/zalo-ci-proof
+        run: ./scripts/ci/verify-xvfb.sh
+
+      - name: Build and verify Linux release packages
+        env:
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+        run: |
+          if [ -n "$PACKAGE_VERSION" ]; then
+            ./scripts/ci/package-linux.sh --dist dist --version "$PACKAGE_VERSION" --require-deb
+          else
+            ./scripts/ci/package-linux.sh --dist dist --require-deb
+          fi
+
+      - name: Upload Xvfb proof screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xvfb-proof-screenshots
+          path: ${{ runner.temp }}/zalo-ci-proof
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Linux release packages
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-x86_64-release-packages
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
