@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-use zalo_protocol::constants::{cli_msg_type, client_type, limits};
+use zalo_protocol::constants::{cli_msg_type, client_type, limits, msg_type};
 use zalo_protocol::crypto::{sign_key, ParamsEncryptor, PasswordCipher, ZpwSekCipher};
 use zalo_protocol::endpoints::{ServiceDomain, ServiceEndpoints};
 use zalo_protocol::models::*;
@@ -454,22 +454,33 @@ impl ZaloApiClient {
     pub(crate) fn decrypt_if_needed(&self, path: &str, val: Value) -> Value {
         if val.get("error_code").and_then(|c| c.as_i64()) == Some(0) {
             if let Some(data_str) = val.get("data").and_then(|d| d.as_str()) {
-                let st = self.state.read();
-                if let Some(cipher) = &st.sek_cipher {
-                    if let Ok(pt) = cipher.decode_aes(data_str) {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&pt) {
-                            if parsed.get("error_code").is_some() {
-                                if Self::is_kickout_response(&parsed) {
-                                    let msg = parsed["error_message"].as_str().unwrap_or("");
-                                    warn!("Zalo HTTP API {path} returned kickout error_code=600: {msg}");
+                if !data_str.is_empty() {
+                    let st = self.state.read();
+                    if let Some(cipher) = &st.sek_cipher {
+                        match cipher.decode_aes(data_str) {
+                            Ok(pt) => match serde_json::from_str::<Value>(&pt) {
+                                Ok(parsed) => {
+                                    if parsed.get("error_code").is_some() {
+                                        if Self::is_kickout_response(&parsed) {
+                                            let msg =
+                                                parsed["error_message"].as_str().unwrap_or("");
+                                            warn!("Zalo HTTP API {path} returned kickout error_code=600: {msg}");
+                                        }
+                                        return parsed;
+                                    }
+                                    return json!({
+                                        "error_code": 0,
+                                        "error_message": val.get("error_message").cloned().unwrap_or(Value::Null),
+                                        "data": parsed,
+                                    });
                                 }
-                                return parsed;
+                                Err(e) => {
+                                    warn!("Zalo HTTP API {path} decrypted data JSON parse failed: {e}");
+                                }
+                            },
+                            Err(e) => {
+                                warn!("Zalo HTTP API {path} failed to decrypt data: {e}");
                             }
-                            return json!({
-                                "error_code": 0,
-                                "error_message": val.get("error_message").cloned().unwrap_or(Value::Null),
-                                "data": parsed,
-                            });
                         }
                     }
                 }
@@ -479,6 +490,26 @@ impl ZaloApiClient {
             warn!("Zalo HTTP API {path} returned outer kickout error_code=600: {msg}");
         }
         val
+    }
+
+    pub(crate) async fn parse_json_response(
+        &self,
+        path: &str,
+        resp: reqwest::Response,
+    ) -> Result<Value> {
+        self.record_response_cookies(&resp);
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.trim().chars().take(240).collect();
+            warn!("Zalo HTTP API {path} failed with HTTP {status}: {snippet}");
+            return Err(anyhow!("HTTP {status} on {path}: {snippet}"));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .with_context(|| format!("parse JSON response on {path}"))?;
+        Ok(self.decrypt_if_needed(path, val))
     }
 
     fn build_unencrypted_signed_params(api_name: &str, payload: &Value) -> BTreeMap<String, String> {
@@ -1197,6 +1228,24 @@ impl ZaloApiClient {
         payload: &Value,
         extra_query: &[(&str, &str)],
     ) -> Result<Value> {
+        self.call_encrypted_get_with_extra_query_and_headers(
+            domain,
+            path,
+            payload,
+            extra_query,
+            &[],
+        )
+        .await
+    }
+
+    pub(crate) async fn call_encrypted_get_with_extra_query_and_headers(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        payload: &Value,
+        extra_query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
         let enc_params = self.encode_sek(payload)?;
         let base = self.state.read().endpoints.url_for(domain, path);
         let mut url = format!(
@@ -1210,10 +1259,12 @@ impl ZaloApiClient {
             url.push('=');
             url.push_str(&urlencoding::encode(v));
         }
-        let resp = self.http.get(&url).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        let mut req = self.http.get(&url);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        let resp = req.send().await?;
+        self.parse_json_response(path, resp).await
     }
 
     pub(crate) async fn call_encrypted_get_empty_params(
@@ -1229,9 +1280,7 @@ impl ZaloApiClient {
             urlencoding::encode(&enc_params)
         );
         let resp = self.http.get(&url).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub(crate) async fn call_raw_get(
@@ -1249,9 +1298,7 @@ impl ZaloApiClient {
             url.push_str(&urlencoding::encode(v));
         }
         let resp = self.http.get(&url).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub async fn call_encrypted_post(
@@ -1260,20 +1307,58 @@ impl ZaloApiClient {
         path: &str,
         payload: &Value,
     ) -> Result<Value> {
+        self.call_encrypted_post_with_extra_query(domain, path, payload, &[])
+            .await
+    }
+
+    pub async fn call_encrypted_post_with_extra_query(
+        &self,
+        domain: ServiceDomain,
+        path: &str,
+        payload: &Value,
+        extra_query: &[(&str, &str)],
+    ) -> Result<Value> {
         let enc_params = self.encode_sek(payload)?;
-        let base = self.state.read().endpoints.url_for(domain, path);
-        let url = format!("{base}?{}", self.common_query());
+        let candidates = self.state.read().endpoints.candidate_urls_for(domain, path);
+        let mut query = self.common_query();
+        for (k, v) in extra_query {
+            query.push('&');
+            query.push_str(&urlencoding::encode(k));
+            query.push('=');
+            query.push_str(&urlencoding::encode(v));
+        }
         let body = format!("params={}", urlencoding::encode(&enc_params));
-        let resp = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        let max_attempts = 2usize;
+        let mut last_err: Option<reqwest::Error> = None;
+
+        for attempt in 0..max_attempts {
+            let base = &candidates[attempt % candidates.len()];
+            let url = format!("{base}?{query}");
+            match self
+                .http
+                .post(&url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => return self.parse_json_response(path, resp).await,
+                Err(err) => {
+                    let transient = err.is_connect() || err.is_timeout() || err.is_request();
+                    if !transient || attempt + 1 >= max_attempts {
+                        return Err(err.into());
+                    }
+                    warn!(
+                        "Transient POST error on {url} (attempt {}): {err}; failing over",
+                        attempt + 1
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("POST {path} exhausted retry candidates")))
     }
 
     pub(crate) async fn call_encrypted_post_query(
@@ -1302,9 +1387,7 @@ impl ZaloApiClient {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send()
             .await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
@@ -1389,7 +1472,7 @@ impl ZaloApiClient {
     ) -> Result<Value> {
         if is_group {
             let grid = conv_id.trim_start_matches(limits::GROUPID_PREFIX);
-            self.call_encrypted_post(
+            self.call_encrypted_post_with_extra_query(
                 ServiceDomain::Group,
                 "/api/group/sendmsg",
                 &json!({
@@ -1400,10 +1483,11 @@ impl ZaloApiClient {
                     "ttl": ttl,
                     "imei": self.imei()
                 }),
+                &[("nretry", "0")],
             )
             .await
         } else {
-            self.call_encrypted_post(
+            self.call_encrypted_post_with_extra_query(
                 ServiceDomain::Chat,
                 "/api/message/sms",
                 &json!({
@@ -1413,6 +1497,7 @@ impl ZaloApiClient {
                     "ttl": ttl,
                     "imei": self.imei()
                 }),
+                &[("nretry", "0")],
             )
             .await
         }
@@ -1437,20 +1522,32 @@ impl ZaloApiClient {
             "qmsgTs": quote.ts_ms,
             "qmsg": quote.preview,
             "qmsgTTL": 0,
-            "qmsgAttach": "{}",
             "ttl": 0,
             "imei": self.imei(),
         });
+        if quote.msg_type != msg_type::TEXT {
+            body["qmsgAttach"] = json!("{}");
+        }
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
             body["visibility"] = json!(0);
             body["language"] = json!("vi");
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/quote", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Group,
+                "/api/group/quote",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         } else {
             body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/quote", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Chat,
+                "/api/message/quote",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         }
     }
 
@@ -1629,12 +1726,22 @@ impl ZaloApiClient {
         });
         if is_group {
             body["grid"] = json!(conv_id.trim_start_matches(limits::GROUPID_PREFIX));
-            self.call_encrypted_post(ServiceDomain::Group, "/api/group/sticker", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Group,
+                "/api/group/sticker",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         } else {
             body["toid"] = json!(conv_id);
-            self.call_encrypted_post(ServiceDomain::Chat, "/api/message/sticker", &body)
-                .await
+            self.call_encrypted_post_with_extra_query(
+                ServiceDomain::Chat,
+                "/api/message/sticker",
+                &body,
+                &[("nretry", "0")],
+            )
+            .await
         }
     }
 
@@ -1674,9 +1781,7 @@ impl ZaloApiClient {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(fname);
         let form = reqwest::multipart::Form::new().part("fileContent", part);
         let resp = self.http.post(&url).multipart(form).send().await?;
-        self.record_response_cookies(&resp);
-        let val: Value = resp.json().await?;
-        Ok(self.decrypt_if_needed(path, val))
+        self.parse_json_response(path, resp).await
     }
 
     pub async fn create_poll(

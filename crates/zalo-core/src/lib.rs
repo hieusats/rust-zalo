@@ -10,3 +10,4 @@ pub use e2ee_bridge::*;
 pub use emoji::*;
 pub use engine::*;
 pub use features::*;
+pub use sync_events::{normalize_pinned_conv_id, parse_archived_conv_ids};

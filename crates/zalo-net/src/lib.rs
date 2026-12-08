@@ -3168,4 +3168,281 @@ mod tests {
         assert_eq!(res["data"]["msgId"].as_str(), Some("backup_ok"));
         backup_srv.abort();
     }
+
+    #[tokio::test]
+    async fn test_cloud_mget_group_members_profiles_send_gif_and_sync_apis() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::Value;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::constants::limits;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+
+        let enk = B64.encode([0x65u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+
+        #[derive(Debug, Clone)]
+        struct DomainReq {
+            domain: &'static str,
+            method: String,
+            path: String,
+            query: HashMap<String, String>,
+            headers: HashMap<String, String>,
+            params: Value,
+        }
+        let recorded: Arc<Mutex<Vec<DomainReq>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn_domain = |label: &'static str,
+                            rec: Arc<Mutex<Vec<DomainReq>>>,
+                            cipher: ZpwSekCipher| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let Some((method, path_q, headers, body)) =
+                        read_full_http_request(&mut sock).await
+                    else {
+                        continue;
+                    };
+                    let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                    let q = parse_kv_pairs(qs);
+                    let form = parse_kv_pairs(&body);
+                    let enc_param = form.get("params").or_else(|| q.get("params"));
+                    let dec = enc_param
+                        .and_then(|ep| cipher.decode_aes(ep).ok())
+                        .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                        .unwrap_or(Value::Null);
+                    rec.lock().unwrap().push(DomainReq {
+                        domain: label,
+                        method,
+                        path: path.to_string(),
+                        query: q,
+                        headers,
+                        params: dec,
+                    });
+                    let ok_body = r#"{"error_code":0,"error_message":"Successful.","data":{"ok":true}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (base, task)
+        };
+
+        let (cloud_base, t1) = spawn_domain("cloud", recorded.clone(), cipher_srv.clone()).await;
+        let (profile_base, t2) = spawn_domain("profile", recorded.clone(), cipher_srv.clone()).await;
+        let (file_base, t3) = spawn_domain("file", recorded.clone(), cipher_srv.clone()).await;
+        let (auth_base, t4) = spawn_domain("auth", recorded.clone(), cipher_srv).await;
+
+        let client = ZaloApiClient::new("zalo.me", "imei-new-apis".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.cloud = cloud_base;
+        ep.profile = profile_base;
+        ep.file = file_base;
+        ep.auth = auth_base;
+        client
+            .set_session_credentials("222135".into(), "sek_na".into(), enk, Some(ep), None)
+            .unwrap();
+
+        client
+            .get_cloud_mget(&["g9001".into(), "9002".into()])
+            .await
+            .unwrap();
+        client
+            .get_group_members_profiles(&["u1_1".into(), "u2_3".into()])
+            .await
+            .unwrap();
+        client
+            .send_gif(
+                "333444",
+                false,
+                "https://cdn.zalo.me/g.gif",
+                "https://cdn.zalo.me/t.jpg",
+                320,
+                240,
+                "haha",
+                7001,
+            )
+            .await
+            .unwrap();
+        client
+            .send_gif(
+                "g888001",
+                true,
+                "https://cdn.zalo.me/g2.gif",
+                "https://cdn.zalo.me/t2.jpg",
+                200,
+                200,
+                "",
+                7002,
+            )
+            .await
+            .unwrap();
+        client.request_transfer_sync().await.unwrap();
+        client.confirm_sync_msg("sync_abc").await.unwrap();
+
+        t1.abort();
+        t2.abort();
+        t3.abort();
+        t4.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        let find = |path: &str| {
+            reqs.iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("missing {path}"))
+        };
+
+        let mget = find("/api/cm/mget");
+        assert_eq!(mget.domain, "cloud");
+        assert_eq!(mget.method, "GET");
+        assert_eq!(mget.params["groupIds"].as_str(), Some("9001,9002"));
+        assert_eq!(mget.params["imei"].as_str(), Some("imei-new-apis"));
+        assert_eq!(mget.query.get("nretry").map(|s| s.as_str()), Some("0"));
+        assert_eq!(mget.headers.get("nretry").map(|s| s.as_str()), Some("0"));
+
+        let members = find("/api/social/group/members");
+        assert_eq!(members.domain, "profile");
+        assert_eq!(members.method, "POST");
+        assert_eq!(
+            members.params["friend_pversion_map"],
+            serde_json::json!(["u1_1", "u2_3"])
+        );
+        assert_eq!(
+            members.params["avatar_size"].as_i64(),
+            Some(limits::AVATAR_SIZE as i64)
+        );
+        assert_eq!(members.params["imei"].as_str(), Some("imei-new-apis"));
+
+        let gif1 = find("/api/message/gif");
+        assert_eq!(gif1.domain, "file");
+        assert_eq!(gif1.method, "POST");
+        assert!(gif1.query.contains_key("params"));
+        assert_eq!(gif1.query.get("nretry").map(|s| s.as_str()), Some("0"));
+        assert_eq!(gif1.params["toid"].as_str(), Some("333444"));
+        assert_eq!(gif1.params["href"].as_str(), Some("https://cdn.zalo.me/g.gif"));
+        assert_eq!(gif1.params["thumb"].as_str(), Some("https://cdn.zalo.me/t.jpg"));
+        assert_eq!(gif1.params["width"].as_u64(), Some(320));
+        assert_eq!(gif1.params["height"].as_u64(), Some(240));
+        assert_eq!(gif1.params["msg"].as_str(), Some("haha"));
+        assert_eq!(gif1.params["clientId"].as_str(), Some("7001"));
+        assert_eq!(gif1.params["type"].as_i64(), Some(0));
+        assert_eq!(gif1.params["contentId"].as_i64(), Some(0));
+        assert_eq!(gif1.params["src"].as_i64(), Some(0));
+        assert_eq!(gif1.params["ttl"].as_i64(), Some(0));
+
+        let gifg = find("/api/group/gif");
+        assert_eq!(gifg.domain, "file");
+        assert_eq!(gifg.query.get("nretry").map(|s| s.as_str()), Some("0"));
+        assert_eq!(gifg.params["grid"].as_str(), Some("888001"));
+        assert_eq!(gifg.params["clientId"].as_str(), Some("7002"));
+
+        let tsync = find("/api/transfer-sync-v2/request-sync");
+        assert_eq!(tsync.domain, "file");
+        assert_eq!(tsync.params["imei"].as_str(), Some("imei-new-apis"));
+
+        let csync = find("/api/syncmsg/confirm");
+        assert_eq!(csync.domain, "auth");
+        assert_eq!(csync.params["syncId"].as_str(), Some("sync_abc"));
+        assert_eq!(csync.params["imei"].as_str(), Some("imei-new-apis"));
+    }
+
+    #[tokio::test]
+    async fn test_socket_handle_request_mobile_sync_sends_590_and_592_and_safe_when_disconnected() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cmds_tx, cmds_rx) = tokio::sync::oneshot::channel::<Vec<i32>>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let auth_frame = WireFrame::with_sub_cmd(
+                signal_cmd::AUTHEN,
+                1,
+                serde_json::json!({
+                    "error_code": 0,
+                    "data": { "uid": "u_sync_1" }
+                }),
+            );
+            ws.send(WsMsg::Binary(auth_frame.encode().into())).await.unwrap();
+
+            let mut received_cmds = Vec::new();
+            let deadline = tokio::time::sleep(Duration::from_secs(3));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    msg = ws.next() => {
+                        match msg {
+                            Some(Ok(WsMsg::Binary(b))) if b.len() >= 4 => {
+                                let cmd = u16::from_le_bytes([b[1], b[2]]) as i32;
+                                received_cmds.push(cmd);
+                                if received_cmds.len() >= 2 {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WsMsg::Close(_))) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let _ = cmds_tx.send(received_cmds);
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(socket::SocketConfig {
+            ws_urls: vec![format!("ws://{addr}/ws")],
+            cookie_header: "zpw_sek=sync".into(),
+            domain: "zalo.me".into(),
+            ping_interval_secs: 60,
+            max_retries: Some(0),
+        });
+
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        let mut authed = false;
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                Some(ev) = rx.recv() => {
+                    if matches!(ev, RealtimeEvent::Authenticated { .. }) {
+                        authed = true;
+                        handle.request_mobile_sync().unwrap();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(authed, "expected loopback AUTHEN");
+        let cmds = tokio::time::timeout(Duration::from_secs(3), cmds_rx)
+            .await
+            .expect("timed out waiting for mobile sync WS frames")
+            .unwrap();
+        assert_eq!(
+            cmds,
+            vec![
+                signal_cmd::SYNC_MESSAGE_REQUEST,
+                signal_cmd::SYNC_MESSAGE_REQUEST_MOBILE_WAKE_UP
+            ]
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(handle.request_mobile_sync().is_ok());
+    }
 }

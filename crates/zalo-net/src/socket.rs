@@ -163,6 +163,25 @@ impl SocketHandle {
         Ok(())
     }
 
+    pub fn request_mobile_sync(&self) -> Result<()> {
+        if self.outbound_tx.is_closed() {
+            return Ok(());
+        }
+        let sync_req_id = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
+        let wake_req_id = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self.outbound_tx.send(WireFrame::with_sub_cmd(
+            signal_cmd::SYNC_MESSAGE_REQUEST,
+            socket_sub_cmd::DEFAULT,
+            json!({ "reqId": sync_req_id }),
+        ));
+        let _ = self.outbound_tx.send(WireFrame::with_sub_cmd(
+            signal_cmd::SYNC_MESSAGE_REQUEST_MOBILE_WAKE_UP,
+            socket_sub_cmd::DEFAULT,
+            json!({ "reqId": wake_req_id }),
+        ));
+        Ok(())
+    }
+
     pub fn set_my_uid(&self, uid: impl Into<String>) {
         let uid = uid.into();
         self.identity.write().my_uid = if uid.is_empty() { None } else { Some(uid) };

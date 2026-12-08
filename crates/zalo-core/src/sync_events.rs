@@ -54,6 +54,79 @@ fn is_placeholder_group_name(title: &str) -> bool {
     title.trim().is_empty() || title.starts_with("Nhóm Zalo #")
 }
 
+fn is_stub_conversation_candidate(c: &Conversation) -> bool {
+    c.last_message_preview.is_empty()
+        && c.last_message_sender.is_empty()
+        && !c.is_cloud
+        && c.unread_count == 0
+        && !c.pinned
+        && c.draft_text.is_empty()
+        && c.last_message_time_ms > 0
+}
+
+pub fn normalize_pinned_conv_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "m1" {
+        return None;
+    }
+    if trimmed.starts_with(limits::GROUPID_PREFIX) {
+        Some(trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix('u') {
+        if rest.is_empty() {
+            None
+        } else if rest.chars().all(|c| c.is_ascii_digit()) {
+            Some(rest.to_string())
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn parse_archived_conv_ids(raw: &Value) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, id: String) {
+        if !id.is_empty() && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+
+    let data = raw.get("data").unwrap_or(raw);
+    let mut out = Vec::new();
+    if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            if item.is_object() {
+                let raw_id = json_id_str(&item["id"]);
+                if raw_id.is_empty() {
+                    continue;
+                }
+                let item_type = json_i64(&item["type"]).unwrap_or(0);
+                if item_type == 1 {
+                    push_unique(&mut out, normalize_group_id(&raw_id));
+                } else {
+                    push_unique(&mut out, raw_id);
+                }
+            } else {
+                let raw_id = json_id_str(item);
+                if let Some(norm) = normalize_pinned_conv_id(&raw_id) {
+                    push_unique(&mut out, norm);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(convs) = data.get("conversations").and_then(|v| v.as_array()) {
+            for item in convs {
+                let raw_id = json_id_str(item);
+                if let Some(norm) = normalize_pinned_conv_id(&raw_id) {
+                    push_unique(&mut out, norm);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn merge_reconciled_attachment(
     prev: Option<&Attachment>,
     incoming: &mut Option<Attachment>,
@@ -345,10 +418,264 @@ impl ZaloEngine {
         Ok(target_id)
     }
 
-    /// Hydrate live Zalo friends and groups returned from `/api/social/friend/getfriends` & `/api/group/getlg/v4`.
-    /// Merges cleanly with ZERO clobbering of existing persisted conversation/friend/group metadata
-    /// (`pinned`, `muted`, `archived`, `e2ee_enabled`, `unread_count`, `label_id`, `draft_text`,
-    /// `pinned_msg_id`, `last_message_*`, `auto_delete_ttl_secs`, `ConversationMeta`, `alias`).
+    pub(crate) fn self_heal_stub_conversation_timestamps(&mut self) {
+        for c in &mut self.conversations {
+            if is_stub_conversation_candidate(c)
+                && self
+                    .storage
+                    .get_messages(&c.id, 1, None)
+                    .is_ok_and(|(msgs, _)| msgs.is_empty())
+            {
+                c.last_message_time_ms = 0;
+                let _ = self.storage.upsert_conversation(c);
+            }
+        }
+    }
+
+    pub fn compute_stale_group_ver_batches(
+        &self,
+        server_grid_ver_map: &HashMap<String, i64>,
+        batch_size: usize,
+    ) -> Vec<HashMap<String, i64>> {
+        let local_by_id: HashMap<&str, &Group> = self
+            .groups
+            .iter()
+            .map(|g| (g.group_id.as_str(), g))
+            .collect();
+        let mut stale_ids: Vec<String> = server_grid_ver_map
+            .iter()
+            .filter_map(|(raw_gid, &server_ver)| {
+                let full_id = normalize_group_id(raw_gid);
+                let is_stale = match local_by_id.get(full_id.as_str()) {
+                    None => true,
+                    Some(local_g) => {
+                        is_placeholder_group_name(&local_g.name) || local_g.version != server_ver
+                    }
+                };
+                if is_stale {
+                    Some(raw_gid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        stale_ids.sort();
+        let cap = batch_size.clamp(1, 100);
+        stale_ids
+            .chunks(cap)
+            .map(|chunk| chunk.iter().map(|gid| (gid.clone(), 0i64)).collect())
+            .collect()
+    }
+
+    pub fn ingest_group_members_profiles(&mut self, group_id: &str, raw: &Value) -> Result<usize> {
+        let full_id = normalize_group_id(group_id);
+        let parsed_data: Value;
+        let raw_data = raw.get("data").unwrap_or(raw);
+        let data = if let Some(s) = raw_data.as_str() {
+            parsed_data = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+            &parsed_data
+        } else {
+            raw_data
+        };
+        let Some(profiles_val) = data.get("profiles").or_else(|| raw.get("profiles")) else {
+            return Ok(0);
+        };
+
+        let mut profile_entries: Vec<(String, String, String)> = Vec::new();
+        let extract_profile = |key_hint: Option<&str>, item: &Value| -> Option<(String, String, String)> {
+            let uid = [
+                json_id_str(&item["id"]),
+                json_id_str(&item["uid"]),
+                json_id_str(&item["userId"]),
+                key_hint.unwrap_or_default().to_string(),
+            ]
+            .into_iter()
+            .find(|s| !s.is_empty())?;
+            let name = item["dName"]
+                .as_str()
+                .or_else(|| item["displayName"].as_str())
+                .or_else(|| item["zaloName"].as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let avatar = item["avatar"]
+                .as_str()
+                .or_else(|| item["avt"].as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            Some((uid, name, avatar))
+        };
+
+        if let Some(obj) = profiles_val.as_object() {
+            for (k, v) in obj {
+                if v.is_object() {
+                    if let Some(entry) = extract_profile(Some(k.as_str()), v) {
+                        profile_entries.push(entry);
+                    }
+                }
+            }
+        } else if let Some(arr) = profiles_val.as_array() {
+            for v in arr {
+                if v.is_object() {
+                    if let Some(entry) = extract_profile(None, v) {
+                        profile_entries.push(entry);
+                    }
+                }
+            }
+        }
+
+        if profile_entries.is_empty() {
+            return Ok(0);
+        }
+
+        let mut group = match self
+            .groups
+            .iter()
+            .find(|g| g.group_id == full_id)
+            .cloned()
+            .or_else(|| {
+                self.storage
+                    .list_groups()
+                    .ok()
+                    .and_then(|gs| gs.into_iter().find(|g| g.group_id == full_id))
+            }) {
+            Some(g) => g,
+            None => return Ok(0),
+        };
+
+        let mut updated = 0usize;
+        for (uid, name, avatar) in profile_entries {
+            if let Some(mem) = group.members.iter_mut().find(|m| m.user_id == uid) {
+                let mut changed = false;
+                if !name.is_empty() && mem.display_name != name {
+                    mem.display_name = name;
+                    changed = true;
+                }
+                if !avatar.is_empty() && mem.avatar_url != avatar {
+                    mem.avatar_url = avatar;
+                    changed = true;
+                }
+                if changed {
+                    updated += 1;
+                }
+            } else {
+                group.members.push(GroupMember {
+                    is_creator: uid == group.creator_id,
+                    is_admin: uid == group.creator_id,
+                    is_online: self
+                        .friends
+                        .iter()
+                        .find(|f| f.user_id == uid)
+                        .is_some_and(|f| f.is_online),
+                    display_name: if name.is_empty() { uid.clone() } else { name },
+                    avatar_url: avatar,
+                    user_id: uid,
+                });
+                updated += 1;
+            }
+        }
+        if group.members.len() > group.member_count {
+            group.member_count = group.members.len();
+        }
+        if updated > 0 {
+            self.storage.upsert_group(&group)?;
+            if let Some(slot) = self.groups.iter_mut().find(|g| g.group_id == full_id) {
+                *slot = group;
+            } else {
+                self.groups.push(group);
+                self.sort_contacts_and_groups();
+            }
+        }
+        Ok(updated)
+    }
+
+    pub fn ingest_blocked_list(&mut self, raw: &Value) -> Result<usize> {
+        let data = raw.get("data").unwrap_or(raw);
+        let items = data
+            .get("users")
+            .or_else(|| data.get("blockedList"))
+            .or_else(|| data.get("list"))
+            .or_else(|| data.get("items"))
+            .and_then(|v| v.as_array())
+            .or_else(|| data.as_array());
+        let Some(arr) = items else {
+            return Ok(0);
+        };
+
+        let mut count = 0usize;
+        for item in arr {
+            let uid = if item.is_object() {
+                [
+                    json_id_str(&item["userId"]),
+                    json_id_str(&item["uid"]),
+                    json_id_str(&item["id"]),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+            } else {
+                json_id_str(item)
+            };
+            if uid.is_empty() {
+                continue;
+            }
+
+            if item.is_object() {
+                let name = item["displayName"]
+                    .as_str()
+                    .or_else(|| item["zaloName"].as_str())
+                    .or_else(|| item["dName"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let avatar = item["avatar"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(mut existing) = self.storage.get_friend(&uid)? {
+                    existing.is_blocked = true;
+                    if existing.display_name.is_empty() {
+                        if let Some(n) = name {
+                            existing.display_name = n;
+                        }
+                    }
+                    if existing.avatar_url.is_empty() {
+                        if let Some(a) = avatar {
+                            existing.avatar_url = a;
+                        }
+                    }
+                    self.storage.upsert_friend(&existing)?;
+                } else if name.is_some() || avatar.is_some() {
+                    let f = Friend {
+                        user_id: uid.clone(),
+                        display_name: name.unwrap_or_else(|| uid.clone()),
+                        alias: None,
+                        phone: String::new(),
+                        avatar_url: avatar.unwrap_or_default(),
+                        status_text: String::new(),
+                        is_online: false,
+                        last_online_ms: 0,
+                        is_close_friend: false,
+                        is_blocked: true,
+                    };
+                    self.storage.upsert_friend(&f)?;
+                } else {
+                    self.storage.set_friend_blocked(&uid, true)?;
+                }
+            } else {
+                self.storage.set_friend_blocked(&uid, true)?;
+            }
+            count += 1;
+        }
+
+        if count > 0 {
+            self.friends = self.storage.list_friends()?;
+            self.blocked_friends = self.storage.list_blocked_friends()?;
+            self.sort_contacts_and_groups();
+        }
+        Ok(count)
+    }
+
     pub fn ingest_live_sync_data(
         &mut self,
         friends_json: Option<&Value>,
@@ -385,6 +712,11 @@ impl ZaloEngine {
             .and_then(|d| d.as_array())
         {
             for item in arr {
+                if json_bool(&item["isFr"]) == Some(false)
+                    || json_bool(&item["isValid"]) == Some(false)
+                {
+                    continue;
+                }
                 let uid = [json_id_str(&item["userId"]), json_id_str(&item["uid"])]
                     .into_iter()
                     .find(|s| !s.is_empty())
@@ -417,6 +749,10 @@ impl ZaloEngine {
                 let last_online_ms = json_i64(&item["lastActionTime"])
                     .or_else(|| prev_f.map(|p| p.last_online_ms))
                     .unwrap_or(now);
+                let is_oa = item.get("oaInfo").is_some_and(|v| v.is_object())
+                    || json_bool(&item["isOA"]) == Some(true);
+                let is_blocked = json_bool(&item["isBlocked"])
+                    .unwrap_or_else(|| prev_f.map(|p| p.is_blocked).unwrap_or(false));
 
                 let f = Friend {
                     user_id: uid.clone(),
@@ -432,9 +768,12 @@ impl ZaloEngine {
                     is_online,
                     last_online_ms,
                     is_close_friend: prev_f.map(|p| p.is_close_friend).unwrap_or(false),
-                    is_blocked: prev_f.map(|p| p.is_blocked).unwrap_or(false),
+                    is_blocked,
                 };
                 self.storage.upsert_friend(&f)?;
+                if is_oa {
+                    let _ = self.set_friend_is_oa(&uid, true);
+                }
 
                 let merged_conv = if let Some(mut existing) = existing_convs.remove(&uid) {
                     existing.title = f.effective_name().to_string();
@@ -442,6 +781,14 @@ impl ZaloEngine {
                         existing.avatar_url = f.avatar_url.clone();
                     }
                     existing.is_online = f.is_online;
+                    if is_stub_conversation_candidate(&existing)
+                        && self
+                            .storage
+                            .get_messages(&existing.id, 1, None)
+                            .is_ok_and(|(msgs, _)| msgs.is_empty())
+                    {
+                        existing.last_message_time_ms = 0;
+                    }
                     existing
                 } else {
                     Conversation {
@@ -459,7 +806,7 @@ impl ZaloEngine {
                         label_id: None,
                         last_message_preview: String::new(),
                         last_message_sender: String::new(),
-                        last_message_time_ms: f.last_online_ms,
+                        last_message_time_ms: 0,
                         pinned_msg_id: None,
                         typing_users: vec![],
                         draft_text: String::new(),
@@ -477,11 +824,12 @@ impl ZaloEngine {
             .and_then(|d| d.get("gridVerMap"))
             .and_then(|m| m.as_object())
         {
-            for (gid, ver) in map {
+            for (gid, _ver) in map {
                 let full_id = normalize_group_id(gid);
-                let version = json_i64(ver).unwrap_or(0);
                 let g = if let Some(mut existing_g) = existing_groups.get(&full_id).cloned() {
-                    existing_g.version = version;
+                    if is_placeholder_group_name(&existing_g.name) {
+                        existing_g.version = 0;
+                    }
                     existing_g
                 } else {
                     Group {
@@ -494,7 +842,7 @@ impl ZaloEngine {
                         members: vec![],
                         invite_link: None,
                         is_e2ee: false,
-                        version,
+                        version: 0,
                     }
                 };
                 self.storage.upsert_group(&g)?;
@@ -507,6 +855,14 @@ impl ZaloEngine {
                         existing.avatar_url = g.avatar_url.clone();
                     }
                     existing.is_group = true;
+                    if is_stub_conversation_candidate(&existing)
+                        && self
+                            .storage
+                            .get_messages(&existing.id, 1, None)
+                            .is_ok_and(|(msgs, _)| msgs.is_empty())
+                    {
+                        existing.last_message_time_ms = 0;
+                    }
                     existing
                 } else {
                     Conversation {
@@ -524,7 +880,7 @@ impl ZaloEngine {
                         label_id: None,
                         last_message_preview: String::new(),
                         last_message_sender: String::new(),
-                        last_message_time_ms: now,
+                        last_message_time_ms: 0,
                         pinned_msg_id: None,
                         typing_users: vec![],
                         draft_text: String::new(),
@@ -557,7 +913,6 @@ impl ZaloEngine {
             return Ok(0);
         };
 
-        let now = Utc::now().timestamp_millis();
         let mut existing_convs: HashMap<String, Conversation> = self
             .storage
             .list_conversations()
@@ -780,7 +1135,7 @@ impl ZaloEngine {
                     label_id: None,
                     last_message_preview: String::new(),
                     last_message_sender: String::new(),
-                    last_message_time_ms: now,
+                    last_message_time_ms: 0,
                     pinned_msg_id: None,
                     typing_users: vec![],
                     draft_text: String::new(),
@@ -795,16 +1150,85 @@ impl ZaloEngine {
         if updated > 0 {
             self.groups = self.storage.list_groups()?;
             self.conversations = self.storage.list_conversations()?;
+            self.self_heal_stub_conversation_timestamps();
             self.sort_conversations();
+            self.sort_contacts_and_groups();
             self.refresh_perf_metrics();
         }
         Ok(updated)
     }
 
-    pub fn ingest_cloud_messages(&mut self, raw: &Value) -> Result<usize> {
-        let cloud_id = self.ensure_cloud_conversation()?;
-        let my_uid = self.current_uid();
+    fn ensure_conversation_for_sync(
+        &mut self,
+        conv_id: &str,
+        is_group: bool,
+        fallback_title: &str,
+    ) -> Result<()> {
+        if self.conversations.iter().any(|c| c.id == conv_id) {
+            return Ok(());
+        }
+        let is_cloud = conv_id == self.cloud_conversation_id();
+        let (title, avatar_url, is_online, e2ee_enabled) = if is_cloud {
+            ("Cloud của tôi".to_string(), String::new(), true, false)
+        } else if is_group {
+            if let Some(g) = self.groups.iter().find(|g| g.group_id == conv_id) {
+                (
+                    g.name.clone(),
+                    g.avatar_url.clone(),
+                    true,
+                    g.is_e2ee || self.settings.e2ee_default_new_chats,
+                )
+            } else {
+                let t = if fallback_title.trim().is_empty() {
+                    format!("Nhóm Zalo #{}", conv_id.trim_start_matches(limits::GROUPID_PREFIX))
+                } else {
+                    fallback_title.to_string()
+                };
+                (t, String::new(), true, self.settings.e2ee_default_new_chats)
+            }
+        } else if let Some(f) = self.friends.iter().find(|f| f.user_id == conv_id) {
+            (
+                f.effective_name().to_string(),
+                f.avatar_url.clone(),
+                f.is_online,
+                self.settings.e2ee_default_new_chats,
+            )
+        } else {
+            let t = if fallback_title.trim().is_empty() {
+                conv_id.to_string()
+            } else {
+                fallback_title.to_string()
+            };
+            (t, String::new(), false, self.settings.e2ee_default_new_chats)
+        };
 
+        let conv = Conversation {
+            id: conv_id.to_string(),
+            title,
+            avatar_url,
+            is_group,
+            is_cloud,
+            is_online,
+            pinned: is_cloud,
+            muted: false,
+            archived: false,
+            e2ee_enabled,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: String::new(),
+            last_message_sender: String::new(),
+            last_message_time_ms: 0,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+        self.storage.upsert_conversation(&conv)?;
+        self.conversations.push(conv);
+        Ok(())
+    }
+
+    pub fn ingest_preload_last_msgs(&mut self, raw: &Value) -> Result<usize> {
         let parsed_data: Value;
         let raw_data = raw.get("data").unwrap_or(raw);
         let data = if let Some(s) = raw_data.as_str() {
@@ -813,213 +1237,593 @@ impl ZaloEngine {
         } else {
             raw_data
         };
-        let items: Vec<&Value> = if let Some(arr) = data
+        if !data.is_object() {
+            return Ok(0);
+        }
+
+        let my_uid = self.current_uid();
+        let send2me_id = self.session_meta.send2me_id.clone();
+        let mut count = 0usize;
+
+        let mut ingest_list = |this: &mut Self, items: &[Value], force_group: Option<bool>, is_e2ee: bool| -> Result<()> {
+            for item in items {
+                let msg_id = [
+                    json_id_str(&item["msgId"]),
+                    json_id_str(&item["globalMsgId"]),
+                    json_id_str(&item["id"]),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+                if msg_id.is_empty() {
+                    continue;
+                }
+
+                let is_group = force_group.unwrap_or_else(|| {
+                    json_bool(&item["isGroup"]).unwrap_or(false)
+                        || !json_id_str(&item["grid"]).is_empty()
+                        || !json_id_str(&item["groupId"]).is_empty()
+                });
+                let raw_from = [json_id_str(&item["uidFrom"]), json_id_str(&item["fromUid"])]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let raw_to = [
+                    json_id_str(&item["idTo"]),
+                    json_id_str(&item["grid"]),
+                    json_id_str(&item["groupId"]),
+                    json_id_str(&item["toUid"]),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+
+                let from_is_self = raw_from == "0" || raw_from == my_uid;
+                let from_uid = if raw_from.is_empty() || raw_from == "0" {
+                    my_uid.clone()
+                } else {
+                    raw_from
+                };
+
+                let (conv_id, is_outgoing) = if is_group {
+                    let target = if raw_to.is_empty() { &from_uid } else { &raw_to };
+                    (normalize_group_id(target), from_is_self)
+                } else {
+                    let to_is_self = raw_to.is_empty()
+                        || raw_to == "0"
+                        || raw_to == my_uid
+                        || send2me_id.as_deref() == Some(raw_to.as_str());
+                    if from_is_self && to_is_self {
+                        (this.ensure_cloud_conversation()?, true)
+                    } else if from_is_self {
+                        (raw_to, true)
+                    } else {
+                        (from_uid.clone(), false)
+                    }
+                };
+                if conv_id.is_empty() {
+                    continue;
+                }
+
+                let sender_name = if is_outgoing {
+                    "Bạn".to_string()
+                } else {
+                    item["dName"]
+                        .as_str()
+                        .or_else(|| item["senderName"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| this.display_name_for_uid(&from_uid))
+                };
+                let ts = json_i64(&item["ts"])
+                    .or_else(|| json_i64(&item["sendDttm"]))
+                    .or_else(|| json_i64(&item["actionTime"]))
+                    .unwrap_or(0);
+                let mtype = item
+                    .get("msgType")
+                    .map(msg_type::from_json_value)
+                    .unwrap_or(msg_type::TEXT);
+                let raw_content = item
+                    .get("content")
+                    .or_else(|| item.get("message"))
+                    .or_else(|| item.get("title"));
+                let (content, attachment, poll, sticker_id) =
+                    zalo_net::socket::parse_structured_content(
+                        mtype,
+                        raw_content,
+                        &conv_id,
+                        &msg_id,
+                        &from_uid,
+                        &sender_name,
+                        ts,
+                    );
+                let quote = zalo_net::socket::parse_quote(item);
+                let mentions = zalo_net::socket::parse_mentions(item);
+                let cli_msg_id = {
+                    let c = json_id_str(&item["cliMsgId"]);
+                    if !c.is_empty() { c } else { msg_id.clone() }
+                };
+                let e2ee_status = json_i64(&item["e2eeStatus"])
+                    .map(|n| n as i32)
+                    .unwrap_or(if is_e2ee { msg_type::E2EE } else { 0 });
+
+                let msg = Message {
+                    msg_id: msg_id.clone(),
+                    cli_msg_id,
+                    conv_id: conv_id.clone(),
+                    from_uid,
+                    sender_name: sender_name.clone(),
+                    msg_type: mtype,
+                    content,
+                    timestamp_ms: ts,
+                    status: msg_type::STATUS_DELIVERED,
+                    is_outgoing,
+                    is_recalled: mtype == msg_type::UNDO,
+                    is_starred: false,
+                    is_pinned: false,
+                    e2ee_status,
+                    quote,
+                    mentions,
+                    reactions: vec![],
+                    attachment,
+                    poll,
+                    sticker_id,
+                    ttl_secs: json_i64(&item["ttl"]).unwrap_or(0),
+                };
+
+                this.ensure_conversation_for_sync(&conv_id, is_group, &sender_name)?;
+                this.storage.upsert_message(&msg)?;
+
+                let preview = Self::message_preview_text(&msg);
+                let list = this.messages_by_conv.entry(conv_id.clone()).or_default();
+                if let Some(slot) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
+                    *slot = msg;
+                } else {
+                    list.push(msg);
+                    list.sort_by_key(|m| m.timestamp_ms);
+                }
+
+                if let Some(c) = this.conversations.iter_mut().find(|c| c.id == conv_id) {
+                    let should_update = (ts > 0 && ts >= c.last_message_time_ms)
+                        || (c.last_message_preview.is_empty() && !preview.is_empty());
+                    if should_update {
+                        c.last_message_preview = preview;
+                        c.last_message_sender = sender_name;
+                        if ts > 0 {
+                            c.last_message_time_ms = ts;
+                        }
+                        if is_e2ee {
+                            c.e2ee_enabled = true;
+                        }
+                        this.storage.upsert_conversation(c)?;
+                    }
+                }
+                count += 1;
+            }
+            Ok(())
+        };
+
+        if let Some(arr) = data.get("msgs").and_then(|v| v.as_array()) {
+            ingest_list(self, arr, Some(false), false)?;
+        }
+        if let Some(arr) = data.get("groupMsgs").and_then(|v| v.as_array()) {
+            ingest_list(self, arr, Some(true), false)?;
+        }
+        if let Some(arr) = data.get("eeMsgs").and_then(|v| v.as_array()) {
+            ingest_list(self, arr, None, true)?;
+        }
+
+        if let Some(clear_arr) = data.get("clearUnreads").and_then(|v| v.as_array()) {
+            for item in clear_arr {
+                let raw_id = [
+                    json_id_str(&item["idTo"]),
+                    json_id_str(&item["groupId"]),
+                    json_id_str(&item["grid"]),
+                    json_id_str(&item["threadId"]),
+                    json_id_str(&item["uid"]),
+                    json_id_str(&item["id"]),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+                if raw_id.is_empty() {
+                    continue;
+                }
+                let is_group = json_bool(&item["isGroup"]).unwrap_or(false)
+                    || !json_id_str(&item["groupId"]).is_empty()
+                    || !json_id_str(&item["grid"]).is_empty()
+                    || raw_id.starts_with(limits::GROUPID_PREFIX);
+                let conv_id = if is_group {
+                    normalize_group_id(&raw_id)
+                } else {
+                    raw_id
+                };
+                let ts = json_i64(&item["ts"])
+                    .or_else(|| json_i64(&item["lastActionTime"]))
+                    .unwrap_or(0);
+                self.ensure_conversation_for_sync(&conv_id, is_group, "")?;
+                if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+                    if ts > 0 && ts > c.last_message_time_ms {
+                        c.last_message_time_ms = ts;
+                        self.storage.upsert_conversation(c)?;
+                    }
+                }
+            }
+        }
+
+        self.sort_conversations();
+        self.sort_contacts_and_groups();
+        self.refresh_perf_metrics();
+        Ok(count)
+    }
+
+    pub fn ingest_group_cloud_messages(&mut self, conv_id: &str, raw: &Value) -> Result<usize> {
+        let parsed_data: Value;
+        let raw_data = raw.get("data").unwrap_or(raw);
+        let data = if let Some(s) = raw_data.as_str() {
+            parsed_data = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+            &parsed_data
+        } else {
+            raw_data
+        };
+
+        let explicit_target = if conv_id.is_empty() {
+            None
+        } else if conv_id == self.cloud_conversation_id()
+            || self.conversations.iter().any(|c| c.id == conv_id)
+        {
+            Some(conv_id.to_string())
+        } else {
+            let norm_g = normalize_group_id(conv_id);
+            if self.groups.iter().any(|g| g.group_id == norm_g)
+                || self.conversations.iter().any(|c| c.id == norm_g)
+            {
+                Some(norm_g)
+            } else {
+                Some(conv_id.to_string())
+            }
+        };
+
+        let mut grouped_items: Vec<(String, Vec<&Value>)> = Vec::new();
+        if let Some(arr) = data
             .get("groupMsgs")
             .or_else(|| data.get("msgs"))
             .or_else(|| data.get("cloudMsgs"))
             .or_else(|| data.get("items"))
             .and_then(|v| v.as_array())
         {
-            arr.iter().collect()
+            if let Some(ref target) = explicit_target {
+                grouped_items.push((target.clone(), arr.iter().collect()));
+            } else {
+                let mut by_conv: HashMap<String, Vec<&Value>> = HashMap::new();
+                for item in arr {
+                    let raw_gid = [
+                        json_id_str(&item["groupId"]),
+                        json_id_str(&item["grid"]),
+                        json_id_str(&item["idTo"]),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
+                    let cid = if raw_gid.is_empty() {
+                        self.ensure_cloud_conversation()?
+                    } else {
+                        normalize_group_id(&raw_gid)
+                    };
+                    by_conv.entry(cid).or_default().push(item);
+                }
+                grouped_items.extend(by_conv);
+            }
         } else if let Some(arr) = data.as_array() {
-            arr.iter().collect()
+            let target = match explicit_target {
+                Some(t) => t,
+                None => self.ensure_cloud_conversation()?,
+            };
+            grouped_items.push((target, arr.iter().collect()));
         } else if data.is_object()
             && (data.get("msgId").is_some()
                 || data.get("globalMsgId").is_some()
                 || data.get("content").is_some()
                 || data.get("message").is_some())
         {
-            vec![data]
-        } else {
-            return Ok(0);
-        };
-
-        let mut count = 0usize;
-        let mut latest_ts = self
-            .conversations
-            .iter()
-            .find(|c| c.id == cloud_id)
-            .map(|c| c.last_message_time_ms)
-            .unwrap_or(0);
-        let mut latest_preview: Option<String> = None;
-
-        for item in items {
-            let msg_id = [
-                json_id_str(&item["msgId"]),
-                json_id_str(&item["globalMsgId"]),
-                json_id_str(&item["id"]),
-            ]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("cloud_{}_{}", Utc::now().timestamp_millis(), count));
-            let cli_msg_id = {
-                let c = json_id_str(&item["cliMsgId"]);
-                if !c.is_empty() {
-                    c
+            let target = match explicit_target {
+                Some(t) => t,
+                None => self.ensure_cloud_conversation()?,
+            };
+            grouped_items.push((target, vec![data]));
+        } else if let Some(obj) = data.as_object() {
+            fn extract_entry_items(v: &Value) -> Vec<&Value> {
+                if let Some(arr) = v.as_array() {
+                    arr.iter().collect()
+                } else if let Some(arr) = v
+                    .get("groupMsgs")
+                    .or_else(|| v.get("msgs"))
+                    .or_else(|| v.get("items"))
+                    .and_then(|x| x.as_array())
+                {
+                    arr.iter().collect()
                 } else {
-                    format!("cli_{msg_id}")
-                }
-            };
-            let ts = json_i64(&item["ts"])
-                .or_else(|| json_i64(&item["sendDttm"]))
-                .or_else(|| json_i64(&item["createdMs"]))
-                .unwrap_or_else(|| Utc::now().timestamp_millis());
-            let mtype = item
-                .get("msgType")
-                .map(msg_type::from_json_value)
-                .unwrap_or(msg_type::TEXT);
-            let raw_content = item
-                .get("content")
-                .or_else(|| item.get("message"))
-                .or_else(|| item.get("title"));
-            let (mut content, mut attachment, poll, sticker_id) =
-                zalo_net::socket::parse_structured_content(
-                    mtype,
-                    raw_content,
-                    &cloud_id,
-                    &msg_id,
-                    &my_uid,
-                    "Bạn",
-                    ts,
-                );
-            if content.is_empty() {
-                if let Some(t) = item["title"].as_str().filter(|s| !s.is_empty()) {
-                    content = t.to_string();
+                    Vec::new()
                 }
             }
-
-            let top_url = item["href"]
-                .as_str()
-                .or_else(|| item["url"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let top_thumb = item["thumb"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let top_mime = item["mimeType"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let top_size = json_i64(&item["size"]).unwrap_or(0).max(0) as u64;
-
-            if let Some(ref mut att) = attachment {
-                if att.url.is_none() {
-                    att.url = top_url;
+            if let Some(ref target) = explicit_target {
+                let raw_key = target.trim_start_matches(limits::GROUPID_PREFIX);
+                if let Some(v) = obj.get(raw_key).or_else(|| obj.get(target.as_str())) {
+                    let list = extract_entry_items(v);
+                    if !list.is_empty() {
+                        grouped_items.push((target.clone(), list));
+                    }
                 }
-                if att.thumb_url.is_none() {
-                    att.thumb_url = top_thumb;
-                }
-                if att.size_bytes == 0 && top_size > 0 {
-                    att.size_bytes = top_size;
-                }
-                if let Some(mime) = top_mime {
-                    att.mime_type = mime;
-                }
-                if att.transfer_progress.is_none() {
-                    att.transfer_progress = Some(1.0);
-                }
-            } else if let Some(url) = top_url {
-                attachment = Some(Attachment {
-                    id: format!("zcloud_{msg_id}"),
-                    name: if content.is_empty() {
-                        url.clone()
-                    } else {
-                        content.clone()
-                    },
-                    mime_type: top_mime.unwrap_or_else(|| "application/octet-stream".to_string()),
-                    size_bytes: top_size,
-                    url: Some(url),
-                    thumb_url: top_thumb,
-                    local_path: None,
-                    width: None,
-                    height: None,
-                    duration_secs: None,
-                    ocr_text: None,
-                    transfer_progress: Some(1.0),
-                });
-            }
-
-            if content.is_empty()
-                && attachment.is_none()
-                && poll.is_none()
-                && sticker_id.is_none()
-            {
-                continue;
-            }
-
-            let quote = zalo_net::socket::parse_quote(item);
-            let mentions = zalo_net::socket::parse_mentions(item);
-
-            let msg = Message {
-                msg_id: msg_id.clone(),
-                cli_msg_id,
-                conv_id: cloud_id.clone(),
-                from_uid: my_uid.clone(),
-                sender_name: "Bạn".into(),
-                msg_type: mtype,
-                content: content.clone(),
-                timestamp_ms: ts,
-                status: msg_type::STATUS_SEEN,
-                is_outgoing: true,
-                is_recalled: false,
-                is_starred: false,
-                is_pinned: false,
-                e2ee_status: 0,
-                quote,
-                mentions,
-                reactions: vec![],
-                attachment: attachment.clone(),
-                poll,
-                sticker_id,
-                ttl_secs: 0,
-            };
-
-            self.storage.upsert_message(&msg)?;
-            if let Some(ref att) = attachment {
-                let _ = self.storage.upsert_zcloud_item(&ZCloudItem {
-                    id: msg_id.clone(),
-                    title: att.name.clone(),
-                    item_type: att.mime_type.clone(),
-                    local_path: att.local_path.clone(),
-                    url: att.url.clone(),
-                    size_bytes: att.size_bytes,
-                    status: 1,
-                    created_ms: ts,
-                });
-            }
-
-            let preview = Self::message_preview_text(&msg);
-            let list = self.messages_by_conv.entry(cloud_id.clone()).or_default();
-            if let Some(existing) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
-                *existing = msg;
             } else {
-                list.push(msg);
-                list.sort_by_key(|m| m.timestamp_ms);
+                for (k, v) in obj {
+                    let list = extract_entry_items(v);
+                    if !list.is_empty() {
+                        grouped_items.push((normalize_group_id(k), list));
+                    }
+                }
             }
-
-            if ts >= latest_ts {
-                latest_ts = ts;
-                latest_preview = Some(if !preview.is_empty() {
-                    preview
-                } else {
-                    "[Tệp Cloud]".into()
-                });
-            }
-            count += 1;
         }
 
-        if let Some(preview) = latest_preview {
-            if let Some(c) = self.conversations.iter_mut().find(|c| c.id == cloud_id) {
-                c.last_message_preview = preview;
-                c.last_message_sender = "Bạn".into();
-                c.last_message_time_ms = latest_ts;
-                let _ = self.storage.upsert_conversation(c);
+        if grouped_items.is_empty() {
+            return Ok(0);
+        }
+
+        let my_uid = self.current_uid();
+        let cloud_id = self.cloud_conversation_id();
+        let mut total_count = 0usize;
+        let mut any_conv_updated = false;
+
+        for (target_id, items) in grouped_items {
+            let is_cloud = target_id == cloud_id
+                || self
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == target_id)
+                    .is_some_and(|c| c.is_cloud);
+            let is_group = !is_cloud && target_id.starts_with(limits::GROUPID_PREFIX);
+            self.ensure_conversation_for_sync(&target_id, is_group, "")?;
+
+            let mut latest_ts = self
+                .conversations
+                .iter()
+                .find(|c| c.id == target_id)
+                .map(|c| {
+                    let is_default_cloud_placeholder = c.is_cloud
+                        && c.last_message_preview == "Lưu trữ tin nhắn, tệp và ghi chú cá nhân";
+                    if c.last_message_preview.is_empty() || is_default_cloud_placeholder {
+                        0
+                    } else {
+                        c.last_message_time_ms
+                    }
+                })
+                .unwrap_or(0);
+            let mut latest_preview: Option<String> = None;
+            let mut latest_sender: Option<String> = None;
+
+            for item in items {
+                let msg_id = [
+                    json_id_str(&item["msgId"]),
+                    json_id_str(&item["globalMsgId"]),
+                    json_id_str(&item["id"]),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("cloud_{}_{}", Utc::now().timestamp_millis(), total_count));
+                let cli_msg_id = {
+                    let c = json_id_str(&item["cliMsgId"]);
+                    if !c.is_empty() {
+                        c
+                    } else {
+                        format!("cli_{msg_id}")
+                    }
+                };
+                let ts = json_i64(&item["ts"])
+                    .or_else(|| json_i64(&item["sendDttm"]))
+                    .or_else(|| json_i64(&item["createdMs"]))
+                    .unwrap_or_else(|| Utc::now().timestamp_millis());
+                let raw_from = [json_id_str(&item["uidFrom"]), json_id_str(&item["fromUid"])]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let (from_uid, is_outgoing) = if is_cloud {
+                    let uid = if raw_from.is_empty() || raw_from == "0" {
+                        my_uid.clone()
+                    } else {
+                        raw_from
+                    };
+                    (uid, true)
+                } else {
+                    let from_is_self = raw_from == "0" || raw_from == my_uid;
+                    let uid = if raw_from.is_empty() || raw_from == "0" {
+                        my_uid.clone()
+                    } else {
+                        raw_from
+                    };
+                    (uid, from_is_self)
+                };
+                let sender_name = if is_outgoing {
+                    "Bạn".to_string()
+                } else {
+                    item["dName"]
+                        .as_str()
+                        .or_else(|| item["senderName"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| self.display_name_for_uid(&from_uid))
+                };
+
+                let mtype = item
+                    .get("msgType")
+                    .map(msg_type::from_json_value)
+                    .unwrap_or(msg_type::TEXT);
+                let raw_content = item
+                    .get("content")
+                    .or_else(|| item.get("message"))
+                    .or_else(|| item.get("title"));
+                let (mut content, mut attachment, poll, sticker_id) =
+                    zalo_net::socket::parse_structured_content(
+                        mtype,
+                        raw_content,
+                        &target_id,
+                        &msg_id,
+                        &from_uid,
+                        &sender_name,
+                        ts,
+                    );
+                if content.is_empty() {
+                    if let Some(t) = item["title"].as_str().filter(|s| !s.is_empty()) {
+                        content = t.to_string();
+                    }
+                }
+
+                let top_url = item["href"]
+                    .as_str()
+                    .or_else(|| item["url"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let top_thumb = item["thumb"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let top_mime = item["mimeType"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let top_size = json_i64(&item["size"]).unwrap_or(0).max(0) as u64;
+
+                if let Some(ref mut att) = attachment {
+                    if att.url.is_none() {
+                        att.url = top_url;
+                    }
+                    if att.thumb_url.is_none() {
+                        att.thumb_url = top_thumb;
+                    }
+                    if att.size_bytes == 0 && top_size > 0 {
+                        att.size_bytes = top_size;
+                    }
+                    if let Some(mime) = top_mime {
+                        att.mime_type = mime;
+                    }
+                    if att.transfer_progress.is_none() {
+                        att.transfer_progress = Some(1.0);
+                    }
+                } else if let Some(url) = top_url {
+                    attachment = Some(Attachment {
+                        id: format!("zcloud_{msg_id}"),
+                        name: if content.is_empty() {
+                            url.clone()
+                        } else {
+                            content.clone()
+                        },
+                        mime_type: top_mime
+                            .unwrap_or_else(|| "application/octet-stream".to_string()),
+                        size_bytes: top_size,
+                        url: Some(url),
+                        thumb_url: top_thumb,
+                        local_path: None,
+                        width: None,
+                        height: None,
+                        duration_secs: None,
+                        ocr_text: None,
+                        transfer_progress: Some(1.0),
+                    });
+                }
+
+                if content.is_empty()
+                    && attachment.is_none()
+                    && poll.is_none()
+                    && sticker_id.is_none()
+                {
+                    continue;
+                }
+
+                let quote = zalo_net::socket::parse_quote(item);
+                let mentions = zalo_net::socket::parse_mentions(item);
+
+                let msg = Message {
+                    msg_id: msg_id.clone(),
+                    cli_msg_id,
+                    conv_id: target_id.clone(),
+                    from_uid,
+                    sender_name: sender_name.clone(),
+                    msg_type: mtype,
+                    content: content.clone(),
+                    timestamp_ms: ts,
+                    status: msg_type::STATUS_SEEN,
+                    is_outgoing,
+                    is_recalled: false,
+                    is_starred: false,
+                    is_pinned: false,
+                    e2ee_status: 0,
+                    quote,
+                    mentions,
+                    reactions: vec![],
+                    attachment: attachment.clone(),
+                    poll,
+                    sticker_id,
+                    ttl_secs: 0,
+                };
+
+                self.storage.upsert_message(&msg)?;
+                if is_cloud {
+                    if let Some(ref att) = attachment {
+                        let _ = self.storage.upsert_zcloud_item(&ZCloudItem {
+                            id: msg_id.clone(),
+                            title: att.name.clone(),
+                            item_type: att.mime_type.clone(),
+                            local_path: att.local_path.clone(),
+                            url: att.url.clone(),
+                            size_bytes: att.size_bytes,
+                            status: 1,
+                            created_ms: ts,
+                        });
+                    }
+                }
+
+                let preview = Self::message_preview_text(&msg);
+                let list = self.messages_by_conv.entry(target_id.clone()).or_default();
+                if let Some(existing) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
+                    *existing = msg;
+                } else {
+                    list.push(msg);
+                    list.sort_by_key(|m| m.timestamp_ms);
+                }
+
+                if ts >= latest_ts {
+                    latest_ts = ts;
+                    latest_preview = Some(if !preview.is_empty() {
+                        preview
+                    } else if is_cloud {
+                        "[Tệp Cloud]".into()
+                    } else {
+                        "[Tin nhắn]".into()
+                    });
+                    latest_sender = Some(sender_name);
+                }
+                total_count += 1;
             }
+
+            if let Some(preview) = latest_preview {
+                if let Some(c) = self.conversations.iter_mut().find(|c| c.id == target_id) {
+                    c.last_message_preview = preview;
+                    c.last_message_sender = latest_sender.unwrap_or_else(|| "Bạn".into());
+                    c.last_message_time_ms = latest_ts;
+                    let _ = self.storage.upsert_conversation(c);
+                }
+                any_conv_updated = true;
+            }
+        }
+
+        if any_conv_updated {
             self.sort_conversations();
         }
         self.refresh_perf_metrics();
-        Ok(count)
+        Ok(total_count)
+    }
+
+    pub fn ingest_cloud_messages(&mut self, raw: &Value) -> Result<usize> {
+        let cloud_id = self.ensure_cloud_conversation()?;
+        self.ingest_group_cloud_messages(&cloud_id, raw)
     }
 
     /// Poll non-blocking realtime events from WebSocket into engine state & SQLite,
@@ -1543,8 +2347,8 @@ impl ZaloEngine {
                 {
                     for item in arr {
                         let id = json_id_str(item);
-                        if !id.is_empty() {
-                            target_ids.push(id);
+                        if let Some(norm) = normalize_pinned_conv_id(&id) {
+                            target_ids.push(norm);
                         }
                     }
                 }
