@@ -189,6 +189,8 @@ pub struct RatchetSession {
     pub sender_chain: RatchetChain,
     pub receiver_chains: Vec<RatchetChain>,
     pub pending_pre_key: Option<(Option<u32>, u32, [u8; 32])>,
+    #[serde(default)]
+    pub alice_base_key: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +257,7 @@ impl RatchetSession {
                 bundle.signed_pre_key_id,
                 ephemeral.public,
             )),
+            alice_base_key: Some(ephemeral.public),
         })
     }
 
@@ -299,6 +302,7 @@ impl RatchetSession {
             },
             receiver_chains: Vec::new(),
             pending_pre_key: None,
+            alice_base_key: Some(alice_base_key),
         })
     }
 
@@ -377,23 +381,22 @@ impl RatchetSession {
             .ciphertext
             .ok_or_else(|| anyhow!("missing ciphertext"))?;
 
-        // Peer responded -> clear pending_pre_key
-        self.pending_pre_key = None;
+        let mut candidate = self.clone();
+        candidate.pending_pre_key = None;
 
-        // Locate or ratchet to receiver chain for `remote_ratchet_pub`
-        let chain_idx = if let Some(idx) = self
+        let chain_idx = if let Some(idx) = candidate
             .receiver_chains
             .iter()
             .position(|c| c.ratchet_pub == remote_ratchet_pub)
         {
             idx
         } else {
-            self.dh_ratchet_step(&remote_ratchet_pub)?;
-            self.receiver_chains.len() - 1
+            candidate.dh_ratchet_step(&remote_ratchet_pub)?;
+            candidate.receiver_chains.len() - 1
         };
 
         let msg_keys = {
-            let chain = &mut self.receiver_chains[chain_idx];
+            let chain = &mut candidate.receiver_chains[chain_idx];
             if let Some(skipped) = chain.skipped_keys.remove(&counter) {
                 skipped
             } else if counter < chain.index {
@@ -418,17 +421,24 @@ impl RatchetSession {
 
         let expected_mac = compute_signal_mac(
             &msg_keys.mac_key,
-            &self.remote_identity_pub,
-            &self.local_identity_pub,
+            &candidate.remote_identity_pub,
+            &candidate.local_identity_pub,
             body,
         )?;
-        if expected_mac.as_slice() != provided_mac {
+        let mac_diff = expected_mac
+            .iter()
+            .zip(provided_mac.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if mac_diff != 0 {
             bail!("SignalMessage MAC verification failed");
         }
 
-        Aes256CbcDec::new((&msg_keys.cipher_key).into(), (&msg_keys.iv).into())
+        let plaintext = Aes256CbcDec::new((&msg_keys.cipher_key).into(), (&msg_keys.iv).into())
             .decrypt_padded_vec_mut::<Pkcs7>(&ciphertext)
-            .map_err(|e| anyhow!("SignalMessage AES decrypt failed: {e:?}"))
+            .map_err(|e| anyhow!("SignalMessage AES decrypt failed: {e:?}"))?;
+
+        *self = candidate;
+        Ok(plaintext)
     }
 
     fn dh_ratchet_step(&mut self, remote_ratchet_pub: &[u8; 32]) -> Result<()> {
@@ -505,7 +515,7 @@ impl RatchetSession {
             remote_registration_id: Some(self.remote_registration_id),
             local_registration_id: Some(self.local_registration_id),
             needs_refresh: Some(false),
-            alice_base_key: None,
+            alice_base_key: self.alice_base_key.map(|k| k.to_vec()),
         };
         let rec = proto::RecordStructure {
             current_session: Some(sess),
@@ -575,6 +585,10 @@ impl RatchetSession {
         } else {
             None
         };
+        let alice_base_key = s
+            .alice_base_key
+            .map(|v| to_arr32(Some(v), "alice_base_key"))
+            .transpose()?;
         Ok(Self {
             local_registration_id: s.local_registration_id.unwrap_or(0),
             remote_registration_id: s.remote_registration_id.unwrap_or(0),
@@ -585,6 +599,7 @@ impl RatchetSession {
             sender_chain,
             receiver_chains,
             pending_pre_key,
+            alice_base_key,
         })
     }
 }
@@ -840,35 +855,58 @@ impl E2eeEngine {
                 }
                 let pk_msg = proto::PreKeySignalMessage::decode(&envelope.bytes[1..])
                     .context("decode PreKeySignalMessage")?;
+                let remote_ik_bytes = pk_msg
+                    .identity_key
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing identity_key"))?;
+                if remote_ik_bytes.len() != 32 {
+                    bail!("invalid identity_key len");
+                }
                 let mut remote_ik = [0u8; 32];
-                remote_ik.copy_from_slice(
-                    pk_msg
-                        .identity_key
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("missing identity_key"))?,
-                );
+                remote_ik.copy_from_slice(remote_ik_bytes);
+
+                let base_key_bytes = pk_msg
+                    .base_key
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing base_key"))?;
+                if base_key_bytes.len() != 32 {
+                    bail!("invalid base_key len");
+                }
                 let mut base_key = [0u8; 32];
-                base_key.copy_from_slice(
-                    pk_msg
-                        .base_key
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("missing base_key"))?,
-                );
-                let opk = pk_msg
-                    .pre_key_id
-                    .and_then(|id| self.pre_keys.remove(&id));
+                base_key.copy_from_slice(base_key_bytes);
+
+                let inner = pk_msg
+                    .message
+                    .ok_or_else(|| anyhow!("missing inner SignalMessage"))?;
+
+                if let Some(sess) = self.sessions.get_mut(peer_id) {
+                    if sess.remote_identity_pub == remote_ik
+                        && sess.alice_base_key == Some(base_key)
+                    {
+                        return sess.decrypt_signal_message(&inner);
+                    }
+                }
+
+                let opk = match pk_msg.pre_key_id {
+                    Some(id) => Some(
+                        self.pre_keys
+                            .get(&id)
+                            .ok_or_else(|| anyhow!("unknown or already-consumed pre_key_id {id}"))?,
+                    ),
+                    None => None,
+                };
                 let mut sess = RatchetSession::init_bob(
                     &self.identity,
                     &self.signed_pre_key,
-                    opk.as_ref(),
+                    opk,
                     pk_msg.registration_id.unwrap_or(0),
                     remote_ik,
                     base_key,
                 )?;
-                let inner = pk_msg
-                    .message
-                    .ok_or_else(|| anyhow!("missing inner SignalMessage"))?;
                 let pt = sess.decrypt_signal_message(&inner)?;
+                if let Some(id) = pk_msg.pre_key_id {
+                    self.pre_keys.remove(&id);
+                }
                 self.sessions.insert(peer_id.to_string(), sess);
                 Ok(pt)
             }
@@ -984,14 +1022,13 @@ mod tests {
     }
 
     #[test]
-    fn test_forged_signal_message_preserves_session_and_authentic_delivery() {
+    fn test_forged_pre_session_signal_preserves_pending_prekey() {
         let mut alice = E2eeEngine::new("alice");
         let mut bob = E2eeEngine::new("bob");
         alice
             .establish_session("bob", &bob.public_bundle(None))
             .unwrap();
 
-        // Pre-session forged SignalMessage hitting Alice must not clear pending_pre_key or poison root_key.
         let bogus = proto::SignalMessage {
             ratchet_key: Some(vec![0x42; 32]),
             counter: Some(0),
@@ -1010,17 +1047,50 @@ mod tests {
         let m1 = alice.encrypt_for("bob", b"first real msg").unwrap();
         assert_eq!(m1.kind, CiphertextKind::PreKeySignalMessage);
         assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"first real msg");
+    }
 
-        // Established-session forged ratchet packet hitting Alice must not break Bob's real reply.
+    #[test]
+    fn test_forged_ratchet_packet_does_not_poison_established_session() {
+        let mut alice = E2eeEngine::new("alice");
+        let mut bob = E2eeEngine::new("bob");
+        alice
+            .establish_session("bob", &bob.public_bundle(None))
+            .unwrap();
+
+        let m1 = alice.encrypt_for("bob", b"first real msg").unwrap();
+        assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"first real msg");
+
         let bob_reply = bob.encrypt_for("alice", b"real reply").unwrap();
-        let mut forged_reply = bob_reply.clone();
-        forged_reply.bytes[5] ^= 0xFF;
-        let last = forged_reply.bytes.len() - 1;
-        forged_reply.bytes[last] ^= 0xFF;
+        let body_end = bob_reply.bytes.len() - MAC_LEN;
+        let mut forged_proto = proto::SignalMessage::decode(&bob_reply.bytes[1..body_end]).unwrap();
+        forged_proto.ratchet_key.as_mut().unwrap()[0] ^= 0xFF;
+        let mut forged_bytes = vec![SIGNAL_VERSION_BYTE];
+        forged_proto.encode(&mut forged_bytes).unwrap();
+        forged_bytes.extend_from_slice(&bob_reply.bytes[body_end..]);
+        let last = forged_bytes.len() - 1;
+        forged_bytes[last] ^= 0xFF;
+        let forged_reply = EncryptedEnvelope {
+            kind: CiphertextKind::SignalMessage,
+            bytes: forged_bytes,
+        };
+
         assert!(alice.decrypt_from("bob", &forged_reply).is_err());
         assert_eq!(alice.decrypt_from("bob", &bob_reply).unwrap(), b"real reply");
+    }
 
-        // Same-chain forged packet hitting Bob must not consume the counter of Alice's real message.
+    #[test]
+    fn test_forged_same_chain_packet_does_not_consume_message_counter() {
+        let mut alice = E2eeEngine::new("alice");
+        let mut bob = E2eeEngine::new("bob");
+        alice
+            .establish_session("bob", &bob.public_bundle(None))
+            .unwrap();
+
+        let m1 = alice.encrypt_for("bob", b"first real msg").unwrap();
+        assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"first real msg");
+        let bob_reply = bob.encrypt_for("alice", b"real reply").unwrap();
+        assert_eq!(alice.decrypt_from("bob", &bob_reply).unwrap(), b"real reply");
+
         let a1 = alice.encrypt_for("bob", b"a1").unwrap();
         let a2 = alice.encrypt_for("bob", b"a2").unwrap();
         assert_eq!(bob.decrypt_from("alice", &a1).unwrap(), b"a1");
@@ -1045,7 +1115,6 @@ mod tests {
             let m2 = alice.encrypt_for("bob", b"second secret").unwrap();
             assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"initial secret");
 
-            // Replaying m1 must be rejected and must not reset Bob's session.
             assert!(bob.decrypt_from("alice", &m1).is_err());
             assert_eq!(bob.decrypt_from("alice", &m2).unwrap(), b"second secret");
             assert!(bob.decrypt_from("alice", &m2).is_err());
@@ -1088,7 +1157,6 @@ mod tests {
         let m2 = alice.encrypt_for("bob", b"after restart").unwrap();
         assert_eq!(bob.decrypt_from("alice", &m1).unwrap(), b"before restart");
 
-        // Simulate saving and reloading Bob's RatchetSession from SQLite protobuf bytes.
         let blob = bob.sessions["alice"].to_proto_bytes();
         let restored = RatchetSession::from_proto_bytes(&blob).unwrap();
         bob.sessions.insert("alice".into(), restored);
