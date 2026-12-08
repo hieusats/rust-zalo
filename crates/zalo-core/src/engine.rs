@@ -1,7 +1,7 @@
 //! Core reactive Zalo application engine coordinating storage, crypto, E2EE, HTTP API,
 //! realtime WebSocket, Linux native addons, and UI state snapshots.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,16 +11,19 @@ use tokio::sync::mpsc;
 
 use zalo_e2ee::E2eeEngine;
 use zalo_native::os_linux;
+use zalo_native::zaudio::{AudioPlayer, VoiceRecorder};
 use zalo_native::zcall::CallEngine;
 use zalo_native::zlang::I18nCatalog;
 use zalo_net::{spawn_socket_engine_on, SocketConfig, SocketHandle, ZaloApiClient};
-use zalo_protocol::constants::msg_type;
-use zalo_protocol::crypto::{encrypt_socket_payload, decrypt_socket_payload, ParamsEncryptor};
+use zalo_protocol::constants::{limits, msg_type};
+use zalo_protocol::crypto::{decrypt_socket_payload, encrypt_socket_payload, ParamsEncryptor};
 use zalo_protocol::models::*;
-use zalo_storage::{fold_vietnamese, ZaloStorage};
+use zalo_storage::ZaloStorage;
 
 use crate::demo::seed_demo_workspace;
+use crate::e2ee_bridge::{E2eeConvState, PreparedE2eeWire, PreparedOutgoingMessage};
 use crate::emoji::{default_sticker_categories, expand_zalo_shortcodes};
+use crate::features::extract_first_url;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BenchmarkReport {
@@ -36,23 +39,31 @@ pub struct BenchmarkReport {
 
 pub struct ZaloEngine {
     pub data_dir: PathBuf,
+    pub(crate) root_data_dir: PathBuf,
     pub storage: Arc<ZaloStorage>,
     pub api: ZaloApiClient,
     pub e2ee: E2eeEngine,
     pub i18n: I18nCatalog,
     pub call_engine: CallEngine,
+    pub voice_recorder: VoiceRecorder,
+    pub audio_player: AudioPlayer,
     pub settings: AppSettings,
     pub server_config: ServerConfig,
     pub session: Option<LoginSession>,
+    pub session_meta: SessionMeta,
+    pub auth_expired: bool,
     pub qr_session: Option<QrSession>,
     pub socket_handle: Option<SocketHandle>,
     pub ws_rx: Option<mpsc::UnboundedReceiver<RealtimeEvent>>,
 
     // Reactive in-memory view state (fast O(1) UI reads)
     pub conversations: Vec<Conversation>,
+    pub conv_meta: HashMap<String, ConversationMeta>,
     pub active_conv_id: Option<String>,
     pub messages_by_conv: HashMap<String, Vec<Message>>,
     pub friends: Vec<Friend>,
+    pub friend_meta: HashMap<String, FriendMeta>,
+    pub blocked_friends: Vec<Friend>,
     pub friend_requests: Vec<FriendRequest>,
     pub groups: Vec<Group>,
     pub labels: Vec<ConvLabel>,
@@ -60,10 +71,23 @@ pub struct ZaloEngine {
     pub quick_messages: Vec<QuickMessage>,
     pub board_topics: Vec<BoardTopic>,
     pub sticker_categories: Vec<StickerCategory>,
+    pub recent_sticker_ids: Vec<String>,
+    pub recent_emojis: Vec<String>,
     pub search_results: Vec<SearchResult>,
+    pub typing_expiries: HashMap<(String, String), Instant>,
+    pub e2ee_conv_states: HashMap<String, E2eeConvState>,
+    pub last_prepared_e2ee: Option<(String, PreparedE2eeWire)>,
+    pub hidden_convs_unlocked: bool,
     pub perf: PerfMetrics,
     pub status_banner: Option<String>,
     pub started_at: Instant,
+
+    pub last_notification: Option<(String, String)>,
+    pub notification_count: usize,
+    pub chime_count: usize,
+    pub suppress_os_side_effects: bool,
+
+    pub(crate) pending_request_phones: HashMap<String, String>,
 }
 
 impl ZaloEngine {
@@ -86,44 +110,42 @@ impl ZaloEngine {
                 .to_string();
         }
 
-        let api = ZaloApiClient::new(&settings.domain, imei.clone(), hostname)?;
-
-        let mut i18n = I18nCatalog::new();
-        // Auto-enrich from recovered Zalo PC 26.11.12 lang-vi / lang-en bundles if present
-        let candidate_lazy_dirs = [
-            PathBuf::from("/home/hieusats/dev/zalo-re/recovered-src/pc-dist/lazy"),
-            PathBuf::from("../recovered-src/pc-dist/lazy"),
-        ];
-        for dir in &candidate_lazy_dirs {
-            if dir.exists() {
-                let n = i18n.load_recovered_bundle_dir(dir);
-                if n > 0 {
-                    tracing::info!("Loaded {n} authentic i18n strings from {}", dir.display());
-                    break;
-                }
-            }
-        }
-
+        let proxy_opt = if settings.proxy_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.proxy_url.as_str())
+        };
+        let api = ZaloApiClient::new_with_proxy(&settings.domain, imei.clone(), hostname.clone(), proxy_opt)
+            .or_else(|_| ZaloApiClient::new(&settings.domain, imei, hostname))?;
+        let i18n = I18nCatalog::new();
         let db_tables_count = storage.count_tables().unwrap_or(0);
         let e2ee = E2eeEngine::new("local");
 
         let mut engine = Self {
+            root_data_dir: data_dir.clone(),
             data_dir,
             storage,
             api,
             e2ee,
             i18n,
             call_engine: CallEngine::new(),
+            voice_recorder: VoiceRecorder::new(),
+            audio_player: AudioPlayer::new(),
             settings,
             server_config: ServerConfig::default(),
             session: None,
+            session_meta: SessionMeta::default(),
+            auth_expired: false,
             qr_session: None,
             socket_handle: None,
             ws_rx: None,
             conversations: vec![],
+            conv_meta: HashMap::new(),
             active_conv_id: None,
             messages_by_conv: HashMap::new(),
             friends: vec![],
+            friend_meta: HashMap::new(),
+            blocked_friends: vec![],
             friend_requests: vec![],
             groups: vec![],
             labels: vec![],
@@ -131,7 +153,13 @@ impl ZaloEngine {
             quick_messages: vec![],
             board_topics: vec![],
             sticker_categories: default_sticker_categories(),
+            recent_sticker_ids: vec![],
+            recent_emojis: vec![],
             search_results: vec![],
+            typing_expiries: HashMap::new(),
+            e2ee_conv_states: HashMap::new(),
+            last_prepared_e2ee: None,
+            hidden_convs_unlocked: false,
             perf: PerfMetrics {
                 startup_ms: started_at.elapsed().as_secs_f64() * 1000.0,
                 rss_mb: os_linux::get_process_rss_mb(),
@@ -140,10 +168,19 @@ impl ZaloEngine {
             },
             status_banner: None,
             started_at,
+            last_notification: None,
+            notification_count: 0,
+            chime_count: 0,
+            suppress_os_side_effects: false,
+            pending_request_phones: HashMap::new(),
         };
 
-        // Restore persisted session if available
         if let Ok(Some(saved)) = engine.storage.load_session() {
+            if let Some(ref dkey) = saved.dkey {
+                if !dkey.trim().is_empty() {
+                    engine.storage.rekey_cipher(dkey);
+                }
+            }
             if !saved.is_demo {
                 let _ = engine.api.set_session_credentials(
                     saved.uid.clone(),
@@ -153,8 +190,15 @@ impl ZaloEngine {
                     Some(saved.cookies.clone()),
                 );
             }
-            engine.e2ee.local_uid = saved.uid.clone();
+            engine.session_meta.send2me_id = engine
+                .storage
+                .get_meta("session_send2me_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            engine.restore_or_init_e2ee_identity(&saved.uid)?;
             engine.session = Some(saved);
+            engine.ensure_cloud_conversation()?;
             engine.hydrate_from_storage()?;
         }
 
@@ -169,148 +213,85 @@ impl ZaloEngine {
     pub fn hydrate_from_storage(&mut self) -> Result<()> {
         self.conversations = self.storage.list_conversations()?;
         self.friends = self.storage.list_friends()?;
+        self.blocked_friends = self.storage.list_blocked_friends()?;
+        self.friend_requests = self.storage.list_friend_requests()?;
         self.groups = self.storage.list_groups()?;
         self.labels = self.storage.list_labels()?;
         self.todos = self.storage.list_todos()?;
         self.quick_messages = self.storage.list_quick_messages()?;
+        self.board_topics = self.storage.list_board_topics(None)?;
 
-        for (peer_id, blob) in self.storage.load_e2ee_sessions().unwrap_or_default() {
-            if let Ok(sess) = zalo_e2ee::RatchetSession::from_proto_bytes(&blob) {
-                self.e2ee.sessions.insert(peer_id, sess);
+        self.conv_meta.clear();
+        for c in &self.conversations {
+            if let Ok(meta) = self.storage.get_conversation_meta(&c.id) {
+                self.conv_meta.insert(c.id.clone(), meta);
+            }
+        }
+        self.friend_meta.clear();
+        for f in &self.friends {
+            if let Ok(meta) = self.storage.get_friend_meta(&f.user_id) {
+                self.friend_meta.insert(f.user_id.clone(), meta);
             }
         }
 
-        if let Some(first) = self.conversations.first().map(|c| c.id.clone()) {
+        let stored_packs = self.storage.list_sticker_packs().unwrap_or_default();
+        if stored_packs.is_empty() {
+            self.sticker_categories = default_sticker_categories();
+            for pack in &self.sticker_categories {
+                let _ = self.storage.upsert_sticker_pack(pack);
+            }
+        } else {
+            self.sticker_categories = stored_packs;
+        }
+        self.recent_sticker_ids = self.storage.list_recent_sticker_ids(24).unwrap_or_default();
+        self.recent_emojis = self
+            .storage
+            .get_meta("recent_emojis_v1")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        if let Some(uid) = self
+            .session
+            .as_ref()
+            .map(|s| s.uid.clone())
+            .filter(|u| !u.is_empty())
+        {
+            if self.e2ee.local_uid != uid {
+                self.restore_or_init_e2ee_identity(&uid)?;
+            } else {
+                self.restore_e2ee_sessions_and_groups()?;
+            }
+        } else {
+            self.restore_e2ee_sessions_and_groups()?;
+        }
+
+        let keep_active = self
+            .active_conv_id
+            .as_deref()
+            .filter(|id| self.conversations.iter().any(|c| c.id == *id))
+            .map(|s| s.to_string());
+        if let Some(active) = keep_active {
+            let (msgs, query_us) = self.storage.get_messages(&active, 200, None)?;
+            self.perf.db_query_us = query_us;
+            self.messages_by_conv.insert(active, msgs);
+        } else if let Some(first) = self.conversations.first().map(|c| c.id.clone()) {
             self.select_conversation(&first)?;
         }
+
         self.refresh_perf_metrics();
         Ok(())
     }
 
-    /// Hydrate live Zalo friends and groups returned from `/api/social/friend/getfriends` & `/api/group/getlg/v4`.
-    pub fn ingest_live_sync_data(
-        &mut self,
-        friends_json: Option<&serde_json::Value>,
-        groups_json: Option<&serde_json::Value>,
-    ) -> Result<(usize, usize)> {
-        let now = Utc::now().timestamp_millis();
-        let mut f_count = 0usize;
-        let mut g_count = 0usize;
-
-        if let Some(arr) = friends_json
-            .and_then(|v| v.get("data"))
-            .and_then(|d| d.as_array())
-        {
-            for item in arr {
-                let uid = item["userId"]
-                    .as_str()
-                    .or_else(|| item["uid"].as_str())
-                    .unwrap_or_default();
-                if uid.is_empty() {
-                    continue;
-                }
-                let name = item["displayName"]
-                    .as_str()
-                    .or_else(|| item["zaloName"].as_str())
-                    .unwrap_or("Zalo Friend")
-                    .to_string();
-                let f = Friend {
-                    user_id: uid.to_string(),
-                    display_name: name.clone(),
-                    alias: None,
-                    phone: item["phoneNumber"].as_str().unwrap_or_default().to_string(),
-                    avatar_url: item["avatar"].as_str().unwrap_or_default().to_string(),
-                    status_text: item["status"].as_str().unwrap_or_default().to_string(),
-                    is_online: item["isOnline"].as_i64().unwrap_or(0) != 0,
-                    last_online_ms: item["lastActionTime"].as_i64().unwrap_or(now),
-                    is_close_friend: false,
-                    is_blocked: false,
-                };
-                self.storage.upsert_friend(&f)?;
-                let conv = Conversation {
-                    id: uid.to_string(),
-                    title: name,
-                    avatar_url: f.avatar_url.clone(),
-                    is_group: false,
-                    is_cloud: false,
-                    is_online: f.is_online,
-                    pinned: false,
-                    muted: false,
-                    archived: false,
-                    e2ee_enabled: false,
-                    unread_count: 0,
-                    label_id: None,
-                    last_message_preview: String::new(),
-                    last_message_sender: String::new(),
-                    last_message_time_ms: f.last_online_ms,
-                    pinned_msg_id: None,
-                    typing_users: vec![],
-                    draft_text: String::new(),
-                    auto_delete_ttl_secs: 0,
-                };
-                self.storage.upsert_conversation(&conv)?;
-                f_count += 1;
-            }
-        }
-
-        if let Some(map) = groups_json
-            .and_then(|v| v.get("data"))
-            .and_then(|d| d.get("gridVerMap"))
-            .and_then(|m| m.as_object())
-        {
-            for (gid, ver) in map {
-                let full_id = if gid.starts_with('g') {
-                    gid.clone()
-                } else {
-                    format!("g{gid}")
-                };
-                let g = Group {
-                    group_id: full_id.clone(),
-                    name: format!("Nhóm Zalo #{gid}"),
-                    avatar_url: String::new(),
-                    description: String::new(),
-                    creator_id: String::new(),
-                    member_count: 0,
-                    members: vec![],
-                    invite_link: None,
-                    is_e2ee: false,
-                    version: ver.as_i64().unwrap_or(0),
-                };
-                self.storage.upsert_group(&g)?;
-                let conv = Conversation {
-                    id: full_id,
-                    title: g.name,
-                    avatar_url: String::new(),
-                    is_group: true,
-                    is_cloud: false,
-                    is_online: true,
-                    pinned: false,
-                    muted: false,
-                    archived: false,
-                    e2ee_enabled: false,
-                    unread_count: 0,
-                    label_id: None,
-                    last_message_preview: String::new(),
-                    last_message_sender: String::new(),
-                    last_message_time_ms: now,
-                    pinned_msg_id: None,
-                    typing_users: vec![],
-                    draft_text: String::new(),
-                    auto_delete_ttl_secs: 0,
-                };
-                self.storage.upsert_conversation(&conv)?;
-                g_count += 1;
-            }
-        }
-
-        self.hydrate_from_storage()?;
-        Ok((f_count, g_count))
-    }
-
     /// Update authenticated user profile from `/api/social/profile/me` response.
     pub fn apply_profile_me(&mut self, me_json: &serde_json::Value) {
-        let Some(data) = me_json.get("data") else { return };
-        let Some(sess) = &mut self.session else { return };
+        let Some(data) = me_json.get("data") else {
+            return;
+        };
+        let Some(sess) = &mut self.session else {
+            return;
+        };
         if let Some(name) = data["displayName"]
             .as_str()
             .or_else(|| data["zaloName"].as_str())
@@ -337,11 +318,12 @@ impl ZaloEngine {
             }
         }
         let _ = self.storage.save_session(sess);
+        self.register_current_account();
     }
 
-    /// Enter the full offline/interactive Demo Workspace (seeds SQLite + Signal E2EE + Polls + Todos + OCR sample).
+    /// Enter the full offline/interactive Demo Workspace (seeds SQLite + persistent Signal E2EE + Polls + Todos + OCR sample).
     pub fn enter_demo_workspace(&mut self) -> Result<()> {
-        self.e2ee = E2eeEngine::new("me_linux_01");
+        self.restore_or_init_e2ee_identity("me_linux_01")?;
         let seeded = seed_demo_workspace(&self.storage, &mut self.e2ee, &self.data_dir)?;
         let session = LoginSession {
             uid: seeded.profile.uid.clone(),
@@ -355,17 +337,22 @@ impl ZaloEngine {
             is_demo: true,
             profile: seeded.profile,
         };
+        self.storage.save_session(&session)?;
         self.session = Some(session);
-        self.friend_requests = seeded.friend_requests;
-        self.board_topics = seeded.board_topics;
+        self.auth_expired = false;
         self.hydrate_from_storage()?;
+        self.register_current_account();
         // Select Rust Linux Core Team by default so the user sees rich messages, quotes, photo, file, and poll!
         let _ = self.select_conversation("g_rust_linux");
-        self.status_banner = Some("Đang chạy Demo Workspace — Đầy đủ tính năng Zalo Rust Linux".into());
+        self.status_banner = Some(self.bi_status(
+            "Đang chạy Demo Workspace — Đầy đủ tính năng Zalo Rust Linux",
+            "Running Demo Workspace — Full Zalo Rust Linux feature set",
+        ));
         Ok(())
     }
 
-    /// Connect realtime WebSocket engine when authenticated with live Zalo `zpw_ws` endpoints.
+    /// Connect realtime WebSocket engine when authenticated with live Zalo `zpw_ws` endpoints,
+    /// passing `my_uid` and `send2me_id` into `SocketConfig::with_uid`.
     pub fn start_realtime_socket(&mut self, rt: &tokio::runtime::Handle) {
         if let Some(old) = self.socket_handle.take() {
             old.shutdown();
@@ -374,154 +361,52 @@ impl ZaloEngine {
         if sess.is_demo || sess.endpoints.ws_urls.is_empty() {
             return;
         }
-        let (handle, rx) = spawn_socket_engine_on(
-            rt,
-            SocketConfig {
-                ws_urls: sess.endpoints.ws_urls.clone(),
-                cookie_header: self.api.cookie_header_for_ws(),
-                domain: sess.domain.clone(),
-                ping_interval_secs: 25,
-                max_retries: None,
-            },
-        );
+        let mut launch = SocketConfig {
+            ws_urls: sess.endpoints.ws_urls.clone(),
+            cookie_header: self.api.cookie_header_for_ws(),
+            domain: sess.domain.clone(),
+            ping_interval_secs: 25,
+            max_retries: None,
+        }
+        .with_uid(sess.uid.clone());
+
+        if let Some(s2m) = self
+            .session_meta
+            .send2me_id
+            .clone()
+            .or_else(|| self.api.send2me_id())
+        {
+            launch = launch.with_send2me_id(s2m);
+        }
+
+        let (handle, rx) = spawn_socket_engine_on(rt, launch);
         self.socket_handle = Some(handle);
         self.ws_rx = Some(rx);
     }
 
-    /// Poll non-blocking realtime events from WebSocket into state & SQLite.
-    pub fn poll_realtime_events(&mut self) -> usize {
-        let mut processed = 0;
-        let mut events = Vec::new();
-        if let Some(rx) = &mut self.ws_rx {
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
-            }
-        }
-        for ev in events {
-            processed += 1;
-            match ev {
-                RealtimeEvent::Connected { endpoint } => {
-                    self.perf.ws_connected = true;
-                    self.status_banner = Some(format!("WebSocket kết nối: {endpoint}"));
-                }
-                RealtimeEvent::Authenticated { .. } => {
-                    self.perf.ws_connected = true;
-                    self.status_banner = None;
-                }
-                RealtimeEvent::Pong { rtt_ms } => {
-                    self.perf.ws_rtt_ms = rtt_ms;
-                }
-                RealtimeEvent::Disconnected { reason } => {
-                    self.perf.ws_connected = false;
-                    self.status_banner = Some(format!("Mất kết nối realtime ({reason}) — đang thử lại..."));
-                }
-                RealtimeEvent::IncomingMessage(msg) => {
-                    let _ = self.ingest_incoming_message(msg);
-                }
-                RealtimeEvent::MessageStatusUpdate { conv_id, msg_id, status } => {
-                    if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
-                        if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
-                            m.status = status;
-                            let _ = self.storage.upsert_message(m);
-                        }
-                    }
-                }
-                RealtimeEvent::MessageRecalled { conv_id, msg_id } => {
-                    if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
-                        if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
-                            m.is_recalled = true;
-                            let _ = self.storage.upsert_message(m);
-                        }
-                    }
-                }
-                RealtimeEvent::ReactionUpdate { conv_id, reaction } => {
-                    if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
-                        if let Some(m) = list.iter_mut().find(|m| m.msg_id == reaction.msg_id) {
-                            m.reactions.push(reaction);
-                            let _ = self.storage.upsert_message(m);
-                        }
-                    }
-                }
-                RealtimeEvent::TypingIndicator { conv_id, user_id, is_typing } => {
-                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-                        if is_typing && !c.typing_users.contains(&user_id) {
-                            c.typing_users.push(user_id);
-                        } else if !is_typing {
-                            c.typing_users.retain(|u| u != &user_id);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        processed
-    }
-
-    pub fn ingest_incoming_message(&mut self, msg: Message) -> Result<()> {
-        let conv_id = msg.conv_id.clone();
-        self.storage.upsert_message(&msg)?;
-        let is_active = self.active_conv_id.as_deref() == Some(conv_id.as_str());
-
-        if let Some(conv) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            conv.last_message_preview = msg.content.clone();
-            conv.last_message_sender = msg.sender_name.clone();
-            conv.last_message_time_ms = msg.timestamp_ms;
-            if !is_active && !msg.is_outgoing {
-                conv.unread_count += 1;
-            }
-            let _ = self.storage.upsert_conversation(conv);
-        } else {
-            let new_conv = Conversation {
-                id: conv_id.clone(),
-                title: msg.sender_name.clone(),
-                avatar_url: String::new(),
-                is_group: conv_id.starts_with('g'),
-                is_cloud: false,
-                is_online: true,
-                pinned: false,
-                muted: false,
-                archived: false,
-                e2ee_enabled: msg.e2ee_status == msg_type::E2EE,
-                unread_count: if is_active { 0 } else { 1 },
-                label_id: None,
-                last_message_preview: msg.content.clone(),
-                last_message_sender: msg.sender_name.clone(),
-                last_message_time_ms: msg.timestamp_ms,
-                pinned_msg_id: None,
-                typing_users: vec![],
-                draft_text: String::new(),
-                auto_delete_ttl_secs: 0,
-            };
-            let _ = self.storage.upsert_conversation(&new_conv);
-            self.conversations.push(new_conv);
-        }
-
-        if self.settings.notifications_enabled && !msg.is_outgoing && !is_active {
-            let body = if self.settings.notification_preview {
-                msg.content.as_str()
-            } else {
-                "Bạn có tin nhắn mới"
-            };
-            os_linux::send_desktop_notification(&msg.sender_name, body);
-        }
-
-        self.messages_by_conv
-            .entry(conv_id)
-            .or_default()
-            .push(msg);
-        self.sort_conversations();
-        Ok(())
-    }
-
     pub fn select_conversation(&mut self, conv_id: &str) -> Result<()> {
-        self.active_conv_id = Some(conv_id.to_string());
-        let (msgs, query_us) = self.storage.get_messages(conv_id, 200, None)?;
+        let resolved_id = if conv_id == "cloud_of_me"
+            && !self.conversations.iter().any(|c| c.id == "cloud_of_me")
+        {
+            self.cloud_conversation_id()
+        } else {
+            conv_id.to_string()
+        };
+
+        self.active_conv_id = Some(resolved_id.clone());
+        let (msgs, query_us) = self.storage.get_messages(&resolved_id, 200, None)?;
         self.perf.db_query_us = query_us;
-        self.messages_by_conv.insert(conv_id.to_string(), msgs);
-        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+        self.messages_by_conv.insert(resolved_id.clone(), msgs);
+        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == resolved_id) {
             if c.unread_count > 0 {
                 c.unread_count = 0;
                 let _ = self.storage.upsert_conversation(c);
+            }
+        }
+        if let Some(meta) = self.conv_meta.get_mut(&resolved_id) {
+            if meta.unread_marked {
+                meta.unread_marked = false;
+                let _ = self.storage.save_conversation_meta(&resolved_id, meta);
             }
         }
         Ok(())
@@ -540,14 +425,18 @@ impl ZaloEngine {
             .unwrap_or(&[])
     }
 
-    /// Send a text message (expands `/quick` shortcuts + Zalo emoji shortcodes, encrypts via Signal E2EE if enabled,
-    /// saves AES-encrypted in SQLite + FTS5, and dispatches to live Zalo API when authenticated).
-    pub fn send_text_message(
+    /// Prepare and locally persist an outgoing text message:
+    /// - Expands `/shortcut` quick messages and all 1,636 authentic Zalo PC emoji shortcodes
+    /// - Enforces `limits::LIMIT_MESSAGE_CHARS` (`2500`)
+    /// - Encrypts via real Signal E2EE (1:1 Double Ratchet or Group SenderKey) when enabled,
+    ///   returning authentic wire Base64 (`0x01`/`0x03`/`0x04`) and NEVER leaking plaintext!
+    /// - Detects `http://` / `https://` URLs cleanly while preserving full text content
+    pub fn prepare_text_message(
         &mut self,
         conv_id: &str,
         raw_text: &str,
         quote: Option<QuoteRef>,
-    ) -> Result<Message> {
+    ) -> Result<PreparedOutgoingMessage> {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("empty message"));
@@ -562,41 +451,62 @@ impl ZaloEngine {
             .unwrap_or_else(|| trimmed.to_string());
         let content = expand_zalo_shortcodes(&expanded_qm);
 
-        let now = Utc::now().timestamp_millis();
-        let my_uid = self
-            .session
-            .as_ref()
-            .map(|s| s.uid.clone())
-            .unwrap_or_else(|| "me".into());
-        let my_name = self
-            .session
-            .as_ref()
-            .map(|s| s.profile.display_name.clone())
-            .unwrap_or_else(|| "Bạn".into());
+        let char_len = content.chars().count();
+        if char_len > limits::LIMIT_MESSAGE_CHARS {
+            bail!(
+                "Tin nhắn vượt quá giới hạn {} ký tự (hiện tại {} ký tự)",
+                limits::LIMIT_MESSAGE_CHARS,
+                char_len
+            );
+        }
 
-        let conv_e2ee = self
+        let prepared_wire = self.encrypt_outgoing_for_wire(conv_id, &content)?;
+        let e2ee_status = if prepared_wire.is_some() {
+            msg_type::E2EE
+        } else {
+            0
+        };
+
+        let now = Utc::now().timestamp_millis();
+        let my_uid = self.current_uid();
+        let my_name = self.current_display_name();
+
+        let detected_url = extract_first_url(&content);
+        let (mtype, link_att) = if let Some(url) = detected_url {
+            let host = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or(&url)
+                .to_string();
+            (
+                msg_type::LINK_CLIENT,
+                Some(Attachment {
+                    id: format!("link_{now}"),
+                    name: host,
+                    mime_type: "text/uri-list".into(),
+                    size_bytes: 0,
+                    url: Some(url),
+                    thumb_url: None,
+                    local_path: None,
+                    width: None,
+                    height: None,
+                    duration_secs: None,
+                    ocr_text: None,
+                    transfer_progress: Some(1.0),
+                }),
+            )
+        } else {
+            (msg_type::TEXT, None)
+        };
+
+        let ttl_secs = self
             .conversations
             .iter()
             .find(|c| c.id == conv_id)
-            .map(|c| c.e2ee_enabled)
-            .unwrap_or(false);
-
-        let mut e2ee_status = 0;
-        if conv_e2ee {
-            if self.e2ee.sessions.contains_key(conv_id) {
-                let _env = self.e2ee.encrypt_for(conv_id, content.as_bytes())?;
-                if let Some(s) = self.e2ee.sessions.get(conv_id) {
-                    let _ = self.storage.save_e2ee_session(conv_id, &s.to_proto_bytes());
-                }
-                e2ee_status = msg_type::E2EE;
-            } else {
-                // Auto-bootstrap local peer E2EE session if user toggled E2EE on a demo/new chat
-                let peer = E2eeEngine::new(conv_id);
-                let _ = self.e2ee.establish_session(conv_id, &peer.public_bundle(Some(1)));
-                let _ = self.e2ee.encrypt_for(conv_id, content.as_bytes());
-                e2ee_status = msg_type::E2EE;
-            }
-        }
+            .map(|c| c.auto_delete_ttl_secs)
+            .unwrap_or(0);
 
         let msg = Message {
             msg_id: format!("msg_{now}_{}", rand::random::<u16>()),
@@ -604,7 +514,7 @@ impl ZaloEngine {
             conv_id: conv_id.to_string(),
             from_uid: my_uid,
             sender_name: my_name,
-            msg_type: msg_type::TEXT,
+            msg_type: mtype,
             content: content.clone(),
             timestamp_ms: now,
             status: msg_type::STATUS_SENT,
@@ -616,15 +526,10 @@ impl ZaloEngine {
             quote,
             mentions: vec![],
             reactions: vec![],
-            attachment: None,
+            attachment: link_att,
             poll: None,
             sticker_id: None,
-            ttl_secs: self
-                .conversations
-                .iter()
-                .find(|c| c.id == conv_id)
-                .map(|c| c.auto_delete_ttl_secs)
-                .unwrap_or(0),
+            ttl_secs,
         };
 
         self.storage.upsert_message(&msg)?;
@@ -641,23 +546,54 @@ impl ZaloEngine {
         }
         self.sort_conversations();
         self.refresh_perf_metrics();
-        Ok(msg)
+
+        let (e2ee_wire_b64, per_device_wire, is_group_e2ee, target_devices) = match prepared_wire {
+            Some(wire) => {
+                self.last_prepared_e2ee = Some((msg.msg_id.clone(), wire.clone()));
+                (
+                    Some(wire.wire_b64),
+                    wire.per_device_wire,
+                    wire.is_group_e2ee,
+                    wire.target_devices,
+                )
+            }
+            None => (None, vec![], false, vec![]),
+        };
+
+        Ok(PreparedOutgoingMessage {
+            message: msg,
+            e2ee_wire_b64,
+            per_device_wire,
+            is_group_e2ee,
+            target_devices,
+        })
+    }
+
+    /// Send a text message (backward-compatible wrapper over `prepare_text_message`; any prepared
+    /// E2EE wire ciphertext is retained in `last_prepared_e2ee` / `take_prepared_e2ee`).
+    pub fn send_text_message(
+        &mut self,
+        conv_id: &str,
+        raw_text: &str,
+        quote: Option<QuoteRef>,
+    ) -> Result<Message> {
+        Ok(self.prepare_text_message(conv_id, raw_text, quote)?.message)
     }
 
     pub fn send_sticker_message(&mut self, conv_id: &str, sticker: &StickerItem) -> Result<Message> {
         let now = Utc::now().timestamp_millis();
-        let my_uid = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
-        let my_name = self
-            .session
-            .as_ref()
-            .map(|s| s.profile.display_name.clone())
-            .unwrap_or_else(|| "Bạn".into());
+        let ttl_secs = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .map(|c| c.auto_delete_ttl_secs)
+            .unwrap_or(0);
         let msg = Message {
             msg_id: format!("stk_{now}_{}", rand::random::<u16>()),
             cli_msg_id: format!("cli_{now}"),
             conv_id: conv_id.to_string(),
-            from_uid: my_uid,
-            sender_name: my_name,
+            from_uid: self.current_uid(),
+            sender_name: self.current_display_name(),
             msg_type: msg_type::STICKER,
             content: format!("{} {}", sticker.emoji_fallback, sticker.label),
             timestamp_ms: now,
@@ -673,9 +609,14 @@ impl ZaloEngine {
             attachment: None,
             poll: None,
             sticker_id: Some(sticker.id.clone()),
-            ttl_secs: 0,
+            ttl_secs,
         };
         self.storage.upsert_message(&msg)?;
+        let _ = self.storage.record_sticker_usage(&sticker.id);
+        self.recent_sticker_ids.retain(|id| id != &sticker.id);
+        self.recent_sticker_ids.insert(0, sticker.id.clone());
+        self.recent_sticker_ids.truncate(24);
+
         self.messages_by_conv
             .entry(conv_id.to_string())
             .or_default()
@@ -697,36 +638,69 @@ impl ZaloEngine {
         is_doodle: bool,
     ) -> Result<Message> {
         if zalo_native::zfile::is_blocked_extension(file_path) {
-            return Err(anyhow!("Định dạng tệp không được hỗ trợ vì lý do bảo mật"));
+            return Err(anyhow!(
+                "Định dạng tệp không được hỗ trợ vì lý do bảo mật"
+            ));
         }
         let meta = std::fs::metadata(file_path)?;
         let head = std::fs::read(file_path)
             .map(|b| b.into_iter().take(16).collect::<Vec<_>>())
             .unwrap_or_default();
         let mime = zalo_native::zfile::detect_mime(file_path, &head).to_string();
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let is_img = mime.starts_with("image/");
-        let is_vid = mime.starts_with("video/");
+        let is_vid = mime.starts_with("video/")
+            || matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm" | "avi");
         let name = file_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file")
             .to_string();
 
-        let (width, height) = if is_img {
-            zalo_native::zimage::inspect_image_file(file_path)
-                .map(|m| (Some(m.width), Some(m.height)))
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
-
         let now = Utc::now().timestamp_millis();
-        let my_uid = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
-        let my_name = self
-            .session
-            .as_ref()
-            .map(|s| s.profile.display_name.clone())
-            .unwrap_or_else(|| "Bạn".into());
+        let mut width: Option<u32> = None;
+        let mut height: Option<u32> = None;
+        let mut duration_secs: Option<u32> = None;
+        let mut thumb_url: Option<String> = None;
+
+        if is_img {
+            if let Ok(im) = zalo_native::zimage::inspect_image_file(file_path) {
+                width = Some(im.width);
+                height = Some(im.height);
+            }
+        } else if is_vid {
+            if let Ok(vm) = zalo_native::mp4thumb::probe_video(file_path) {
+                if vm.width > 0 {
+                    width = Some(vm.width);
+                }
+                if vm.height > 0 {
+                    height = Some(vm.height);
+                }
+                if vm.duration_secs > 0.0 {
+                    duration_secs = Some(vm.duration_secs.round().max(1.0) as u32);
+                }
+            }
+            let thumbs_dir = self.data_dir.join("thumbs");
+            if std::fs::create_dir_all(&thumbs_dir).is_ok() {
+                let thumb_path = thumbs_dir.join(format!("vthumb_{now}_{}.png", rand::random::<u16>()));
+                if zalo_native::mp4thumb::extract_video_thumbnail_bounded(
+                    file_path,
+                    &thumb_path,
+                    320,
+                    320,
+                    1.0,
+                )
+                .is_ok()
+                {
+                    thumb_url = Some(thumb_path.to_string_lossy().to_string());
+                }
+            }
+        }
+
         let mtype = if is_doodle {
             msg_type::DOODLE
         } else if is_img {
@@ -737,12 +711,19 @@ impl ZaloEngine {
             msg_type::FILE
         };
 
+        let ttl_secs = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .map(|c| c.auto_delete_ttl_secs)
+            .unwrap_or(0);
+
         let msg = Message {
             msg_id: format!("att_{now}_{}", rand::random::<u16>()),
             cli_msg_id: format!("cli_{now}"),
             conv_id: conv_id.to_string(),
-            from_uid: my_uid,
-            sender_name: my_name,
+            from_uid: self.current_uid(),
+            sender_name: self.current_display_name(),
             msg_type: mtype,
             content: if is_doodle {
                 "[Hình vẽ Doodle]".into()
@@ -765,17 +746,17 @@ impl ZaloEngine {
                 mime_type: mime,
                 size_bytes: meta.len(),
                 url: None,
-                thumb_url: None,
+                thumb_url,
                 local_path: Some(file_path.to_string_lossy().to_string()),
                 width,
                 height,
-                duration_secs: None,
+                duration_secs,
                 ocr_text: None,
                 transfer_progress: Some(1.0),
             }),
             poll: None,
             sticker_id: None,
-            ttl_secs: 0,
+            ttl_secs,
         };
         self.storage.upsert_message(&msg)?;
         self.messages_by_conv
@@ -783,8 +764,12 @@ impl ZaloEngine {
             .or_default()
             .push(msg.clone());
         if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            c.last_message_preview = if is_img {
+            c.last_message_preview = if is_doodle {
+                "[Hình vẽ Doodle]".into()
+            } else if is_img {
                 format!("[Hình ảnh] {name}")
+            } else if is_vid {
+                format!("[Video] {name}")
             } else {
                 format!("[Tệp] {name}")
             };
@@ -793,6 +778,7 @@ impl ZaloEngine {
             let _ = self.storage.upsert_conversation(c);
         }
         self.sort_conversations();
+        self.refresh_perf_metrics();
         Ok(msg)
     }
 
@@ -805,12 +791,8 @@ impl ZaloEngine {
         anonymous: bool,
     ) -> Result<Message> {
         let now = Utc::now().timestamp_millis();
-        let my_uid = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
-        let my_name = self
-            .session
-            .as_ref()
-            .map(|s| s.profile.display_name.clone())
-            .unwrap_or_else(|| "Bạn".into());
+        let my_uid = self.current_uid();
+        let my_name = self.current_display_name();
         let poll = Poll {
             id: format!("poll_{now}"),
             conv_id: conv_id.to_string(),
@@ -872,11 +854,7 @@ impl ZaloEngine {
     }
 
     pub fn vote_poll(&mut self, conv_id: &str, msg_id: &str, option_id: &str) {
-        let my_uid = self
-            .session
-            .as_ref()
-            .map(|s| s.uid.clone())
-            .unwrap_or_else(|| "me".into());
+        let my_uid = self.current_uid();
         if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
             if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
                 if let Some(p) = &mut m.poll {
@@ -893,309 +871,16 @@ impl ZaloEngine {
                                 opt.voter_ids.push(my_uid);
                             }
                         }
+                        let _ = self.storage.upsert_poll(p);
                     }
                 }
                 let _ = self.storage.upsert_message(m);
             }
         }
-    }
-
-    pub fn toggle_reaction(&mut self, conv_id: &str, msg_id: &str, icon: &str) {
-        let my_uid = self
-            .session
-            .as_ref()
-            .map(|s| s.uid.clone())
-            .unwrap_or_else(|| "me".into());
-        if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
-            if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
-                if let Some(existing) = m
-                    .reactions
-                    .iter_mut()
-                    .find(|r| r.user_id == my_uid && r.icon == icon)
-                {
-                    existing.count += 1;
-                } else {
-                    m.reactions.push(Reaction {
-                        msg_id: msg_id.to_string(),
-                        user_id: my_uid,
-                        icon: icon.to_string(),
-                        count: 1,
-                    });
-                }
-                let _ = self.storage.upsert_message(m);
-            }
-        }
-    }
-
-    pub fn recall_message(&mut self, conv_id: &str, msg_id: &str) {
-        if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
-            if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
-                m.is_recalled = true;
-                let _ = self.storage.upsert_message(m);
-            }
-        }
-    }
-
-    pub fn toggle_star_message(&mut self, conv_id: &str, msg_id: &str) {
-        if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
-            if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
-                m.is_starred = !m.is_starred;
-                let _ = self.storage.upsert_message(m);
-            }
-        }
-    }
-
-    pub fn toggle_pin_message(&mut self, conv_id: &str, msg_id: &str) {
-        let mut newly_pinned = None;
-        if let Some(list) = self.messages_by_conv.get_mut(conv_id) {
-            for m in list.iter_mut() {
-                if m.msg_id == msg_id {
-                    m.is_pinned = !m.is_pinned;
-                    if m.is_pinned {
-                        newly_pinned = Some(msg_id.to_string());
-                    }
-                    let _ = self.storage.upsert_message(m);
-                } else if m.is_pinned {
-                    m.is_pinned = false;
-                    let _ = self.storage.upsert_message(m);
-                }
-            }
-        }
-        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            c.pinned_msg_id = newly_pinned;
-            let _ = self.storage.upsert_conversation(c);
-        }
-    }
-
-    pub fn toggle_conv_pin(&mut self, conv_id: &str) {
-        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            c.pinned = !c.pinned;
-            let _ = self.storage.upsert_conversation(c);
-        }
-        self.sort_conversations();
-    }
-
-    pub fn toggle_conv_mute(&mut self, conv_id: &str) {
-        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            c.muted = !c.muted;
-            let _ = self.storage.upsert_conversation(c);
-        }
-    }
-
-    pub fn toggle_conv_e2ee(&mut self, conv_id: &str) {
-        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            c.e2ee_enabled = !c.e2ee_enabled;
-            if c.e2ee_enabled && !self.e2ee.sessions.contains_key(conv_id) {
-                let peer = E2eeEngine::new(conv_id);
-                let _ = self
-                    .e2ee
-                    .establish_session(conv_id, &peer.public_bundle(Some(1)));
-                if let Some(s) = self.e2ee.sessions.get(conv_id) {
-                    let _ = self.storage.save_e2ee_session(conv_id, &s.to_proto_bytes());
-                }
-            }
-            let _ = self.storage.upsert_conversation(c);
-        }
-        self.refresh_perf_metrics();
-    }
-
-    pub fn set_conv_label(&mut self, conv_id: &str, label_id: Option<i32>) {
-        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
-            c.label_id = label_id;
-            let _ = self.storage.upsert_conversation(c);
-        }
-    }
-
-    pub fn create_group_local(&mut self, name: &str, member_ids: Vec<String>) -> Result<String> {
-        let now = Utc::now().timestamp_millis();
-        let gid = format!("g_{now}");
-        let my_uid = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
-        let my_name = self
-            .session
-            .as_ref()
-            .map(|s| s.profile.display_name.clone())
-            .unwrap_or_else(|| "Bạn".into());
-
-        let mut members = vec![GroupMember {
-            user_id: my_uid.clone(),
-            display_name: my_name,
-            avatar_url: String::new(),
-            is_admin: true,
-            is_creator: true,
-            is_online: true,
-        }];
-        for uid in member_ids {
-            if let Some(f) = self.friends.iter().find(|f| f.user_id == uid) {
-                members.push(GroupMember {
-                    user_id: f.user_id.clone(),
-                    display_name: f.effective_name().to_string(),
-                    avatar_url: f.avatar_url.clone(),
-                    is_admin: false,
-                    is_creator: false,
-                    is_online: f.is_online,
-                });
-            }
-        }
-        let g = Group {
-            group_id: gid.clone(),
-            name: name.to_string(),
-            avatar_url: String::new(),
-            description: String::new(),
-            creator_id: my_uid,
-            member_count: members.len(),
-            members,
-            invite_link: Some(format!("https://zalo.me/g/{now}")),
-            is_e2ee: false,
-            version: 1,
-        };
-        self.storage.upsert_group(&g)?;
-        self.groups.push(g);
-
-        let conv = Conversation {
-            id: gid.clone(),
-            title: name.to_string(),
-            avatar_url: String::new(),
-            is_group: true,
-            is_cloud: false,
-            is_online: true,
-            pinned: false,
-            muted: false,
-            archived: false,
-            e2ee_enabled: false,
-            unread_count: 0,
-            label_id: None,
-            last_message_preview: "Nhóm mới được tạo".into(),
-            last_message_sender: "Hệ thống".into(),
-            last_message_time_ms: now,
-            pinned_msg_id: None,
-            typing_users: vec![],
-            draft_text: String::new(),
-            auto_delete_ttl_secs: 0,
-        };
-        self.storage.upsert_conversation(&conv)?;
-        self.conversations.insert(0, conv);
-        self.select_conversation(&gid)?;
-        Ok(gid)
-    }
-
-    pub fn create_todo_item(&mut self, title: &str, desc: &str, conv_id: Option<String>) -> Result<()> {
-        let now = Utc::now().timestamp_millis();
-        let my_uid = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
-        let item = TodoItem {
-            id: format!("todo_{now}"),
-            title: title.to_string(),
-            description: desc.to_string(),
-            creator_id: my_uid.clone(),
-            assignee_ids: vec![my_uid],
-            conv_id,
-            due_ms: Some(now + 86_400_000),
-            done: false,
-            priority: 1,
-            created_ms: now,
-        };
-        self.storage.upsert_todo(&item)?;
-        self.todos.insert(0, item);
-        Ok(())
-    }
-
-    pub fn toggle_todo_item(&mut self, id: &str) {
-        if let Some(t) = self.todos.iter_mut().find(|t| t.id == id) {
-            t.done = !t.done;
-            let _ = self.storage.upsert_todo(t);
-        }
-    }
-
-    pub fn delete_todo_item(&mut self, id: &str) {
-        self.todos.retain(|t| t.id != id);
-        let _ = self.storage.delete_todo(id);
-    }
-
-    pub fn add_quick_message(&mut self, shortcut: &str, content: &str) -> Result<()> {
-        let sc = if shortcut.starts_with('/') {
-            shortcut.to_string()
-        } else {
-            format!("/{shortcut}")
-        };
-        let qm = QuickMessage {
-            id: format!("qm_{}", Utc::now().timestamp_millis()),
-            shortcut: sc,
-            content: content.to_string(),
-        };
-        self.storage.upsert_quick_message(&qm)?;
-        self.quick_messages.push(qm);
-        Ok(())
-    }
-
-    pub fn delete_quick_message(&mut self, id: &str) {
-        self.quick_messages.retain(|q| q.id != id);
-        let _ = self.storage.delete_quick_message(id);
-    }
-
-    pub fn global_search(&mut self, query: &str) -> Vec<SearchResult> {
-        let q_trim = query.trim();
-        if q_trim.is_empty() {
-            self.search_results.clear();
-            return vec![];
-        }
-        let folded = fold_vietnamese(q_trim);
-        let mut out = Vec::new();
-
-        // 1. Matching conversations
-        for c in &self.conversations {
-            if fold_vietnamese(&c.title).contains(&folded) {
-                out.push(SearchResult {
-                    kind: if c.is_group {
-                        SearchResultKind::Group
-                    } else {
-                        SearchResultKind::Conversation
-                    },
-                    id: c.id.clone(),
-                    conv_id: c.id.clone(),
-                    title: c.title.clone(),
-                    snippet: c.last_message_preview.clone(),
-                    timestamp_ms: c.last_message_time_ms,
-                });
-            }
-        }
-        // 2. Matching friends
-        for f in &self.friends {
-            if fold_vietnamese(f.effective_name()).contains(&folded) || f.phone.contains(q_trim) {
-                out.push(SearchResult {
-                    kind: SearchResultKind::Friend,
-                    id: f.user_id.clone(),
-                    conv_id: f.user_id.clone(),
-                    title: f.effective_name().to_string(),
-                    snippet: f.phone.clone(),
-                    timestamp_ms: f.last_online_ms,
-                });
-            }
-        }
-        // 3. Vietnamese FTS5 message search
-        if let Ok((msg_hits, search_us)) = self.storage.search_messages(q_trim, None, 40) {
-            self.perf.search_us = search_us;
-            out.extend(msg_hits);
-        }
-
-        self.search_results = out.clone();
-        out
     }
 
     pub fn save_settings(&self) -> Result<()> {
         self.storage.save_settings(&self.settings)
-    }
-
-    pub fn logout(&mut self) -> Result<()> {
-        if let Some(h) = self.socket_handle.take() {
-            h.shutdown();
-        }
-        self.ws_rx = None;
-        self.session = None;
-        self.qr_session = None;
-        self.active_conv_id = None;
-        self.conversations.clear();
-        self.messages_by_conv.clear();
-        self.storage.clear_session()?;
-        Ok(())
     }
 
     pub fn total_unread(&self) -> u32 {
@@ -1220,7 +905,6 @@ impl ZaloEngine {
     /// Run a thorough self-contained high-performance benchmark across SQLite, Vietnamese FTS5,
     /// Zalo wire crypto (ParamsEncryptor + AES-GCM-16B-IV+zlib), and Signal Protocol E2EE.
     pub fn run_benchmark_suite() -> Result<BenchmarkReport> {
-        // 1. 89-table SQLite + 5,000 encrypted message batch insert + Vietnamese FTS5 search
         let db = ZaloStorage::open_in_memory("bench-seed")?;
         let tables = db.count_tables()?;
         let mut msgs = Vec::with_capacity(5000);
@@ -1260,10 +944,11 @@ impl ZaloEngine {
 
         let (hits, fts_us) = db.search_messages("hieu suat zalo viet lai", None, 20)?;
         if hits.is_empty() {
-            return Err(anyhow!("FTS5 benchmark failed to match Vietnamese folded text"));
+            return Err(anyhow!(
+                "FTS5 benchmark failed to match Vietnamese folded text"
+            ));
         }
 
-        // 2. 1,000 ParamsEncryptor AES-256-CBC roundtrips
         let enc = ParamsEncryptor::with_ext(30, "bench-imei", 1700000000000, "deadbeef")?;
         let sample_json = r#"{"imei":"bench-imei","language":"vi","message":"Xin chào Zalo Rust"}"#;
         let t_p = Instant::now();
@@ -1274,7 +959,6 @@ impl ZaloEngine {
         }
         let params_ms = t_p.elapsed().as_secs_f64() * 1000.0;
 
-        // 3. 1,000 WebSocket AES-256-GCM (16B IV + 16B AAD) + Zlib roundtrips
         let key_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x99u8; 32]);
         let t_ws = Instant::now();
         for _ in 0..1000 {
@@ -1284,7 +968,6 @@ impl ZaloEngine {
         }
         let ws_ms = t_ws.elapsed().as_secs_f64() * 1000.0;
 
-        // 4. 500 Signal Protocol Double Ratchet encrypt + decrypt cycles
         let mut alice = E2eeEngine::new("alice");
         let mut bob = E2eeEngine::new("bob");
         alice.establish_session("bob", &bob.public_bundle(Some(1)))?;
@@ -1318,23 +1001,93 @@ impl ZaloEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use serde_json::json;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use zalo_e2ee::{
+        encode_djb_public_key, EncryptedEnvelope, WIRE_TYPE_PREKEY, WIRE_TYPE_SENDER_KEY,
+        WIRE_TYPE_SIGNAL,
+    };
+    use zalo_protocol::constants::signal_cmd;
+    use zalo_protocol::endpoints::ServiceEndpoints;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "zalo_core_parity_{}_{}_{}",
+                label,
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_live_session(uid: &str, name: &str, dkey: Option<&str>) -> LoginSession {
+        LoginSession {
+            uid: uid.into(),
+            imei: format!("imei-{uid}"),
+            zpw_sek: "sek_test_token".into(),
+            zpw_enk: B64.encode([0x42u8; 32]),
+            dkey: dkey.map(str::to_string),
+            domain: "zalo.me".into(),
+            cookies: HashMap::from([("zpw_sek".into(), "sek_test_token".into())]),
+            endpoints: ServiceEndpoints::for_domain("zalo.me"),
+            is_demo: false,
+            profile: UserProfile {
+                uid: uid.into(),
+                display_name: name.into(),
+                zalo_name: name.into(),
+                ..Default::default()
+            },
+        }
+    }
 
     #[test]
     fn test_demo_workspace_e2ee_search_and_benchmark() {
-        let dir = std::env::temp_dir().join(format!("zalo_core_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut eng = ZaloEngine::initialize(dir.clone(), None).unwrap();
+        let dir = TempDirGuard::new("demo_bench");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
         eng.enter_demo_workspace().unwrap();
         assert!(eng.is_logged_in());
-        assert!(eng.conversations.len() >= 6);
+        assert_eq!(eng.conversations.len(), 6);
+        assert_eq!(eng.storage.count_messages().unwrap(), 11);
+        assert_eq!(eng.todos.len(), 3);
+        assert_eq!(eng.quick_messages.len(), 3);
 
         // Send message with quick-message shortcut expansion
         let m = eng.send_text_message("g_rust_linux", "/ok", None).unwrap();
         assert!(m.content.contains("xử lý ngay"));
 
         // Send E2EE message on Minh Anh chat
-        let em = eng.send_text_message("u_minh_anh", "Tin mật E2EE Rust!", None).unwrap();
+        let em = eng
+            .send_text_message("u_minh_anh", "Tin mật E2EE Rust!", None)
+            .unwrap();
         assert_eq!(em.e2ee_status, msg_type::E2EE);
+        let prepared = eng.take_prepared_e2ee(&em.msg_id).unwrap();
+        assert!(!prepared.is_group_e2ee);
+        let raw_wire = B64.decode(&prepared.wire_b64).unwrap();
+        assert!(matches!(raw_wire[0], WIRE_TYPE_SIGNAL | WIRE_TYPE_PREKEY));
 
         // Search Vietnamese without diacritics
         let hits = eng.global_search("tin mat e2ee");
@@ -1347,7 +1100,1118 @@ mod tests {
         let bench = ZaloEngine::run_benchmark_suite().unwrap();
         assert_eq!(bench.sqlite_89_tables_verified, 89);
         assert!(bench.insert_msgs_per_sec > 500.0);
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn test_i18n_embedded_and_authentic_emoji_shortcodes_suggestions_and_recents() {
+        let dir = TempDirGuard::new("emoji_i18n");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+
+        let (vi_n, en_n) = eng.i18n.entry_count();
+        assert!(vi_n >= 6475 && en_n >= 6475);
+        assert_eq!(eng.i18n.t(Language::Vietnamese, "STR_CALL"), "Gọi điện");
+
+        let expanded =
+            crate::emoji::expand_zalo_shortcodes("Chào /-heart!\nHẹn 10:30 nhé :) :copyright: https://zalo.me");
+        assert!(expanded.contains("❤️!"), "expanded={expanded}");
+        assert!(expanded.contains("\n"), "expanded={expanded}");
+        assert!(expanded.contains("🙂"), "expanded={expanded}");
+        assert!(expanded.contains("©"), "expanded={expanded}");
+        assert!(expanded.contains("10:30"), "expanded={expanded}");
+        assert!(expanded.contains("https://zalo.me"), "expanded={expanded}");
+
+        assert!(crate::emoji::suggest_emojis("ngọt").iter().any(|e| e == "😋"));
+        assert!(crate::emoji::suggest_emojis("sweet").iter().any(|e| e == "😋"));
+        assert!(!crate::emoji::quick_reactions().is_empty());
+
+        let cats = crate::emoji::all_picker_emojis();
+        let total_emojis: usize = cats.iter().map(|c| c.emojis.len()).sum();
+        assert!(total_emojis > 150, "expected >150 emojis, got {total_emojis}");
+
+        eng.enter_demo_workspace().unwrap();
+        eng.record_recent_emoji("🦀");
+        eng.record_recent_emoji("🐧");
+        let cats_with_recents = eng.picker_emoji_categories();
+        assert_eq!(cats_with_recents[0].id, "recent");
+        assert_eq!(cats_with_recents[0].emojis[0], "🐧");
+        assert_eq!(cats_with_recents[0].emojis[1], "🦀");
+
+        let stk = eng.sticker_categories[0].stickers[0].clone();
+        eng.send_sticker_message("g_rust_linux", &stk).unwrap();
+        assert_eq!(eng.recent_sticker_ids.first().map(|s| s.as_str()), Some(stk.id.as_str()));
+
+        drop(eng);
+        let restored = ZaloEngine::initialize(dir.path(), None).unwrap();
+        assert_eq!(restored.recent_emojis, vec!["🐧", "🦀"]);
+        assert_eq!(
+            restored.recent_sticker_ids.first().map(|s| s.as_str()),
+            Some(stk.id.as_str())
+        );
+        assert!(restored.sticker_categories.len() >= 2);
+    }
+
+    #[test]
+    fn test_e2ee_identity_and_sessions_survive_full_restart_with_identical_safety_number() {
+        let dir = TempDirGuard::new("e2ee_restart");
+        let (reg_id, id_pub, safety_num, group_dist) = {
+            let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+            eng.suppress_os_side_effects = true;
+            eng.enter_demo_workspace().unwrap();
+
+            let sn = eng.safety_number_for_conv("u_minh_anh").unwrap();
+            assert_eq!(sn.split_whitespace().count(), 12);
+            let dist = eng.create_group_session("g_rust_linux").unwrap();
+            assert!(!dist.is_empty());
+
+            assert!(eng.friend_meta.get("oa_zalopay").is_some_and(|m| m.is_oa));
+            assert_eq!(eng.friend_requests.len(), 1);
+            assert_eq!(eng.board_topics.len(), 2);
+
+            (
+                eng.e2ee.identity.registration_id,
+                eng.e2ee.identity.dh_identity.public,
+                sn,
+                dist,
+            )
+        };
+
+        let mut restored = ZaloEngine::initialize(dir.path(), None).unwrap();
+        assert!(restored.is_logged_in());
+        assert_eq!(restored.e2ee.identity.registration_id, reg_id);
+        assert_eq!(restored.e2ee.identity.dh_identity.public, id_pub);
+        assert_eq!(
+            restored.safety_number_for_conv("u_minh_anh").as_deref(),
+            Some(safety_num.as_str())
+        );
+        assert!(restored.e2ee.group_records.contains_key("g_rust_linux"));
+        assert_eq!(restored.friend_requests.len(), 1);
+        assert_eq!(restored.board_topics.len(), 2);
+        assert!(restored.friend_meta.get("oa_zalopay").is_some_and(|m| m.is_oa));
+
+        let mut peer_rec = zalo_e2ee::GroupSenderKeyRecord::new();
+        peer_rec.add_from_distribution(&group_dist).unwrap();
+        let wire = restored
+            .e2ee
+            .encrypt_group_wire_b64("g_rust_linux", b"after cold restart")
+            .unwrap();
+        let env = EncryptedEnvelope::from_zalo_wire_b64(&wire).unwrap();
+        assert_eq!(peer_rec.decrypt(&env.bytes).unwrap(), b"after cold restart");
+    }
+
+    #[test]
+    fn test_e2ee_live_wire_1_1_and_group_zero_plaintext_leak_and_frames_551_552_541_580_581() {
+        let dir_a = TempDirGuard::new("e2ee_alice");
+        let dir_b = TempDirGuard::new("e2ee_bob");
+        let mut alice = ZaloEngine::initialize(dir_a.path(), None).unwrap();
+        let mut bob = ZaloEngine::initialize(dir_b.path(), None).unwrap();
+        alice.suppress_os_side_effects = true;
+        bob.suppress_os_side_effects = true;
+
+        alice
+            .activate_live_session(
+                make_live_session("u_alice", "Alice", Some("alice_dkey_secret")),
+                Some("s2m_alice".into()),
+            )
+            .unwrap();
+        bob.activate_live_session(
+            make_live_session("u_bob", "Bob", Some("bob_dkey_secret")),
+            Some("s2m_bob".into()),
+        )
+        .unwrap();
+
+        alice
+            .ingest_live_sync_data(
+                Some(&json!({ "data": [{ "userId": "u_bob", "displayName": "Bob" }] })),
+                None,
+            )
+            .unwrap();
+
+        alice.toggle_conv_e2ee("u_bob");
+        assert_eq!(alice.e2ee_state_for("u_bob"), E2eeConvState::PendingHandshake);
+        assert!(!alice.has_e2ee_session_for("u_bob"));
+        let err = alice.prepare_text_message("u_bob", "Must NOT send plaintext!", None);
+        assert!(err.is_err(), "live E2EE without session must reject send");
+
+        let opk_id = *bob.e2ee.pre_keys.keys().next().unwrap();
+        let bob_bundle = bob.e2ee.public_bundle(Some(opk_id));
+        alice.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: signal_cmd::E2EE_GET_BUNDLE as u16,
+            sub_cmd: 1,
+            data: json!({
+                "uid": "u_bob",
+                "deviceId": 0,
+                "registrationId": bob_bundle.registration_id,
+                "identityKey": B64.encode(encode_djb_public_key(&bob_bundle.identity_key)),
+                "signedPreKeyId": bob_bundle.signed_pre_key_id,
+                "signedPreKey": B64.encode(encode_djb_public_key(&bob_bundle.signed_pre_key)),
+                "signedPreKeySignature": B64.encode(&bob_bundle.signed_pre_key_signature),
+                "preKeyId": opk_id,
+                "preKey": B64.encode(encode_djb_public_key(&bob_bundle.pre_key.unwrap())),
+            }),
+        });
+        assert_eq!(alice.e2ee_state_for("u_bob"), E2eeConvState::Established);
+
+        let prep1 = alice
+            .prepare_text_message("u_bob", "Tin mật 1:1 qua Signal 551!", None)
+            .unwrap();
+        let wire1 = prep1.e2ee_wire_b64.clone().unwrap();
+        assert_eq!(B64.decode(&wire1).unwrap()[0], WIRE_TYPE_PREKEY);
+        assert!(!prep1.is_group_e2ee);
+
+        bob.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: signal_cmd::E2EE_RECEIVE_ONEONE as u16,
+            sub_cmd: 1,
+            data: json!({
+                "msgs": [{
+                    "msgId": "srv_e2ee_1",
+                    "uidFrom": "u_alice",
+                    "fromDeviceId": 0,
+                    "dName": "Alice",
+                    "content": wire1,
+                    "ts": Utc::now().timestamp_millis(),
+                }]
+            }),
+        });
+        assert_eq!(
+            bob.storage.load_e2ee_deciphered("srv_e2ee_1").unwrap().as_deref(),
+            Some("Tin mật 1:1 qua Signal 551!")
+        );
+        assert!(!bob.e2ee.pre_keys.contains_key(&opk_id));
+        assert!(
+            !bob.storage
+                .load_e2ee_prekeys("u_bob")
+                .unwrap()
+                .iter()
+                .any(|p| p.prekey_id == opk_id)
+        );
+        assert_eq!(
+            alice.safety_number_for_conv("u_bob"),
+            bob.safety_number_for_conv("u_alice")
+        );
+
+        let before_count = bob.messages_by_conv["u_alice"].len();
+        bob.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: signal_cmd::E2EE_RECEIVE_ONEONE as u16,
+            sub_cmd: 1,
+            data: json!({
+                "msgs": [{
+                    "msgId": "srv_e2ee_1",
+                    "uidFrom": "u_alice",
+                    "fromDeviceId": 0,
+                    "dName": "Alice",
+                    "content": wire1,
+                    "ts": Utc::now().timestamp_millis(),
+                }]
+            }),
+        });
+        assert_eq!(bob.messages_by_conv["u_alice"].len(), before_count);
+
+        let bob_prep = bob
+            .prepare_text_message("u_alice", "Phản hồi Double Ratchet OK!", None)
+            .unwrap();
+        let bob_wire = bob_prep.e2ee_wire_b64.unwrap();
+        assert_eq!(B64.decode(&bob_wire).unwrap()[0], WIRE_TYPE_SIGNAL);
+        let dec_reply = alice
+            .decrypt_incoming_e2ee_1_1("u_bob", 0, &bob_wire)
+            .unwrap();
+        assert_eq!(dec_reply.content, "Phản hồi Double Ratchet OK!");
+
+        alice.settings.e2ee_default_new_chats = true;
+        let gid = alice.create_group_local("Nhóm Mật E2EE", vec!["u_bob".into()]).unwrap();
+        assert!(
+            alice.conversations.iter().find(|c| c.id == gid).unwrap().e2ee_enabled,
+            "settings.e2ee_default_new_chats must enable E2EE on new groups"
+        );
+        let dist = alice.create_group_session(&gid).unwrap();
+        bob.ingest_group_sender_key_distribution(&gid, "u_alice", &dist)
+            .unwrap();
+        let grp_prep = alice
+            .prepare_text_message(&gid, "Tin mật nhóm 0x04!", None)
+            .unwrap();
+        assert!(grp_prep.is_group_e2ee);
+        let grp_wire = grp_prep.e2ee_wire_b64.unwrap();
+        assert_eq!(B64.decode(&grp_wire).unwrap()[0], WIRE_TYPE_SENDER_KEY);
+
+        bob.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: signal_cmd::E2EE_RECEIVE_GROUP as u16,
+            sub_cmd: 1,
+            data: json!({
+                "groupMsgs": [{
+                    "msgId": "srv_ge2ee_1",
+                    "grid": gid,
+                    "uidFrom": "u_alice",
+                    "dName": "Alice",
+                    "content": grp_wire,
+                    "ts": Utc::now().timestamp_millis(),
+                }]
+            }),
+        });
+        assert_eq!(
+            bob.storage.load_e2ee_deciphered("srv_ge2ee_1").unwrap().as_deref(),
+            Some("Tin mật nhóm 0x04!")
+        );
+
+        alice.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: signal_cmd::E2EE_DISABLE as u16,
+            sub_cmd: 1,
+            data: json!({ "uid": "u_bob" }),
+        });
+        assert!(!alice.conversations.iter().find(|c| c.id == "u_bob").unwrap().e2ee_enabled);
+        alice.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: signal_cmd::E2EE_ENABLE as u16,
+            sub_cmd: 1,
+            data: json!({ "uid": "u_bob" }),
+        });
+        assert!(alice.conversations.iter().find(|c| c.id == "u_bob").unwrap().e2ee_enabled);
+    }
+
+    #[test]
+    fn test_live_sync_zero_clobbering_group_details_and_cloud_of_me() {
+        let dir = TempDirGuard::new("live_sync");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+
+        eng.activate_live_session(
+            make_live_session("u_me", "Tôi", Some("live_dkey_123")),
+            Some("s2m_cloud_777".into()),
+        )
+        .unwrap();
+
+        assert!(eng.conversations.iter().any(|c| c.id == "s2m_cloud_777" && c.is_cloud));
+        eng.select_conversation("cloud_of_me").unwrap();
+        assert_eq!(eng.active_conv_id.as_deref(), Some("s2m_cloud_777"));
+
+        let c_ing = eng
+            .ingest_cloud_messages(&json!({
+                "data": {
+                    "msgs": [{
+                        "msgId": "cm_1",
+                        "content": "Ghi chú Cloud cá nhân",
+                        "msgType": "webchat",
+                        "ts": 1_700_000_000_000i64
+                    }]
+                }
+            }))
+            .unwrap();
+        assert_eq!(c_ing, 1);
+        assert!(eng.messages_by_conv["s2m_cloud_777"]
+            .iter()
+            .any(|m| m.content == "Ghi chú Cloud cá nhân"));
+
+        let friends_payload = json!({
+            "data": [{
+                "userId": "u_lan",
+                "displayName": "Lê Ngọc Lan",
+                "phoneNumber": "0911222333",
+                "avatar": "https://cdn.zalo.me/lan.jpg",
+                "isOnline": 1,
+                "lastActionTime": 1_700_000_100_000i64
+            }]
+        });
+        let groups_payload = json!({
+            "data": {
+                "gridVerMap": { "9001": 7 }
+            }
+        });
+        assert_eq!(
+            eng.ingest_live_sync_data(Some(&friends_payload), Some(&groups_payload))
+                .unwrap(),
+            (1, 1)
+        );
+
+        let hydrated = eng
+            .ingest_group_details(&json!({
+                "data": {
+                    "gridInfoMap": {
+                        "9001": {
+                            "name": "Nhóm Kỹ Thuật Rust",
+                            "fullAvt": "https://cdn.zalo.me/g9001.jpg",
+                            "desc": "Thảo luận kỹ thuật",
+                            "creatorId": "u_me",
+                            "adminIds": ["u_me", "u_lan"],
+                            "totalMember": 2,
+                            "memVerList": ["u_me_1", "u_lan_2"],
+                            "link": "https://zalo.me/g/rustvn",
+                            "e2ee": 1,
+                            "version": 8
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(hydrated, 1);
+        let g = eng.groups.iter().find(|g| g.group_id == "g9001").unwrap();
+        assert_eq!(g.name, "Nhóm Kỹ Thuật Rust");
+        assert_eq!(g.members.len(), 2);
+        assert!(g.is_e2ee);
+        assert_eq!(g.invite_link.as_deref(), Some("https://zalo.me/g/rustvn"));
+
+        let lbl = eng.create_label("VIP", [255, 0, 0]).unwrap();
+        eng.toggle_conv_pin("u_lan");
+        eng.toggle_conv_mute("u_lan");
+        eng.toggle_archive_conv("u_lan");
+        eng.toggle_conv_e2ee("u_lan");
+        eng.toggle_conv_label("u_lan", lbl.id).unwrap();
+        eng.set_conversation_draft("u_lan", "Nháp chưa gửi").unwrap();
+        eng.set_conv_auto_delete_ttl("u_lan", 86_400).unwrap();
+        eng.set_friend_alias("u_lan", Some("Chị Lan".into())).unwrap();
+
+        eng.ingest_live_sync_data(Some(&friends_payload), Some(&groups_payload))
+            .unwrap();
+        let lan_c = eng.conversations.iter().find(|c| c.id == "u_lan").unwrap();
+        assert!(lan_c.pinned);
+        assert!(lan_c.muted);
+        assert!(lan_c.archived);
+        assert!(lan_c.e2ee_enabled);
+        assert_eq!(lan_c.label_id, Some(lbl.id));
+        assert_eq!(lan_c.draft_text, "Nháp chưa gửi");
+        assert_eq!(lan_c.auto_delete_ttl_secs, 86_400);
+        assert_eq!(lan_c.title, "Chị Lan");
+
+        let grp_c = eng.conversations.iter().find(|c| c.id == "g9001").unwrap();
+        assert_eq!(grp_c.title, "Nhóm Kỹ Thuật Rust");
+        assert!(grp_c.e2ee_enabled);
+    }
+
+    #[test]
+    fn test_reactions_toggle_aggregation_and_unopened_conv_realtime_events() {
+        let dir = TempDirGuard::new("reactions_rt");
+        {
+            let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+            eng.suppress_os_side_effects = true;
+            eng.enter_demo_workspace().unwrap();
+
+            eng.toggle_reaction("g_rust_linux", "demo_grp_1", "❤️");
+            let m = eng
+                .active_messages()
+                .iter()
+                .find(|m| m.msg_id == "demo_grp_1")
+                .unwrap();
+            let agg = eng.aggregated_reactions(m);
+            assert!(agg.iter().any(|(ico, cnt, mine)| ico == "❤️" && *cnt == 4 && *mine));
+            assert!(agg.iter().any(|(ico, cnt, mine)| ico == "👍" && *cnt == 2 && !*mine));
+
+            eng.toggle_reaction("g_rust_linux", "demo_grp_1", "❤️");
+            let m2 = eng
+                .active_messages()
+                .iter()
+                .find(|m| m.msg_id == "demo_grp_1")
+                .unwrap();
+            let agg2 = eng.aggregated_reactions(m2);
+            assert!(agg2.iter().any(|(ico, cnt, mine)| ico == "❤️" && *cnt == 3 && !*mine));
+
+            assert!(!eng.messages_by_conv.contains_key("u_quoc_bao"));
+            eng.handle_realtime_event(RealtimeEvent::MessageStatusUpdate {
+                conv_id: "u_quoc_bao".into(),
+                msg_id: "demo_bao_1".into(),
+                status: msg_type::STATUS_READ,
+            });
+            eng.handle_realtime_event(RealtimeEvent::ReactionUpdate {
+                conv_id: "u_quoc_bao".into(),
+                reaction: Reaction {
+                    msg_id: "demo_bao_1".into(),
+                    user_id: "u_quoc_bao".into(),
+                    icon: "🔥".into(),
+                    count: 1,
+                },
+            });
+            eng.handle_realtime_event(RealtimeEvent::MessageRecalled {
+                conv_id: "u_quoc_bao".into(),
+                msg_id: "demo_bao_1".into(),
+            });
+            assert_eq!(
+                eng.conversations
+                    .iter()
+                    .find(|c| c.id == "u_quoc_bao")
+                    .unwrap()
+                    .last_message_preview,
+                crate::features::RECALLED_PREVIEW_TEXT
+            );
+        }
+
+        let mut restored = ZaloEngine::initialize(dir.path(), None).unwrap();
+        restored.select_conversation("g_rust_linux").unwrap();
+        let m = restored
+            .active_messages()
+            .iter()
+            .find(|m| m.msg_id == "demo_grp_1")
+            .unwrap();
+        assert!(!m.reactions.iter().any(|r| r.user_id == "me_linux_01" && r.icon == "❤️"));
+
+        restored.select_conversation("u_quoc_bao").unwrap();
+        let bao_m = restored
+            .active_messages()
+            .iter()
+            .find(|m| m.msg_id == "demo_bao_1")
+            .unwrap();
+        assert_eq!(bao_m.status, msg_type::STATUS_READ);
+        assert!(bao_m.is_recalled);
+        assert!(bao_m.reactions.iter().any(|r| r.icon == "🔥"));
+    }
+
+    #[test]
+    fn test_messaging_ops_limits_url_delete_recall_forward_pagination_multipin_starred_ttl_media() {
+        let dir = TempDirGuard::new("msg_ops");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        let too_long = "a".repeat(limits::LIMIT_MESSAGE_CHARS + 1);
+        assert!(eng.send_text_message("g_rust_linux", &too_long, None).is_err());
+
+        let link_msg = eng
+            .send_text_message("g_rust_linux", "Xem tài liệu https://rust-lang.org nhé!", None)
+            .unwrap();
+        assert_eq!(link_msg.msg_type, msg_type::LINK_CLIENT);
+        assert_eq!(
+            link_msg.attachment.as_ref().and_then(|a| a.url.as_deref()),
+            Some("https://rust-lang.org")
+        );
+
+        eng.mark_message_send_failed("g_rust_linux", &link_msg.msg_id);
+        assert_eq!(
+            eng.storage
+                .get_message_by_id(&link_msg.msg_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            msg_type::STATUS_FAIL
+        );
+        assert!(eng
+            .update_sent_message_server_id("g_rust_linux", &link_msg.msg_id, "srv_link_999")
+            .unwrap());
+        assert_eq!(
+            eng.storage
+                .get_message_by_id("srv_link_999")
+                .unwrap()
+                .unwrap()
+                .status,
+            msg_type::STATUS_SENT
+        );
+
+        eng.try_recall_message("g_rust_linux", "srv_link_999").unwrap();
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g_rust_linux")
+                .unwrap()
+                .last_message_preview,
+            crate::features::RECALLED_PREVIEW_TEXT
+        );
+        assert!(eng.try_recall_message("g_rust_linux", "demo_grp_2").is_err());
+
+        let del_msg = eng
+            .send_text_message("g_rust_linux", "Tin sẽ xóa cục bộ", None)
+            .unwrap();
+        eng.delete_message_for_me("g_rust_linux", &del_msg.msg_id)
+            .unwrap();
+        assert!(eng.storage.get_message_by_id(&del_msg.msg_id).unwrap().is_none());
+
+        let pdf_src = eng
+            .active_messages()
+            .iter()
+            .find(|m| m.msg_id == "demo_grp_4")
+            .unwrap()
+            .clone();
+        let fwds = eng
+            .forward_message_to(&pdf_src, &["u_quoc_bao".into(), "cloud_of_me".into()])
+            .unwrap();
+        assert_eq!(fwds.len(), 2);
+        assert_eq!(fwds[0].msg_type, msg_type::FILE);
+        assert_eq!(
+            fwds[0].attachment.as_ref().map(|a| a.name.as_str()),
+            Some("Zalo-26.11.12-Rust-Architecture.pdf")
+        );
+
+        eng.toggle_pin_message("g_rust_linux", "demo_grp_2");
+        let meta = &eng.conv_meta["g_rust_linux"];
+        assert!(meta.pinned_msg_ids.contains(&"demo_grp_1".to_string()));
+        assert!(meta.pinned_msg_ids.contains(&"demo_grp_2".to_string()));
+        assert_eq!(eng.list_pinned_messages("g_rust_linux").len(), 2);
+        eng.unpin_message("g_rust_linux", "demo_grp_2");
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "g_rust_linux")
+                .unwrap()
+                .pinned_msg_id
+                .as_deref(),
+            Some("demo_grp_1")
+        );
+
+        eng.toggle_star_message("g_rust_linux", "demo_grp_3");
+        assert!(eng
+            .list_starred_messages()
+            .iter()
+            .any(|m| m.msg_id == "demo_grp_3"));
+
+        let same_ts = 1_600_000_000_000i64;
+        let mut batch = Vec::new();
+        for i in 0..10 {
+            batch.push(Message {
+                msg_id: format!("pg_{i:02}"),
+                cli_msg_id: format!("c_pg_{i:02}"),
+                conv_id: "u_thao_vy".into(),
+                from_uid: "u_thao_vy".into(),
+                sender_name: "Phạm Thảo Vy".into(),
+                msg_type: msg_type::TEXT,
+                content: format!("Phân trang đồng thời #{i}"),
+                timestamp_ms: same_ts,
+                status: msg_type::STATUS_SEEN,
+                is_outgoing: false,
+                is_recalled: false,
+                is_starred: false,
+                is_pinned: false,
+                e2ee_status: 0,
+                quote: None,
+                mentions: vec![],
+                reactions: vec![],
+                attachment: None,
+                poll: None,
+                sticker_id: None,
+                ttl_secs: 0,
+            });
+        }
+        eng.storage.upsert_messages_batch(&batch).unwrap();
+        let (first_page, _) = eng.storage.get_messages("u_thao_vy", 4, None).unwrap();
+        eng.messages_by_conv.insert("u_thao_vy".into(), first_page);
+        let added1 = eng.load_older_messages("u_thao_vy", 4).unwrap();
+        let added2 = eng.load_older_messages("u_thao_vy", 4).unwrap();
+        assert_eq!(added1, 4);
+        assert_eq!(added2, 2);
+        assert_eq!(eng.messages_by_conv["u_thao_vy"].len(), 10);
+
+        assert_eq!(eng.search_in_conversation("u_thao_vy", "phan trang").len(), 10);
+
+        let card = eng
+            .send_contact_card_message("u_quoc_bao", "u_minh_anh", "Nguyễn Minh Anh", "0912345678")
+            .unwrap();
+        assert_eq!(card.msg_type, msg_type::CONTACT);
+
+        let loc = eng
+            .send_location_message("u_quoc_bao", 10.7769, 106.7009, "Quận 1, TP.HCM")
+            .unwrap();
+        assert_eq!(loc.msg_type, msg_type::LOCATION);
+
+        let wav_path = dir.path().join("sample_voice.wav");
+        zalo_native::zaudio::write_notification_chime_wav(&wav_path).unwrap();
+        let voice = eng.send_voice_message("u_quoc_bao", &wav_path, 5).unwrap();
+        assert_eq!(voice.msg_type, msg_type::VOICE);
+        assert_eq!(voice.attachment.unwrap().duration_secs, Some(5));
+
+        if zalo_native::mp4thumb::has_ffmpeg() {
+            let mp4_path = dir.path().join("clip.mp4");
+            let st = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=0.4:size=320x180:rate=25",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&mp4_path)
+                .status()
+                .unwrap();
+            if st.success() {
+                let vid = eng
+                    .send_attachment_message("u_quoc_bao", &mp4_path, false)
+                    .unwrap();
+                assert_eq!(vid.msg_type, msg_type::VIDEO);
+                let att = vid.attachment.unwrap();
+                assert!(att.duration_secs.unwrap_or(0) >= 1);
+                let thumb = att.thumb_url.expect("video thumbnail should be extracted");
+                assert!(Path::new(&thumb).exists());
+            }
+        }
+
+        eng.set_conv_auto_delete_ttl("u_quoc_bao", 10).unwrap();
+        let ttl_msg = eng
+            .send_text_message("u_quoc_bao", "Tin tự hủy sau 10s", None)
+            .unwrap();
+        assert_eq!(ttl_msg.ttl_secs, 10);
+        let purged = eng.purge_expired_messages_at(ttl_msg.timestamp_ms + 15_000);
+        assert_eq!(purged, 1);
+        assert!(eng.storage.get_message_by_id(&ttl_msg.msg_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_conv_mgmt_labels_polls_board_quick_msgs_contacts_groups_and_todo() {
+        let dir = TempDirGuard::new("features_full");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        eng.set_conversation_draft("u_quoc_bao", "Đang soạn dở").unwrap();
+        eng.toggle_archive_conv("u_quoc_bao");
+        eng.toggle_mark_unread("u_quoc_bao");
+        eng.toggle_other_tab("u_quoc_bao");
+        eng.hide_conv_with_pin("u_quoc_bao", "2468").unwrap();
+        assert!(eng.conv_meta["u_quoc_bao"].hidden);
+        assert!(!eng.unlock_hidden_convs("0000"));
+        assert!(eng.unlock_hidden_convs("2468"));
+        assert!(eng.hidden_convs_unlocked);
+
+        let l_new = eng.create_label("Khẩn cấp", [220, 38, 38]).unwrap();
+        eng.update_label(l_new.id, "Rất khẩn cấp", [200, 20, 20]).unwrap();
+        eng.toggle_conv_label("u_thao_vy", l_new.id).unwrap();
+        assert!(eng.conv_meta["u_thao_vy"].label_ids.contains(&l_new.id));
+        eng.delete_label(l_new.id).unwrap();
+        assert!(!eng.conv_meta["u_thao_vy"].label_ids.contains(&l_new.id));
+
+        eng.add_poll_option("g_rust_linux", "demo_grp_5", "Tối ưu Wayland HiDPI")
+            .unwrap();
+        let poll = eng
+            .active_messages()
+            .iter()
+            .find(|m| m.msg_id == "demo_grp_5")
+            .unwrap()
+            .poll
+            .clone()
+            .unwrap();
+        assert_eq!(poll.options.len(), 4);
+        let voters = eng.poll_voters_display(&poll);
+        assert!(voters[0].1.iter().any(|n| n.contains("Minh Anh")));
+        eng.close_poll("g_rust_linux", "demo_grp_5").unwrap();
+        assert!(eng
+            .add_poll_option("g_rust_linux", "demo_grp_5", "Không thể thêm")
+            .is_err());
+
+        let rem = eng
+            .add_board_topic(
+                "g_rust_linux",
+                "Họp Sprint",
+                "Review Wave 3",
+                true,
+                Some(Utc::now().timestamp_millis() + 3_600_000),
+            )
+            .unwrap();
+        assert!(rem.is_reminder);
+        assert!(eng
+            .storage
+            .list_board_topics(Some("g_rust_linux"))
+            .unwrap()
+            .iter()
+            .any(|t| t.id == rem.id));
+        eng.delete_board_topic(&rem.id).unwrap();
+        assert!(!eng.board_topics.iter().any(|t| t.id == rem.id));
+
+        eng.update_quick_message("qm_1", "/chao_moi", "Chào buổi sáng!")
+            .unwrap();
+        let matched = eng.matching_quick_messages("/ch");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].shortcut, "/chao_moi");
+
+        let req = eng
+            .add_friend_local_or_request("u_new_99", "Vũ Minh Khôi", "0944555666", "Kết bạn nhé", true)
+            .unwrap();
+        assert_eq!(req.user_id, "u_new_99");
+        eng.accept_friend_request("u_new_99").unwrap();
+        assert!(eng.friends.iter().any(|f| f.user_id == "u_new_99"));
+        assert!(eng.conversations.iter().any(|c| c.id == "u_new_99"));
+
+        assert!(eng.toggle_block_friend("u_new_99").unwrap());
+        assert!(eng.blocked_friends.iter().any(|f| f.user_id == "u_new_99"));
+        eng.set_friend_alias("u_new_99", Some("Khôi Dev".into())).unwrap();
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_new_99")
+                .unwrap()
+                .title,
+            "Khôi Dev"
+        );
+        eng.remove_friend("u_new_99").unwrap();
+        assert!(!eng.friends.iter().any(|f| f.user_id == "u_new_99"));
+
+        let gid = eng.create_group_local("Nhóm Test", vec!["u_minh_anh".into()]).unwrap();
+        eng.add_group_member(&gid, "u_quoc_bao").unwrap();
+        assert!(eng.toggle_group_admin(&gid, "u_quoc_bao").unwrap());
+        eng.rename_group(&gid, "Nhóm Đã Đổi Tên").unwrap();
+        assert_eq!(
+            eng.conversations.iter().find(|c| c.id == gid).unwrap().title,
+            "Nhóm Đã Đổi Tên"
+        );
+        let new_link = eng.regenerate_group_invite_link(&gid).unwrap();
+        assert!(new_link.starts_with("https://zalo.me/g/"));
+        eng.remove_group_member(&gid, "u_quoc_bao").unwrap();
+        assert!(!eng
+            .groups
+            .iter()
+            .find(|g| g.group_id == gid)
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.user_id == "u_quoc_bao"));
+        eng.leave_group(&gid).unwrap();
+        assert!(!eng.groups.iter().any(|g| g.group_id == gid));
+        assert!(!eng.conversations.iter().any(|c| c.id == gid));
+
+        let td = eng
+            .create_todo_full(
+                "Tối ưu bộ nhớ",
+                "Giữ RSS < 50MB",
+                vec!["me_linux_01".into(), "u_quoc_bao".into()],
+                Some(1_900_000_000_000),
+                2,
+                Some("g_rust_linux".into()),
+            )
+            .unwrap();
+        eng.update_todo(
+            &td.id,
+            "Tối ưu bộ nhớ v2",
+            "Giữ RSS < 45MB",
+            vec!["u_quoc_bao".into()],
+            Some(1_950_000_000_000),
+            1,
+        )
+        .unwrap();
+        let saved_td = eng.storage.list_todos().unwrap().into_iter().find(|t| t.id == td.id).unwrap();
+        assert_eq!(saved_td.title, "Tối ưu bộ nhớ v2");
+        assert_eq!(saved_td.priority, 1);
+    }
+
+    #[test]
+    fn test_realtime_typing_expiry_muted_notif_presence_call_controls_auth_settings_and_logout() {
+        let dir = TempDirGuard::new("rt_events");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        eng.handle_realtime_event(RealtimeEvent::TypingIndicator {
+            conv_id: "u_quoc_bao".into(),
+            user_id: "u_quoc_bao".into(),
+            is_typing: true,
+        });
+        assert!(eng
+            .conversations
+            .iter()
+            .find(|c| c.id == "u_quoc_bao")
+            .unwrap()
+            .typing_users
+            .contains(&"u_quoc_bao".to_string()));
+        let pruned = eng.prune_expired_typing_at(
+            Instant::now() + Duration::from_secs(limits::TYPING_TTL_SECS + 1),
+        );
+        assert_eq!(pruned, 1);
+        assert!(eng
+            .conversations
+            .iter()
+            .find(|c| c.id == "u_quoc_bao")
+            .unwrap()
+            .typing_users
+            .is_empty());
+
+        eng.handle_realtime_event(RealtimeEvent::IncomingMessage(Message {
+            msg_id: "muted_in_1".into(),
+            cli_msg_id: "c_muted_1".into(),
+            conv_id: "u_thao_vy".into(),
+            from_uid: "u_thao_vy".into(),
+            sender_name: "Phạm Thảo Vy".into(),
+            msg_type: msg_type::TEXT,
+            content: "Tin trong hội thoại tắt thông báo".into(),
+            timestamp_ms: Utc::now().timestamp_millis(),
+            status: msg_type::STATUS_DELIVERED,
+            is_outgoing: false,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: None,
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        }));
+        assert_eq!(eng.notification_count, 0);
+        assert_eq!(eng.chime_count, 0);
+
+        eng.handle_realtime_event(RealtimeEvent::IncomingMessage(Message {
+            msg_id: "unmuted_in_1".into(),
+            cli_msg_id: "c_unmuted_1".into(),
+            conv_id: "u_quoc_bao".into(),
+            from_uid: "u_quoc_bao".into(),
+            sender_name: "Bảo Backend".into(),
+            msg_type: msg_type::TEXT,
+            content: "Ping mới!".into(),
+            timestamp_ms: Utc::now().timestamp_millis(),
+            status: msg_type::STATUS_DELIVERED,
+            is_outgoing: false,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: None,
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        }));
+        assert_eq!(eng.notification_count, 1);
+        assert_eq!(eng.chime_count, 1);
+
+        eng.handle_realtime_event(RealtimeEvent::FriendPresence {
+            user_id: "u_thao_vy".into(),
+            is_online: true,
+            last_seen_ms: 1_750_000_000_000,
+        });
+        assert!(eng
+            .storage
+            .get_friend("u_thao_vy")
+            .unwrap()
+            .unwrap()
+            .is_online);
+
+        eng.handle_realtime_event(RealtimeEvent::CallSignal {
+            call_id: "call_77".into(),
+            from_uid: "u_minh_anh".into(),
+            action: "offer".into(),
+            payload: json!({ "is_video": true }),
+        });
+        assert_eq!(
+            eng.call_engine.active.as_ref().unwrap().state,
+            CallState::IncomingRinging
+        );
+        assert!(eng.status_banner.as_deref().unwrap().contains("Minh Anh"));
+        eng.handle_realtime_event(RealtimeEvent::CallSignal {
+            call_id: "call_77".into(),
+            from_uid: "u_minh_anh".into(),
+            action: "hangup".into(),
+            payload: json!({}),
+        });
+        assert!(eng.call_engine.active.is_none());
+
+        eng.handle_realtime_event(RealtimeEvent::ControlEvent {
+            control_id: "ctrl_1".into(),
+            act_type: "mark_unread".into(),
+            act: "mark".into(),
+            data: json!({ "convId": "u_quoc_bao", "unread": true }),
+        });
+        assert!(eng.conv_meta["u_quoc_bao"].unread_marked);
+        eng.handle_realtime_event(RealtimeEvent::ClearUnreads {
+            conv_id: "u_quoc_bao".into(),
+            is_group: false,
+        });
+        assert_eq!(
+            eng.conversations
+                .iter()
+                .find(|c| c.id == "u_quoc_bao")
+                .unwrap()
+                .unread_count,
+            0
+        );
+        assert!(!eng.conv_meta["u_quoc_bao"].unread_marked);
+
+        eng.perf.ws_connected = true;
+        eng.handle_realtime_event(RealtimeEvent::AuthExpired);
+        assert!(!eng.perf.ws_connected);
+        assert!(eng.auth_expired);
+        assert!(eng.socket_handle.is_none());
+
+        eng.update_domain("zaloapp.com").unwrap();
+        assert_eq!(eng.api.endpoints().base_domain, "zaloapp.com");
+        let cfg_dir = dir.path().join("xdg_cfg");
+        let desktop_p = eng.set_launch_on_startup_in(&cfg_dir, true).unwrap();
+        assert!(desktop_p.exists());
+        eng.set_launch_on_startup_in(&cfg_dir, false).unwrap();
+        assert!(!desktop_p.exists());
+
+        let cache_dir = eng.data_dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("stale_junk.tmp"), b"1234567890").unwrap();
+        let (deleted, freed) = eng.clean_cache_with_zwalker().unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(freed, 10);
+
+        eng.settings.theme = AppTheme::Dark;
+        eng.settings.language = Language::English;
+        eng.save_settings().unwrap();
+        eng.logout().unwrap();
+        assert!(!eng.is_logged_in());
+        assert!(eng.conversations.is_empty());
+        assert!(eng.friends.is_empty());
+        assert!(eng.friend_requests.is_empty());
+        assert!(eng.groups.is_empty());
+        assert!(eng.todos.is_empty());
+        assert!(eng.board_topics.is_empty());
+        assert!(eng.conv_meta.is_empty());
+        assert!(eng.friend_meta.is_empty());
+        assert_eq!(eng.storage.count_messages().unwrap(), 0);
+        let kept_settings = eng.storage.load_settings().unwrap();
+        assert_eq!(kept_settings.theme, AppTheme::Dark);
+        assert_eq!(kept_settings.language, Language::English);
+    }
+
+    #[test]
+    fn test_global_search_ranked_alias_displayname_group_members_files_links_and_nfd() {
+        let dir = TempDirGuard::new("global_search");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+
+        let ma_hoa_hits = eng.global_search("ma hoa");
+        assert_eq!(ma_hoa_hits.len(), 3);
+        assert_eq!(ma_hoa_hits[1].conv_id, "u_minh_anh");
+
+        let by_alias = eng.global_search("Bao Backend");
+        assert!(by_alias
+            .iter()
+            .any(|h| h.kind == SearchResultKind::Friend && h.id == "u_quoc_bao"));
+        let by_orig = eng.global_search("Tran Quoc Bao");
+        assert!(by_orig
+            .iter()
+            .any(|h| h.kind == SearchResultKind::Friend && h.id == "u_quoc_bao"));
+
+        let by_member = eng.global_search("Pham Thao Vy");
+        let friend_pos = by_member
+            .iter()
+            .position(|h| h.kind == SearchResultKind::Friend && h.id == "u_thao_vy")
+            .expect("direct friend match");
+        let group_pos = by_member
+            .iter()
+            .position(|h| h.kind == SearchResultKind::Group && h.id == "g_rust_linux")
+            .expect("member-in-group match");
+        assert!(
+            friend_pos < group_pos,
+            "direct friend match ({friend_pos}) must outrank member-in-group match ({group_pos})"
+        );
+
+        let file_hits = eng.global_search("Rust Architecture pdf");
+        assert!(file_hits.iter().any(|h| h.kind == SearchResultKind::File));
+
+        let link_hits = eng.global_search("chat.zalo.me");
+        assert!(link_hits.iter().any(|h| h.kind == SearchResultKind::Link));
+
+        let nfd_msg = eng
+            .send_text_message(
+                "g_rust_linux",
+                "Đoạn mở đầu dài để kiểm tra cắt đoạn cho từ khóa Vie\u{0323}\u{0302}t Nam tuyệt vời",
+                None,
+            )
+            .unwrap();
+        let nfd_hits = eng.global_search("viet nam");
+        assert!(nfd_hits.iter().any(|h| h.id == nfd_msg.msg_id));
+    }
+
+    #[test]
+    fn test_multi_account_list_and_switch_isolation() {
+        let dir = TempDirGuard::new("multi_acct");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+
+        eng.activate_live_session(make_live_session("u_acct_1", "Tài khoản 1", None), None)
+            .unwrap();
+        eng.settings.theme = AppTheme::Dark;
+        eng.save_settings().unwrap();
+        eng.send_text_message(&eng.cloud_conversation_id(), "Tin riêng của Account 1", None)
+            .unwrap();
+
+        eng.switch_account("u_acct_2").unwrap();
+        assert_eq!(eng.settings.theme, AppTheme::Dark);
+        assert_eq!(eng.storage.count_messages().unwrap(), 0);
+        eng.activate_live_session(make_live_session("u_acct_2", "Tài khoản 2", None), None)
+            .unwrap();
+
+        let accts = eng.list_accounts();
+        assert!(accts.iter().any(|a| a.uid == "u_acct_1"));
+        assert!(accts.iter().any(|a| a.uid == "u_acct_2"));
+
+        eng.switch_account("u_acct_1").unwrap();
+        assert_eq!(eng.session.as_ref().unwrap().uid, "u_acct_1");
+        assert!(eng
+            .storage
+            .search_messages("Account 1", None, 10)
+            .unwrap()
+            .0
+            .len()
+            >= 1);
+    }
+
+    #[test]
+    fn test_live_e2ee_ws_561_group_dist_proxy_setting_and_bilingual_status_banners() {
+        let dir = TempDirGuard::new("ws561_proxy_bi");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.activate_live_session(make_live_session("u_me", "Me", None), None)
+            .unwrap();
+
+        eng.update_proxy("http://127.0.0.1:8080").unwrap();
+        assert_eq!(eng.api.proxy_url(), "http://127.0.0.1:8080");
+        assert_eq!(eng.settings.proxy_url, "http://127.0.0.1:8080");
+        assert!(eng.update_proxy("://bad-proxy").is_err());
+        eng.update_proxy("").unwrap();
+        assert_eq!(eng.api.proxy_url(), "");
+
+        eng.settings.language = Language::English;
+        eng.handle_realtime_event(RealtimeEvent::Connected {
+            endpoint: "wss://ws.zalo.me".into(),
+        });
+        assert_eq!(
+            eng.status_banner.as_deref(),
+            Some("WebSocket connected: wss://ws.zalo.me")
+        );
+        eng.handle_realtime_event(RealtimeEvent::Disconnected {
+            reason: "eof".into(),
+        });
+        assert!(eng
+            .status_banner
+            .as_deref()
+            .unwrap()
+            .contains("Realtime connection lost"));
+        eng.handle_realtime_event(RealtimeEvent::CallSignal {
+            call_id: "c_en".into(),
+            from_uid: "u_peer".into(),
+            action: "incoming".into(),
+            payload: serde_json::json!({"isVideo": false}),
+        });
+        assert!(eng
+            .status_banner
+            .as_deref()
+            .unwrap()
+            .starts_with("Incoming call from"));
+
+        let mut remote_sender = zalo_e2ee::GroupSenderKey::generate();
+        let dist_b64 = B64.encode(remote_sender.distribution_bytes());
+        eng.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: zalo_protocol::constants::signal_cmd::E2EE_INIT_SESSION_GROUP as u16,
+            sub_cmd: 1,
+            data: serde_json::json!({
+                "grid": "999001",
+                "senderUid": "u_remote_grp",
+                "senderKeyDistribution": dist_b64,
+            }),
+        });
+        let ct_bytes = remote_sender
+            .encrypt("Xin chào từ WS 561 + 552!".as_bytes())
+            .unwrap();
+        let ct_b64 = zalo_e2ee::EncryptedEnvelope {
+            kind: zalo_e2ee::CiphertextKind::SenderKeyMessage,
+            bytes: ct_bytes,
+        }
+        .to_zalo_wire_b64();
+        eng.handle_realtime_event(RealtimeEvent::E2eeFrame {
+            cmd: zalo_protocol::constants::signal_cmd::E2EE_RECEIVE_GROUP as u16,
+            sub_cmd: 1,
+            data: serde_json::json!({
+                "grid": "999001",
+                "uidFrom": "u_remote_grp",
+                "msgId": "m_grp_552",
+                "content": ct_b64,
+            }),
+        });
+        let (msgs, _) = eng.storage.get_messages("g999001", 10, None).unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.msg_id == "m_grp_552" && m.content == "Xin chào từ WS 561 + 552!"));
     }
 }

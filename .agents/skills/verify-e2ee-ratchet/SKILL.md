@@ -9,15 +9,16 @@ Formally checks every reachable ordering of X3DH setup, message encryption/decry
 
 ## Coverage record & sync commit
 
-- **Sync commit:** `bfe73c6` (`fix(e2ee): make decrypt atomic and reuse X3DH sessions by base key`)
+- **Sync commit:** working tree (post-`c898794`: Zalo wire interop + `previous_counter` + `previous_sessions` archive/fallback)
 - **Covered file:** `crates/zalo-e2ee/src/ratchet.rs`
 - **Covered functions:**
-  - `RatchetSession::init_alice` (`lines 210–262`)
-  - `RatchetSession::init_bob` (`lines 265–307`)
-  - `RatchetSession::encrypt` (`lines 310–359`)
-  - `RatchetSession::decrypt_signal_message` (`lines 362–442`)
-  - `RatchetSession::dh_ratchet_step` (`lines 444–480`)
-  - `E2eeEngine::new`, `public_bundle`, `establish_session`, `encrypt_for`, `decrypt_from` (`lines 800–921`)
+  - `RatchetSession::init_alice` (`lines 344–403`)
+  - `RatchetSession::init_bob` (`lines 405–452`)
+  - `RatchetSession::encrypt` (`lines 454–505`)
+  - `RatchetSession::decrypt_signal_message` & `decrypt_signal_message_inner` (`lines 508–641`)
+  - `RatchetSession::archive_prior_session` (`lines 644–652`)
+  - `RatchetSession::dh_ratchet_step` (`lines 654–716`)
+  - `E2eeEngine::new`, `public_bundle`, `establish_session`, `encrypt_for`, `decrypt_from` (`lines 1754–1988`)
 
 Before trusting the model on a new change, check whether covered code changed after the sync commit:
 

@@ -1,0 +1,1586 @@
+//! Live session activation, zero-clobbering sync ingestion (friends, groups, `getmg-v2`, cloud),
+//! and complete end-to-end `RealtimeEvent` dispatching on `ZaloEngine`.
+
+use anyhow::Result;
+use chrono::Utc;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use zalo_native::os_linux;
+use zalo_protocol::constants::{limits, msg_type};
+use zalo_protocol::models::*;
+use zalo_storage::{ConvMsgReceipt, ConversationFlagsUpdate, ZCloudItem};
+
+use crate::engine::ZaloEngine;
+
+fn json_id_str(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        s.to_string()
+    } else if let Some(n) = v.as_i64() {
+        n.to_string()
+    } else if let Some(n) = v.as_u64() {
+        n.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_u64().map(|n| n as i64))
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+fn json_bool(v: &Value) -> Option<bool> {
+    v.as_bool()
+        .or_else(|| v.as_i64().map(|n| n != 0))
+        .or_else(|| v.as_str().and_then(|s| match s {
+            "1" | "true" | "TRUE" => Some(true),
+            "0" | "false" | "FALSE" => Some(false),
+            _ => None,
+        }))
+}
+
+fn normalize_group_id(raw: &str) -> String {
+    if raw.is_empty() || raw.starts_with(limits::GROUPID_PREFIX) {
+        raw.to_string()
+    } else {
+        format!("{}{raw}", limits::GROUPID_PREFIX)
+    }
+}
+
+fn is_placeholder_group_name(title: &str) -> bool {
+    title.trim().is_empty() || title.starts_with("Nhóm Zalo #")
+}
+
+impl ZaloEngine {
+    /// Activate an authenticated live Zalo session:
+    /// - Rekeys SQLite field cipher using `session.dkey` if present
+    /// - Installs API credentials & cookies
+    /// - Persists `LoginSession` and `send2me_id`
+    /// - Restores or initializes persistent Signal E2EE identity & keys
+    /// - Ensures Cloud of Me conversation exists
+    /// - Hydrates all state from SQLite
+    pub fn activate_live_session(
+        &mut self,
+        session: LoginSession,
+        send2me_id: Option<String>,
+    ) -> Result<()> {
+        if let Some(ref dkey) = session.dkey {
+            if !dkey.trim().is_empty() {
+                self.storage.rekey_cipher(dkey);
+            }
+        }
+
+        if !session.is_demo {
+            let _ = self.api.set_session_credentials(
+                session.uid.clone(),
+                session.zpw_sek.clone(),
+                session.zpw_enk.clone(),
+                Some(session.endpoints.clone()),
+                Some(session.cookies.clone()),
+            );
+        }
+
+        let resolved_s2m = send2me_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.api.send2me_id())
+            .or_else(|| {
+                self.storage
+                    .get_meta("session_send2me_id")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        self.session_meta.send2me_id = resolved_s2m.clone();
+        if let Some(ref s2m) = resolved_s2m {
+            let _ = self.storage.set_meta("session_send2me_id", s2m);
+        }
+
+        self.storage.save_session(&session)?;
+        self.restore_or_init_e2ee_identity(&session.uid)?;
+        self.auth_expired = false;
+        self.session = Some(session);
+
+        self.ensure_cloud_conversation()?;
+        self.hydrate_from_storage()?;
+        self.register_current_account();
+        Ok(())
+    }
+
+    /// Return the active Cloud of Me conversation ID (`send2me_id` in live mode if available,
+    /// existing `is_cloud` conversation ID, or `"cloud_of_me"`).
+    pub fn cloud_conversation_id(&self) -> String {
+        if let Some(c) = self.conversations.iter().find(|c| c.is_cloud) {
+            return c.id.clone();
+        }
+        if let Some(ref s2m) = self.session_meta.send2me_id {
+            if !s2m.trim().is_empty() {
+                return s2m.clone();
+            }
+        }
+        "cloud_of_me".to_string()
+    }
+
+    /// Ensure a Cloud of Me (`is_cloud = true`) conversation exists in SQLite and in memory
+    /// in BOTH live (using `send2me_id` / `uid`) and demo modes without clobbering existing metadata.
+    pub fn ensure_cloud_conversation(&mut self) -> Result<String> {
+        if let Some(existing) = self.conversations.iter().find(|c| c.is_cloud) {
+            return Ok(existing.id.clone());
+        }
+
+        let target_id = if self.is_demo_mode() {
+            "cloud_of_me".to_string()
+        } else if let Some(ref s2m) = self.session_meta.send2me_id {
+            if !s2m.trim().is_empty() {
+                s2m.clone()
+            } else {
+                "cloud_of_me".to_string()
+            }
+        } else if let Some(s2m) = self.api.send2me_id().filter(|s| !s.trim().is_empty()) {
+            self.session_meta.send2me_id = Some(s2m.clone());
+            s2m
+        } else {
+            "cloud_of_me".to_string()
+        };
+
+        let existing_db = self.storage.list_conversations().unwrap_or_default();
+        if let Some(mut found) = existing_db
+            .into_iter()
+            .find(|c| c.is_cloud || c.id == target_id)
+        {
+            if !found.is_cloud {
+                found.is_cloud = true;
+                self.storage.upsert_conversation(&found)?;
+            }
+            if !self.conversations.iter().any(|c| c.id == found.id) {
+                self.conversations.push(found.clone());
+                self.sort_conversations();
+            }
+            return Ok(found.id);
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let cloud_conv = Conversation {
+            id: target_id.clone(),
+            title: "Cloud của tôi".into(),
+            avatar_url: String::new(),
+            is_group: false,
+            is_cloud: true,
+            is_online: true,
+            pinned: true,
+            muted: false,
+            archived: false,
+            e2ee_enabled: false,
+            unread_count: 0,
+            label_id: None,
+            last_message_preview: "Lưu trữ tin nhắn, tệp và ghi chú cá nhân".into(),
+            last_message_sender: "Bạn".into(),
+            last_message_time_ms: now,
+            pinned_msg_id: None,
+            typing_users: vec![],
+            draft_text: String::new(),
+            auto_delete_ttl_secs: 0,
+        };
+        self.storage.upsert_conversation(&cloud_conv)?;
+        self.conversations.push(cloud_conv);
+        self.sort_conversations();
+        Ok(target_id)
+    }
+
+    /// Hydrate live Zalo friends and groups returned from `/api/social/friend/getfriends` & `/api/group/getlg/v4`.
+    /// Merges cleanly with ZERO clobbering of existing persisted conversation/friend/group metadata
+    /// (`pinned`, `muted`, `archived`, `e2ee_enabled`, `unread_count`, `label_id`, `draft_text`,
+    /// `pinned_msg_id`, `last_message_*`, `auto_delete_ttl_secs`, `ConversationMeta`, `alias`).
+    pub fn ingest_live_sync_data(
+        &mut self,
+        friends_json: Option<&Value>,
+        groups_json: Option<&Value>,
+    ) -> Result<(usize, usize)> {
+        let now = Utc::now().timestamp_millis();
+        let mut f_count = 0usize;
+        let mut g_count = 0usize;
+
+        let mut existing_convs: HashMap<String, Conversation> = self
+            .storage
+            .list_conversations()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        let existing_friends: HashMap<String, Friend> = self
+            .storage
+            .list_friends()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| (f.user_id.clone(), f))
+            .collect();
+        let existing_groups: HashMap<String, Group> = self
+            .storage
+            .list_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| (g.group_id.clone(), g))
+            .collect();
+
+        if let Some(arr) = friends_json
+            .and_then(|v| v.get("data"))
+            .and_then(|d| d.as_array())
+        {
+            for item in arr {
+                let uid = [json_id_str(&item["userId"]), json_id_str(&item["uid"])]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
+                if uid.is_empty() {
+                    continue;
+                }
+                let prev_f = existing_friends.get(&uid);
+                let name = item["displayName"]
+                    .as_str()
+                    .or_else(|| item["zaloName"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| prev_f.map(|p| p.display_name.clone()))
+                    .unwrap_or_else(|| "Zalo Friend".into());
+                let avatar_url = item["avatar"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| prev_f.map(|p| p.avatar_url.clone()))
+                    .unwrap_or_default();
+                let phone = item["phoneNumber"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| prev_f.map(|p| p.phone.clone()))
+                    .unwrap_or_default();
+                let is_online = json_bool(&item["isOnline"])
+                    .unwrap_or_else(|| prev_f.map(|p| p.is_online).unwrap_or(false));
+                let last_online_ms = json_i64(&item["lastActionTime"])
+                    .or_else(|| prev_f.map(|p| p.last_online_ms))
+                    .unwrap_or(now);
+
+                let f = Friend {
+                    user_id: uid.clone(),
+                    display_name: name,
+                    alias: prev_f.and_then(|p| p.alias.clone()),
+                    phone,
+                    avatar_url: avatar_url.clone(),
+                    status_text: item["status"]
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| prev_f.map(|p| p.status_text.clone()))
+                        .unwrap_or_default(),
+                    is_online,
+                    last_online_ms,
+                    is_close_friend: prev_f.map(|p| p.is_close_friend).unwrap_or(false),
+                    is_blocked: prev_f.map(|p| p.is_blocked).unwrap_or(false),
+                };
+                self.storage.upsert_friend(&f)?;
+
+                let merged_conv = if let Some(mut existing) = existing_convs.remove(&uid) {
+                    existing.title = f.effective_name().to_string();
+                    if !f.avatar_url.is_empty() {
+                        existing.avatar_url = f.avatar_url.clone();
+                    }
+                    existing.is_online = f.is_online;
+                    existing
+                } else {
+                    Conversation {
+                        id: uid.clone(),
+                        title: f.effective_name().to_string(),
+                        avatar_url: f.avatar_url.clone(),
+                        is_group: false,
+                        is_cloud: false,
+                        is_online: f.is_online,
+                        pinned: false,
+                        muted: false,
+                        archived: false,
+                        e2ee_enabled: self.settings.e2ee_default_new_chats,
+                        unread_count: 0,
+                        label_id: None,
+                        last_message_preview: String::new(),
+                        last_message_sender: String::new(),
+                        last_message_time_ms: f.last_online_ms,
+                        pinned_msg_id: None,
+                        typing_users: vec![],
+                        draft_text: String::new(),
+                        auto_delete_ttl_secs: 0,
+                    }
+                };
+                self.storage.upsert_conversation(&merged_conv)?;
+                existing_convs.insert(uid, merged_conv);
+                f_count += 1;
+            }
+        }
+
+        if let Some(map) = groups_json
+            .and_then(|v| v.get("data"))
+            .and_then(|d| d.get("gridVerMap"))
+            .and_then(|m| m.as_object())
+        {
+            for (gid, ver) in map {
+                let full_id = normalize_group_id(gid);
+                let version = json_i64(ver).unwrap_or(0);
+                let g = if let Some(mut existing_g) = existing_groups.get(&full_id).cloned() {
+                    existing_g.version = version;
+                    existing_g
+                } else {
+                    Group {
+                        group_id: full_id.clone(),
+                        name: format!("Nhóm Zalo #{gid}"),
+                        avatar_url: String::new(),
+                        description: String::new(),
+                        creator_id: String::new(),
+                        member_count: 0,
+                        members: vec![],
+                        invite_link: None,
+                        is_e2ee: false,
+                        version,
+                    }
+                };
+                self.storage.upsert_group(&g)?;
+
+                let merged_conv = if let Some(mut existing) = existing_convs.remove(&full_id) {
+                    if is_placeholder_group_name(&existing.title) && !is_placeholder_group_name(&g.name) {
+                        existing.title = g.name.clone();
+                    }
+                    if existing.avatar_url.is_empty() && !g.avatar_url.is_empty() {
+                        existing.avatar_url = g.avatar_url.clone();
+                    }
+                    existing.is_group = true;
+                    existing
+                } else {
+                    Conversation {
+                        id: full_id.clone(),
+                        title: g.name.clone(),
+                        avatar_url: g.avatar_url.clone(),
+                        is_group: true,
+                        is_cloud: false,
+                        is_online: true,
+                        pinned: false,
+                        muted: false,
+                        archived: false,
+                        e2ee_enabled: g.is_e2ee || self.settings.e2ee_default_new_chats,
+                        unread_count: 0,
+                        label_id: None,
+                        last_message_preview: String::new(),
+                        last_message_sender: String::new(),
+                        last_message_time_ms: now,
+                        pinned_msg_id: None,
+                        typing_users: vec![],
+                        draft_text: String::new(),
+                        auto_delete_ttl_secs: 0,
+                    }
+                };
+                self.storage.upsert_conversation(&merged_conv)?;
+                existing_convs.insert(full_id, merged_conv);
+                g_count += 1;
+            }
+        }
+
+        if self.session.is_some() {
+            let _ = self.ensure_cloud_conversation();
+        }
+        self.hydrate_from_storage()?;
+        Ok((f_count, g_count))
+    }
+
+    /// Hydrate real live group metadata returned from `/api/group/getmg-v2` (`gridInfoMap`),
+    /// replacing placeholder `"Nhóm Zalo #{gid}"` names with real group names, avatars, descriptions,
+    /// creators, admins, members, invite links, and E2EE flags while preserving all local conv metadata.
+    pub fn ingest_group_details(&mut self, raw: &Value) -> Result<usize> {
+        let Some(map) = raw
+            .get("data")
+            .and_then(|d| d.get("gridInfoMap"))
+            .or_else(|| raw.get("gridInfoMap"))
+            .and_then(|m| m.as_object())
+        else {
+            return Ok(0);
+        };
+
+        let now = Utc::now().timestamp_millis();
+        let mut existing_convs: HashMap<String, Conversation> = self
+            .storage
+            .list_conversations()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        let existing_groups: HashMap<String, Group> = self
+            .storage
+            .list_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| (g.group_id.clone(), g))
+            .collect();
+        let friends_by_id: HashMap<String, Friend> = self
+            .friends
+            .iter()
+            .map(|f| (f.user_id.clone(), f.clone()))
+            .collect();
+
+        let mut updated = 0usize;
+        for (raw_gid, info) in map {
+            if !info.is_object() {
+                continue;
+            }
+            let full_id = normalize_group_id(raw_gid);
+            let prev_g = existing_groups.get(&full_id);
+
+            let name = info["name"]
+                .as_str()
+                .or_else(|| info["gname"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| prev_g.map(|g| g.name.clone()))
+                .unwrap_or_else(|| format!("Nhóm Zalo #{raw_gid}"));
+            let avatar_url = info["fullAvt"]
+                .as_str()
+                .or_else(|| info["avt"].as_str())
+                .or_else(|| info["avatar"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| prev_g.map(|g| g.avatar_url.clone()))
+                .unwrap_or_default();
+            let description = info["desc"]
+                .as_str()
+                .or_else(|| info["gdesc"].as_str())
+                .map(|s| s.to_string())
+                .or_else(|| prev_g.map(|g| g.description.clone()))
+                .unwrap_or_default();
+            let creator_id = {
+                let c = json_id_str(&info["creatorId"]);
+                if !c.is_empty() {
+                    c
+                } else {
+                    prev_g.map(|g| g.creator_id.clone()).unwrap_or_default()
+                }
+            };
+
+            let mut admin_ids: HashSet<String> = HashSet::new();
+            if let Some(arr) = info.get("adminIds").and_then(|v| v.as_array()) {
+                for a in arr {
+                    let s = json_id_str(a);
+                    if !s.is_empty() {
+                        admin_ids.insert(s);
+                    }
+                }
+            }
+            if !creator_id.is_empty() {
+                admin_ids.insert(creator_id.clone());
+            }
+
+            let mut members: Vec<GroupMember> = Vec::new();
+            let mut seen_mems: HashSet<String> = HashSet::new();
+
+            if let Some(arr) = info.get("currentMems").and_then(|v| v.as_array()) {
+                for m in arr {
+                    let uid = [json_id_str(&m["id"]), json_id_str(&m["uid"]), json_id_str(&m["userId"])]
+                        .into_iter()
+                        .find(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    if uid.is_empty() || !seen_mems.insert(uid.clone()) {
+                        continue;
+                    }
+                    let friend = friends_by_id.get(&uid);
+                    let dname = m["dName"]
+                        .as_str()
+                        .or_else(|| m["displayName"].as_str())
+                        .or_else(|| m["zaloName"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| friend.map(|f| f.effective_name().to_string()))
+                        .unwrap_or_else(|| uid.clone());
+                    let ava = m["avatar"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| friend.map(|f| f.avatar_url.clone()))
+                        .unwrap_or_default();
+                    members.push(GroupMember {
+                        is_creator: uid == creator_id,
+                        is_admin: uid == creator_id || admin_ids.contains(&uid),
+                        is_online: friend.map(|f| f.is_online).unwrap_or(false),
+                        user_id: uid,
+                        display_name: dname,
+                        avatar_url: ava,
+                    });
+                }
+            }
+
+            // Fallback / supplement from `memVerList` (`["uid_ver", ...]`) or `memberIds`
+            let extra_id_sources = [
+                info.get("memVerList").and_then(|v| v.as_array()),
+                info.get("memberIds").and_then(|v| v.as_array()),
+            ];
+            for source in extra_id_sources.into_iter().flatten() {
+                for entry in source {
+                    let raw_entry = json_id_str(entry);
+                    let uid = match raw_entry.rsplit_once('_') {
+                        Some((prefix, ver))
+                            if !prefix.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            prefix.to_string()
+                        }
+                        _ => raw_entry,
+                    };
+                    if uid.is_empty() || !seen_mems.insert(uid.clone()) {
+                        continue;
+                    }
+                    let friend = friends_by_id.get(&uid);
+                    let dname = friend
+                        .map(|f| f.effective_name().to_string())
+                        .unwrap_or_else(|| {
+                            if Some(uid.as_str()) == self.session.as_ref().map(|s| s.uid.as_str()) {
+                                self.session
+                                    .as_ref()
+                                    .map(|s| s.profile.display_name.clone())
+                                    .unwrap_or_else(|| uid.clone())
+                            } else {
+                                uid.clone()
+                            }
+                        });
+                    members.push(GroupMember {
+                        is_creator: uid == creator_id,
+                        is_admin: uid == creator_id || admin_ids.contains(&uid),
+                        is_online: friend.map(|f| f.is_online).unwrap_or(false),
+                        user_id: uid,
+                        display_name: dname,
+                        avatar_url: friend.map(|f| f.avatar_url.clone()).unwrap_or_default(),
+                    });
+                }
+            }
+
+            if members.is_empty() {
+                if let Some(pg) = prev_g {
+                    members = pg.members.clone();
+                }
+            }
+
+            let member_count = json_i64(&info["totalMember"])
+                .or_else(|| json_i64(&info["memberCount"]))
+                .map(|n| n.max(0) as usize)
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| members.len());
+
+            let invite_link = info["link"]
+                .as_str()
+                .or_else(|| info["inviteLink"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| prev_g.and_then(|g| g.invite_link.clone()));
+
+            let is_e2ee = json_bool(&info["e2ee"])
+                .or_else(|| json_bool(&info["isE2ee"]))
+                .or_else(|| {
+                    info.get("setting")
+                        .and_then(|s| json_bool(&s["e2ee"]))
+                })
+                .unwrap_or_else(|| prev_g.map(|g| g.is_e2ee).unwrap_or(false));
+
+            let version = json_i64(&info["version"])
+                .unwrap_or_else(|| prev_g.map(|g| g.version).unwrap_or(0));
+
+            let g = Group {
+                group_id: full_id.clone(),
+                name: name.clone(),
+                avatar_url: avatar_url.clone(),
+                description,
+                creator_id,
+                member_count,
+                members,
+                invite_link,
+                is_e2ee,
+                version,
+            };
+            self.storage.upsert_group(&g)?;
+
+            let merged_conv = if let Some(mut existing) = existing_convs.remove(&full_id) {
+                existing.title = g.name.clone();
+                if !g.avatar_url.is_empty() {
+                    existing.avatar_url = g.avatar_url.clone();
+                }
+                existing.is_group = true;
+                if g.is_e2ee {
+                    existing.e2ee_enabled = true;
+                }
+                existing
+            } else {
+                Conversation {
+                    id: full_id.clone(),
+                    title: g.name.clone(),
+                    avatar_url: g.avatar_url.clone(),
+                    is_group: true,
+                    is_cloud: false,
+                    is_online: true,
+                    pinned: false,
+                    muted: false,
+                    archived: false,
+                    e2ee_enabled: g.is_e2ee || self.settings.e2ee_default_new_chats,
+                    unread_count: 0,
+                    label_id: None,
+                    last_message_preview: String::new(),
+                    last_message_sender: String::new(),
+                    last_message_time_ms: now,
+                    pinned_msg_id: None,
+                    typing_users: vec![],
+                    draft_text: String::new(),
+                    auto_delete_ttl_secs: 0,
+                }
+            };
+            self.storage.upsert_conversation(&merged_conv)?;
+            existing_convs.insert(full_id, merged_conv);
+            updated += 1;
+        }
+
+        if updated > 0 {
+            self.groups = self.storage.list_groups()?;
+            self.conversations = self.storage.list_conversations()?;
+            self.sort_conversations();
+            self.refresh_perf_metrics();
+        }
+        Ok(updated)
+    }
+
+    /// Ingest cloud messages returned by `/api/cm/getrecentv2`, `/api/cm/getoldv2`, or WS `CLOUD_PUSH`.
+    pub fn ingest_cloud_messages(&mut self, raw: &Value) -> Result<usize> {
+        let cloud_id = self.ensure_cloud_conversation()?;
+        let my_uid = self.current_uid();
+
+        let data = raw.get("data").unwrap_or(raw);
+        let items: Vec<&Value> = if let Some(arr) = data
+            .get("msgs")
+            .or_else(|| data.get("cloudMsgs"))
+            .or_else(|| data.get("items"))
+            .and_then(|v| v.as_array())
+        {
+            arr.iter().collect()
+        } else if let Some(arr) = data.as_array() {
+            arr.iter().collect()
+        } else if data.is_object()
+            && (data.get("msgId").is_some()
+                || data.get("globalMsgId").is_some()
+                || data.get("content").is_some()
+                || data.get("message").is_some())
+        {
+            vec![data]
+        } else {
+            return Ok(0);
+        };
+
+        let mut count = 0usize;
+        let mut latest_ts = self
+            .conversations
+            .iter()
+            .find(|c| c.id == cloud_id)
+            .map(|c| c.last_message_time_ms)
+            .unwrap_or(0);
+        let mut latest_preview: Option<String> = None;
+
+        for item in items {
+            let msg_id = [
+                json_id_str(&item["msgId"]),
+                json_id_str(&item["globalMsgId"]),
+                json_id_str(&item["id"]),
+            ]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("cloud_{}_{}", Utc::now().timestamp_millis(), count));
+            let cli_msg_id = {
+                let c = json_id_str(&item["cliMsgId"]);
+                if !c.is_empty() {
+                    c
+                } else {
+                    format!("cli_{msg_id}")
+                }
+            };
+            let ts = json_i64(&item["ts"])
+                .or_else(|| json_i64(&item["sendDttm"]))
+                .or_else(|| json_i64(&item["createdMs"]))
+                .unwrap_or_else(|| Utc::now().timestamp_millis());
+            let mtype = item
+                .get("msgType")
+                .map(msg_type::from_json_value)
+                .unwrap_or(msg_type::TEXT);
+            let content = item["content"]
+                .as_str()
+                .or_else(|| item["message"].as_str())
+                .or_else(|| item["title"].as_str())
+                .or_else(|| item["content"]["title"].as_str())
+                .unwrap_or_default()
+                .to_string();
+
+            let file_url = item["href"]
+                .as_str()
+                .or_else(|| item["url"].as_str())
+                .or_else(|| item["content"]["href"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let attachment = file_url.as_ref().map(|url| Attachment {
+                id: format!("zcloud_{msg_id}"),
+                name: if content.is_empty() {
+                    url.clone()
+                } else {
+                    content.clone()
+                },
+                mime_type: item["mimeType"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+                size_bytes: json_i64(&item["size"]).unwrap_or(0).max(0) as u64,
+                url: Some(url.clone()),
+                thumb_url: item["thumb"].as_str().map(|s| s.to_string()),
+                local_path: None,
+                width: None,
+                height: None,
+                duration_secs: None,
+                ocr_text: None,
+                transfer_progress: Some(1.0),
+            });
+
+            if content.is_empty() && attachment.is_none() {
+                continue;
+            }
+
+            let msg = Message {
+                msg_id: msg_id.clone(),
+                cli_msg_id,
+                conv_id: cloud_id.clone(),
+                from_uid: my_uid.clone(),
+                sender_name: "Bạn".into(),
+                msg_type: mtype,
+                content: content.clone(),
+                timestamp_ms: ts,
+                status: msg_type::STATUS_SEEN,
+                is_outgoing: true,
+                is_recalled: false,
+                is_starred: false,
+                is_pinned: false,
+                e2ee_status: 0,
+                quote: None,
+                mentions: vec![],
+                reactions: vec![],
+                attachment: attachment.clone(),
+                poll: None,
+                sticker_id: None,
+                ttl_secs: 0,
+            };
+
+            self.storage.upsert_message(&msg)?;
+            if let Some(ref att) = attachment {
+                let _ = self.storage.upsert_zcloud_item(&ZCloudItem {
+                    id: msg_id.clone(),
+                    title: att.name.clone(),
+                    item_type: att.mime_type.clone(),
+                    local_path: att.local_path.clone(),
+                    url: att.url.clone(),
+                    size_bytes: att.size_bytes,
+                    status: 1,
+                    created_ms: ts,
+                });
+            }
+
+            let list = self.messages_by_conv.entry(cloud_id.clone()).or_default();
+            if let Some(existing) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
+                *existing = msg;
+            } else {
+                list.push(msg);
+                list.sort_by_key(|m| m.timestamp_ms);
+            }
+
+            if ts >= latest_ts {
+                latest_ts = ts;
+                latest_preview = Some(if !content.is_empty() {
+                    content
+                } else {
+                    "[Tệp Cloud]".into()
+                });
+            }
+            count += 1;
+        }
+
+        if let Some(preview) = latest_preview {
+            if let Some(c) = self.conversations.iter_mut().find(|c| c.id == cloud_id) {
+                c.last_message_preview = preview;
+                c.last_message_sender = "Bạn".into();
+                c.last_message_time_ms = latest_ts;
+                let _ = self.storage.upsert_conversation(c);
+            }
+            self.sort_conversations();
+        }
+        self.refresh_perf_metrics();
+        Ok(count)
+    }
+
+    /// Poll non-blocking realtime events from WebSocket into engine state & SQLite,
+    /// and prune any expired typing indicators.
+    pub fn poll_realtime_events(&mut self) -> usize {
+        let mut events = Vec::new();
+        if let Some(rx) = &mut self.ws_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        let processed = events.len();
+        for ev in events {
+            self.handle_realtime_event(ev);
+        }
+        self.prune_expired_typing();
+        processed
+    }
+
+    /// Process a single `RealtimeEvent` end-to-end into RAM & SQLite.
+    pub fn handle_realtime_event(&mut self, ev: RealtimeEvent) {
+        match ev {
+            RealtimeEvent::Connected { endpoint } => {
+                self.perf.ws_connected = true;
+                self.status_banner = Some(self.bi_status(
+                    &format!("WebSocket kết nối: {endpoint}"),
+                    &format!("WebSocket connected: {endpoint}"),
+                ));
+            }
+            RealtimeEvent::Authenticated { uid, .. } => {
+                self.perf.ws_connected = true;
+                self.auth_expired = false;
+                self.status_banner = None;
+                if !uid.is_empty() {
+                    if let Some(sess) = &mut self.session {
+                        if sess.uid.is_empty() {
+                            sess.uid = uid.clone();
+                            sess.profile.uid = uid;
+                            let _ = self.storage.save_session(sess);
+                        }
+                    }
+                }
+                if !self.is_demo_mode() {
+                    let _ = self.submit_local_e2ee_bundle();
+                }
+            }
+            RealtimeEvent::AuthenticatedQueues { .. } => {
+                self.perf.ws_connected = true;
+            }
+            RealtimeEvent::Pong { rtt_ms } => {
+                self.perf.ws_rtt_ms = rtt_ms;
+            }
+            RealtimeEvent::Disconnected { reason } => {
+                self.perf.ws_connected = false;
+                self.status_banner = Some(self.bi_status(
+                    &format!("Mất kết nối realtime ({reason}) — đang thử lại..."),
+                    &format!("Realtime connection lost ({reason}) — reconnecting..."),
+                ));
+            }
+            RealtimeEvent::AuthExpired => {
+                if let Some(h) = self.socket_handle.take() {
+                    h.shutdown();
+                }
+                self.ws_rx = None;
+                self.perf.ws_connected = false;
+                self.auth_expired = true;
+                self.status_banner = Some(self.bi_status(
+                    "Phiên đăng nhập đã hết hạn hoặc bị đăng xuất từ thiết bị khác. Vui lòng đăng nhập lại.",
+                    "Session expired or signed out from another device. Please sign in again.",
+                ));
+            }
+            RealtimeEvent::IncomingMessage(msg) => {
+                let _ = self.ingest_incoming_message(msg);
+            }
+            RealtimeEvent::MessageStatusUpdate {
+                conv_id,
+                msg_id,
+                status,
+            } => {
+                let _ = self.storage.update_message_status(&msg_id, status);
+                if status >= msg_type::STATUS_DELIVERED && !conv_id.is_empty() {
+                    let receipt = ConvMsgReceipt {
+                        conv_id: conv_id.clone(),
+                        last_delivered_id: Some(msg_id.clone()),
+                        last_seen_id: if status >= msg_type::STATUS_SEEN {
+                            Some(msg_id.clone())
+                        } else {
+                            None
+                        },
+                        data: None,
+                    };
+                    let _ = self.storage.save_msg_receipt(&receipt);
+                }
+                if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
+                    if let Some(m) = list
+                        .iter_mut()
+                        .find(|m| m.msg_id == msg_id || m.cli_msg_id == msg_id)
+                    {
+                        m.status = status;
+                    }
+                }
+            }
+            RealtimeEvent::MessageRecalled { conv_id, msg_id } => {
+                let _ = self.storage.mark_message_recalled(&msg_id);
+                if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
+                    if let Some(m) = list
+                        .iter_mut()
+                        .find(|m| m.msg_id == msg_id || m.cli_msg_id == msg_id)
+                    {
+                        m.is_recalled = true;
+                    }
+                }
+                self.refresh_conversation_preview_after_change(&conv_id, Some(&msg_id), true);
+            }
+            RealtimeEvent::ReactionUpdate { conv_id, reaction } => {
+                let _ = self.storage.upsert_reaction(&reaction);
+                if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
+                    if let Some(m) = list.iter_mut().find(|m| m.msg_id == reaction.msg_id) {
+                        if let Some(existing) = m
+                            .reactions
+                            .iter_mut()
+                            .find(|r| r.user_id == reaction.user_id && r.icon == reaction.icon)
+                        {
+                            existing.count = reaction.count.max(1);
+                        } else {
+                            m.reactions.push(reaction);
+                        }
+                    }
+                }
+            }
+            RealtimeEvent::ReactionRemoved {
+                conv_id,
+                msg_id,
+                user_id,
+                icon,
+            } => {
+                if !icon.is_empty() {
+                    let _ = self.storage.remove_reaction(&msg_id, &user_id, &icon);
+                } else if let Ok(Some(mut db_msg)) = self.storage.get_message_by_id(&msg_id) {
+                    db_msg.reactions.retain(|r| r.user_id != user_id);
+                    let _ = self.storage.upsert_message(&db_msg);
+                }
+                if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
+                    if let Some(m) = list.iter_mut().find(|m| m.msg_id == msg_id) {
+                        if icon.is_empty() {
+                            m.reactions.retain(|r| r.user_id != user_id);
+                        } else {
+                            m.reactions
+                                .retain(|r| !(r.user_id == user_id && r.icon == icon));
+                        }
+                    }
+                }
+            }
+            RealtimeEvent::TypingIndicator {
+                conv_id,
+                user_id,
+                is_typing,
+            } => {
+                let key = (conv_id.clone(), user_id.clone());
+                if is_typing {
+                    let expiry = Instant::now() + Duration::from_secs(limits::TYPING_TTL_SECS);
+                    self.typing_expiries.insert(key, expiry);
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+                        if !c.typing_users.contains(&user_id) {
+                            c.typing_users.push(user_id);
+                        }
+                    }
+                } else {
+                    self.typing_expiries.remove(&key);
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+                        c.typing_users.retain(|u| u != &user_id);
+                    }
+                }
+            }
+            RealtimeEvent::FriendPresence {
+                user_id,
+                is_online,
+                last_seen_ms,
+            } => {
+                let _ = self
+                    .storage
+                    .set_friend_online(&user_id, is_online, last_seen_ms);
+                if let Some(f) = self.friends.iter_mut().find(|f| f.user_id == user_id) {
+                    f.is_online = is_online;
+                    if last_seen_ms > 0 {
+                        f.last_online_ms = last_seen_ms;
+                    }
+                }
+                if let Some(c) = self
+                    .conversations
+                    .iter_mut()
+                    .find(|c| c.id == user_id && !c.is_group && !c.is_cloud)
+                {
+                    c.is_online = is_online;
+                }
+            }
+            RealtimeEvent::CallSignal {
+                call_id,
+                from_uid,
+                action,
+                payload,
+            } => {
+                let act_lower = action.trim().to_ascii_lowercase();
+                let peer_name = payload["peer_name"]
+                    .as_str()
+                    .or_else(|| payload["callerName"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.display_name_for_uid(&from_uid));
+
+                if matches!(act_lower.as_str(), "offer" | "incoming" | "invite" | "ring")
+                    && self.call_engine.active.is_none()
+                {
+                    let is_video = json_bool(&payload["is_video"])
+                        .or_else(|| json_bool(&payload["isVideo"]))
+                        .unwrap_or(false);
+                    let is_group = json_bool(&payload["is_group"])
+                        .or_else(|| json_bool(&payload["isGroup"]))
+                        .unwrap_or(false);
+                    let kind = match (is_group, is_video) {
+                        (false, false) => CallKind::Audio,
+                        (false, true) => CallKind::Video,
+                        (true, false) => CallKind::GroupAudio,
+                        (true, true) => CallKind::GroupVideo,
+                    };
+                    let effective_call_id = if call_id.is_empty() {
+                        format!("call_{}", Utc::now().timestamp_millis())
+                    } else {
+                        call_id
+                    };
+                    self.call_engine
+                        .receive_incoming(effective_call_id, from_uid, &peer_name, kind);
+                    self.status_banner = Some(self.bi_status(
+                        &format!("Cuộc gọi đến từ {peer_name}"),
+                        &format!("Incoming call from {peer_name}"),
+                    ));
+                } else {
+                    let state = self.call_engine.handle_remote_signal(&action, &payload);
+                    match state {
+                        Some(CallState::IncomingRinging) => {
+                            self.status_banner = Some(self.bi_status(
+                                &format!("Cuộc gọi đến từ {peer_name}"),
+                                &format!("Incoming call from {peer_name}"),
+                            ));
+                        }
+                        Some(CallState::Active) => {
+                            self.status_banner = Some(self.bi_status(
+                                &format!("Đang gọi với {peer_name}"),
+                                &format!("In call with {peer_name}"),
+                            ));
+                        }
+                        Some(CallState::Ended) => {
+                            self.status_banner = Some(self.bi_status(
+                                "Cuộc gọi đã kết thúc",
+                                "Call ended",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            RealtimeEvent::ControlEvent {
+                act_type,
+                act,
+                data,
+                ..
+            } => {
+                self.handle_control_event(&act_type, &act, &data);
+            }
+            RealtimeEvent::E2eeFrame { cmd, sub_cmd, data } => {
+                self.handle_e2ee_frame(cmd, sub_cmd, &data);
+            }
+            RealtimeEvent::CloudPush { data } => {
+                let _ = self.ingest_cloud_messages(&data);
+            }
+            RealtimeEvent::ClearUnreads { conv_id, is_group } => {
+                let norm_id = if is_group {
+                    normalize_group_id(&conv_id)
+                } else {
+                    conv_id
+                };
+                if let Some(c) = self.conversations.iter_mut().find(|c| c.id == norm_id) {
+                    c.unread_count = 0;
+                    let _ = self.storage.upsert_conversation(c);
+                }
+                let meta = self.conv_meta.entry(norm_id.clone()).or_default();
+                if meta.unread_marked {
+                    meta.unread_marked = false;
+                    let _ = self.storage.save_conversation_meta(&norm_id, meta);
+                }
+            }
+            RealtimeEvent::HasMessages { .. } | RealtimeEvent::RawFrame { .. } => {}
+        }
+    }
+
+    /// Expire any typing indicators older than `TYPING_TTL_SECS` (8 seconds).
+    pub fn prune_expired_typing(&mut self) -> usize {
+        self.prune_expired_typing_at(Instant::now())
+    }
+
+    /// Deterministic testable helper for pruning typing indicators at a given `Instant`.
+    pub fn prune_expired_typing_at(&mut self, now: Instant) -> usize {
+        let expired: Vec<(String, String)> = self
+            .typing_expiries
+            .iter()
+            .filter_map(|(k, &exp)| if exp <= now { Some(k.clone()) } else { None })
+            .collect();
+        for (conv_id, user_id) in &expired {
+            self.typing_expiries
+                .remove(&(conv_id.clone(), user_id.clone()));
+            if let Some(c) = self.conversations.iter_mut().find(|c| c.id == *conv_id) {
+                c.typing_users.retain(|u| u != user_id);
+            }
+        }
+        expired.len()
+    }
+
+    pub fn ingest_incoming_message(&mut self, msg: Message) -> Result<()> {
+        let conv_id = msg.conv_id.clone();
+        let already_in_db = self
+            .storage
+            .get_message_by_id(&msg.msg_id)
+            .ok()
+            .flatten()
+            .is_some();
+        self.storage.upsert_message(&msg)?;
+        let is_active = self.active_conv_id.as_deref() == Some(conv_id.as_str());
+
+        self.typing_expiries
+            .remove(&(conv_id.clone(), msg.from_uid.clone()));
+
+        let is_muted;
+        if let Some(conv) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+            is_muted = conv.muted;
+            conv.typing_users.retain(|u| u != &msg.from_uid);
+            if msg.timestamp_ms >= conv.last_message_time_ms {
+                conv.last_message_preview = Self::message_preview_text(&msg);
+                conv.last_message_sender = if msg.is_outgoing {
+                    "Bạn".into()
+                } else {
+                    msg.sender_name.clone()
+                };
+                conv.last_message_time_ms = msg.timestamp_ms;
+            }
+            if !is_active && !msg.is_outgoing && !already_in_db {
+                conv.unread_count += 1;
+            }
+            let _ = self.storage.upsert_conversation(conv);
+        } else {
+            is_muted = false;
+            let is_group = conv_id.starts_with(limits::GROUPID_PREFIX);
+            let new_conv = Conversation {
+                id: conv_id.clone(),
+                title: msg.sender_name.clone(),
+                avatar_url: String::new(),
+                is_group,
+                is_cloud: false,
+                is_online: true,
+                pinned: false,
+                muted: false,
+                archived: false,
+                e2ee_enabled: msg.e2ee_status == msg_type::E2EE
+                    || self.settings.e2ee_default_new_chats,
+                unread_count: if is_active || msg.is_outgoing { 0 } else { 1 },
+                label_id: None,
+                last_message_preview: Self::message_preview_text(&msg),
+                last_message_sender: if msg.is_outgoing {
+                    "Bạn".into()
+                } else {
+                    msg.sender_name.clone()
+                },
+                last_message_time_ms: msg.timestamp_ms,
+                pinned_msg_id: None,
+                typing_users: vec![],
+                draft_text: String::new(),
+                auto_delete_ttl_secs: 0,
+            };
+            let _ = self.storage.upsert_conversation(&new_conv);
+            self.conversations.push(new_conv);
+        }
+
+        if self.settings.notifications_enabled
+            && !msg.is_outgoing
+            && !is_active
+            && !is_muted
+            && !already_in_db
+        {
+            let body = if self.settings.notification_preview {
+                msg.content.as_str()
+            } else {
+                "Bạn có tin nhắn mới"
+            };
+            self.last_notification = Some((msg.sender_name.clone(), body.to_string()));
+            self.notification_count += 1;
+            if !self.suppress_os_side_effects {
+                os_linux::send_desktop_notification(&msg.sender_name, body);
+            }
+            if self.settings.notification_sound {
+                self.chime_count += 1;
+                if !self.suppress_os_side_effects {
+                    let _ = zalo_native::zaudio::play_notification_chime();
+                }
+            }
+        }
+
+        let list = self.messages_by_conv.entry(conv_id).or_default();
+        if let Some(existing) = list.iter_mut().find(|m| m.msg_id == msg.msg_id) {
+            *existing = msg;
+        } else {
+            list.push(msg);
+            list.sort_by_key(|m| m.timestamp_ms);
+        }
+        self.sort_conversations();
+        self.refresh_perf_metrics();
+        Ok(())
+    }
+
+    fn handle_control_event(&mut self, act_type: &str, act: &str, data: &Value) {
+        let act_type_l = act_type.trim().to_ascii_lowercase();
+        let act_l = act.trim().to_ascii_lowercase();
+
+        match act_type_l.as_str() {
+            "group" => self.handle_group_control(&act_l, data),
+            "fr" | "friend" => self.handle_friend_control(&act_l, data),
+            "mute" | "mute_convers" => {
+                let cid = self.extract_control_conv_id(data);
+                if !cid.is_empty() {
+                    let muted = json_bool(&data["muted"])
+                        .or_else(|| json_bool(&data["isMuted"]))
+                        .unwrap_or_else(|| act_l != "unmute" && act_l != "off");
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == cid) {
+                        c.muted = muted;
+                        let _ = self.storage.set_conversation_flags(
+                            &cid,
+                            &ConversationFlagsUpdate {
+                                muted: Some(muted),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            "pinned_convers" | "pin_convers" => {
+                let mut target_ids: Vec<String> = Vec::new();
+                if let Some(arr) = data
+                    .get("conversations")
+                    .or_else(|| data.get("pins"))
+                    .and_then(|v| v.as_array())
+                {
+                    for item in arr {
+                        let id = json_id_str(item);
+                        if !id.is_empty() {
+                            target_ids.push(id);
+                        }
+                    }
+                }
+                if target_ids.is_empty() {
+                    let single = self.extract_control_conv_id(data);
+                    if !single.is_empty() {
+                        target_ids.push(single);
+                    }
+                }
+                let is_pin = act_l != "unpin" && act_l != "remove";
+                for cid in target_ids {
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == cid) {
+                        c.pinned = is_pin;
+                        let _ = self.storage.set_conversation_flags(
+                            &cid,
+                            &ConversationFlagsUpdate {
+                                pinned: Some(is_pin),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                self.sort_conversations();
+            }
+            "label_convers" | "label" => {
+                let cid = self.extract_control_conv_id(data);
+                if !cid.is_empty() {
+                    if let Some(lbl_id) = json_i64(&data["labelId"])
+                        .or_else(|| json_i64(&data["label"]))
+                        .map(|n| n as i32)
+                    {
+                        if act_l == "remove" || act_l == "unset" {
+                            let meta = self.conv_meta.entry(cid.clone()).or_default();
+                            meta.label_ids.retain(|&id| id != lbl_id);
+                            let primary = meta.label_ids.first().copied();
+                            let _ = self.storage.save_conversation_meta(&cid, meta);
+                            self.set_conv_label(&cid, primary);
+                        } else {
+                            let meta = self.conv_meta.entry(cid.clone()).or_default();
+                            if !meta.label_ids.contains(&lbl_id) {
+                                meta.label_ids.push(lbl_id);
+                            }
+                            let _ = self.storage.save_conversation_meta(&cid, meta);
+                            self.set_conv_label(&cid, Some(lbl_id));
+                        }
+                    }
+                }
+            }
+            "archived_chat" | "archive" => {
+                let cid = self.extract_control_conv_id(data);
+                if !cid.is_empty() {
+                    let archived = json_bool(&data["archived"])
+                        .unwrap_or_else(|| act_l != "unarchive" && act_l != "remove");
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == cid) {
+                        c.archived = archived;
+                        let _ = self.storage.set_conversation_flags(
+                            &cid,
+                            &ConversationFlagsUpdate {
+                                archived: Some(archived),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            "poll" => {
+                if let Ok(poll) = serde_json::from_value::<Poll>(data.clone()) {
+                    let _ = self.storage.upsert_poll(&poll);
+                    if let Some(list) = self.messages_by_conv.get_mut(&poll.conv_id) {
+                        if let Some(m) = list
+                            .iter_mut()
+                            .find(|m| m.poll.as_ref().is_some_and(|p| p.id == poll.id))
+                        {
+                            m.poll = Some(poll);
+                            let _ = self.storage.upsert_message(m);
+                        }
+                    }
+                } else if act_l == "close" || act_l == "lock" {
+                    let cid = self.extract_control_conv_id(data);
+                    let pid = json_id_str(&data["pollId"]);
+                    if !cid.is_empty() && !pid.is_empty() {
+                        if let Some(list) = self.messages_by_conv.get_mut(&cid) {
+                            if let Some(m) = list
+                                .iter_mut()
+                                .find(|m| m.poll.as_ref().is_some_and(|p| p.id == pid))
+                            {
+                                if let Some(ref mut p) = m.poll {
+                                    p.closed = true;
+                                    let _ = self.storage.upsert_poll(p);
+                                }
+                                let _ = self.storage.upsert_message(m);
+                            }
+                        }
+                    }
+                }
+            }
+            "personal_board" | "board" | "topic" | "reminder" => {
+                if act_l == "delete" || act_l == "remove" {
+                    let tid = [json_id_str(&data["id"]), json_id_str(&data["topicId"])]
+                        .into_iter()
+                        .find(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    if !tid.is_empty() {
+                        let _ = self.delete_board_topic(&tid);
+                    }
+                } else {
+                    let cid = self.extract_control_conv_id(data);
+                    let title = data["title"]
+                        .as_str()
+                        .or_else(|| data["content"].as_str())
+                        .unwrap_or_default();
+                    let body = data["body"]
+                        .as_str()
+                        .or_else(|| data["description"].as_str())
+                        .unwrap_or_default();
+                    if !cid.is_empty() && !title.is_empty() {
+                        let is_rem = act_type_l == "reminder"
+                            || json_bool(&data["isReminder"]).unwrap_or(false);
+                        let rem_ms = json_i64(&data["reminderMs"])
+                            .or_else(|| json_i64(&data["remindAt"]));
+                        let tid = [json_id_str(&data["id"]), json_id_str(&data["topicId"])]
+                            .into_iter()
+                            .find(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("board_{}", Utc::now().timestamp_millis()));
+                        let topic = BoardTopic {
+                            id: tid,
+                            conv_id: cid,
+                            title: title.to_string(),
+                            body: body.to_string(),
+                            author_name: data["authorName"]
+                                .as_str()
+                                .unwrap_or("Thành viên")
+                                .to_string(),
+                            is_reminder: is_rem,
+                            reminder_ms: rem_ms,
+                            created_ms: json_i64(&data["createdMs"])
+                                .unwrap_or_else(|| Utc::now().timestamp_millis()),
+                        };
+                        let _ = self.storage.upsert_board_topic(&topic);
+                        self.board_topics.retain(|t| t.id != topic.id);
+                        self.board_topics.insert(0, topic);
+                    }
+                }
+            }
+            "mark_unread" => {
+                let cid = self.extract_control_conv_id(data);
+                if !cid.is_empty() {
+                    let mark = json_bool(&data["unread"])
+                        .unwrap_or_else(|| act_l != "read" && act_l != "clear");
+                    let meta = self.conv_meta.entry(cid.clone()).or_default();
+                    meta.unread_marked = mark;
+                    let _ = self.storage.save_conversation_meta(&cid, meta);
+                    if let Some(c) = self.conversations.iter_mut().find(|c| c.id == cid) {
+                        if mark && c.unread_count == 0 {
+                            c.unread_count = 1;
+                        } else if !mark {
+                            c.unread_count = 0;
+                        }
+                        let _ = self.storage.upsert_conversation(c);
+                    }
+                }
+            }
+            "hidden_convers" | "hide_convers" => {
+                let cid = self.extract_control_conv_id(data);
+                if !cid.is_empty() {
+                    let hidden = json_bool(&data["hidden"])
+                        .unwrap_or_else(|| act_l != "unhide" && act_l != "show");
+                    let meta = self.conv_meta.entry(cid.clone()).or_default();
+                    meta.hidden = hidden;
+                    let _ = self.storage.save_conversation_meta(&cid, meta);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_group_control(&mut self, act: &str, data: &Value) {
+        let raw_gid = [json_id_str(&data["groupId"]), json_id_str(&data["grid"])]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        if raw_gid.is_empty() {
+            return;
+        }
+        let gid = normalize_group_id(&raw_gid);
+        match act {
+            "rename" | "update_info" | "updateinfo" => {
+                if let Some(new_name) = data["groupName"]
+                    .as_str()
+                    .or_else(|| data["name"].as_str())
+                    .or_else(|| data["gname"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let _ = self.rename_group(&gid, new_name);
+                }
+            }
+            "add_member" | "join" | "invite" => {
+                if let Some(arr) = data
+                    .get("members")
+                    .or_else(|| data.get("updateMembers"))
+                    .and_then(|v| v.as_array())
+                {
+                    for m in arr {
+                        let uid = if m.is_object() {
+                            [json_id_str(&m["id"]), json_id_str(&m["uid"])]
+                                .into_iter()
+                                .find(|s| !s.is_empty())
+                                .unwrap_or_default()
+                        } else {
+                            json_id_str(m)
+                        };
+                        if !uid.is_empty() {
+                            let _ = self.add_group_member(&gid, &uid);
+                        }
+                    }
+                }
+            }
+            "remove_member" | "kick" | "leave" => {
+                let my_uid = self.current_uid();
+                if let Some(arr) = data
+                    .get("members")
+                    .or_else(|| data.get("updateMembers"))
+                    .and_then(|v| v.as_array())
+                {
+                    for m in arr {
+                        let uid = if m.is_object() {
+                            json_id_str(&m["id"])
+                        } else {
+                            json_id_str(m)
+                        };
+                        if uid == my_uid {
+                            let _ = self.leave_group(&gid);
+                            return;
+                        } else if !uid.is_empty() {
+                            let _ = self.remove_group_member(&gid, &uid);
+                        }
+                    }
+                }
+            }
+            "disband" | "disperse" => {
+                let _ = self.leave_group(&gid);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_friend_control(&mut self, act: &str, data: &Value) {
+        let uid = [
+            json_id_str(&data["userId"]),
+            json_id_str(&data["fromUid"]),
+            json_id_str(&data["uid"]),
+            json_id_str(&data["fid"]),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+        if uid.is_empty() {
+            return;
+        }
+        match act {
+            "req" | "request" | "send_req" => {
+                let name = data["displayName"]
+                    .as_str()
+                    .or_else(|| data["dName"].as_str())
+                    .unwrap_or(&uid);
+                let msg = data["message"]
+                    .as_str()
+                    .or_else(|| data["msg"].as_str())
+                    .unwrap_or("Xin chào, kết bạn với mình nhé!");
+                let _ = self.add_friend_local_or_request(&uid, name, "", msg, true);
+            }
+            "accept" => {
+                let _ = self.accept_friend_request(&uid);
+            }
+            "reject" | "cancel" => {
+                let _ = self.reject_friend_request(&uid);
+            }
+            "remove" | "unfriend" => {
+                let _ = self.remove_friend(&uid);
+            }
+            "block" => {
+                let _ = self.storage.set_friend_blocked(&uid, true);
+                if let Some(f) = self.friends.iter_mut().find(|f| f.user_id == uid) {
+                    f.is_blocked = true;
+                }
+                self.blocked_friends = self.storage.list_blocked_friends().unwrap_or_default();
+            }
+            "unblock" => {
+                let _ = self.storage.set_friend_blocked(&uid, false);
+                if let Some(f) = self.friends.iter_mut().find(|f| f.user_id == uid) {
+                    f.is_blocked = false;
+                }
+                self.blocked_friends = self.storage.list_blocked_friends().unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_control_conv_id(&self, data: &Value) -> String {
+        let gid = [json_id_str(&data["groupId"]), json_id_str(&data["grid"])]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        if !gid.is_empty() {
+            return normalize_group_id(&gid);
+        }
+        [
+            json_id_str(&data["convId"]),
+            json_id_str(&data["threadId"]),
+            json_id_str(&data["toid"]),
+            json_id_str(&data["userId"]),
+            json_id_str(&data["uid"]),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+    }
+}

@@ -36,11 +36,13 @@ cbc = { version = "0.1", features = ["alloc"] }
 aes-gcm = "0.10"
 cipher = "0.4"
 md-5 = "0.10"
+sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
+curve25519-dalek = { version = "4", features = ["digest"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+libc = "0.2"
 rand = "0.8"
 base64 = "0.22"
 hex = "0.4"

@@ -1,12 +1,21 @@
-//! Interactive CPUI Canvas Doodle painter (freehand strokes -> PNG attachment).
+//! Interactive CPUI Canvas Doodle painter (freehand strokes, Eraser, Undo/Redo, Light/Dark background -> PNG).
 
 use cpui::{Color, IconName, Rect, Ui};
 use std::path::{Path, PathBuf};
+use zalo_protocol::models::Language;
+
+use crate::theme::bi;
+
+type Stroke = (Option<Color>, f32, Vec<(f32, f32)>);
 
 pub struct DoodleState {
-    pub strokes: Vec<(Color, f32, Vec<(f32, f32)>)>,
+    /// `None` color represents an eraser stroke (rendered using active canvas background).
+    pub strokes: Vec<Stroke>,
+    pub redo_stack: Vec<Stroke>,
     pub active_color: Color,
     pub brush_size: f32,
+    pub eraser: bool,
+    pub dark_bg: bool,
     pub drawing: bool,
 }
 
@@ -14,103 +23,210 @@ impl Default for DoodleState {
     fn default() -> Self {
         Self {
             strokes: Vec::new(),
+            redo_stack: Vec::new(),
             active_color: Color::hex(0x0068FF),
             brush_size: 4.0,
+            eraser: false,
+            dark_bg: false,
             drawing: false,
         }
     }
 }
 
 impl DoodleState {
+    fn canvas_bg_color(&self) -> Color {
+        if self.dark_bg {
+            Color::hex(0x16191D)
+        } else {
+            Color::hex(0xFFFFFF)
+        }
+    }
+
     /// Render the Doodle modal dialog in CPUI. Returns `Some(PathBuf)` when user sends the drawing.
-    pub fn show(&mut self, ui: &mut Ui<'_>, save_dir: &Path) -> Option<PathBuf> {
+    pub fn show(&mut self, ui: &mut Ui<'_>, save_dir: &Path, lang: Language) -> Option<PathBuf> {
         let mut sent_path = None;
         let mut close_now = false;
 
-        ui.dialog("doodle").title("Vẽ Doodle Zalo").children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                // Palette + controls
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text("Màu:").text_sm().muted();
-                    for hex in [0x0068FF, 0x081B3A, 0xEF4444, 0x22C55E, 0xF59E0B, 0x8B5CF6] {
-                        let c = Color::hex(hex);
-                        let selected = self.active_color == c;
-                        let (_, resp) = ui
-                            .row()
-                            .size(22, 22)
-                            .rounded_full()
-                            .bg(c)
-                            .border(if selected { 2 } else { 1 }, Color::hex(0xFFFFFF))
-                            .children_with_response(|_| {});
-                        if resp.clicked() {
-                            self.active_color = c;
+        ui.dialog("doodle")
+            .title(bi(lang, "Vẽ Doodle Zalo", "Zalo Doodle Painter"))
+            .children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().flex_wrap().children(|ui| {
+                        ui.text(bi(lang, "Màu:", "Color:")).text_sm().muted();
+                        for hex in [
+                            0x0068FF, 0x081B3A, 0xEF4444, 0x22C55E, 0xF59E0B, 0x8B5CF6, 0xFFFFFF,
+                        ] {
+                            let c = Color::hex(hex);
+                            let selected = !self.eraser && self.active_color == c;
+                            let (_, resp) = ui
+                                .row()
+                                .size(22, 22)
+                                .rounded_full()
+                                .bg(c)
+                                .border(
+                                    if selected { 2 } else { 1 },
+                                    if selected {
+                                        Color::hex(0x0068FF)
+                                    } else {
+                                        Color::hex(0xCBD5E1)
+                                    },
+                                )
+                                .children_with_response(|_| {});
+                            if resp.clicked() {
+                                self.active_color = c;
+                                self.eraser = false;
+                            }
                         }
-                    }
-                    ui.spacer();
-                    if ui.button("Hoàn tác").icon(IconName::Undo).small().outline().clicked() {
-                        self.strokes.pop();
-                    }
-                    if ui.button("Xóa").icon(IconName::Trash).small().outline().clicked() {
-                        self.strokes.clear();
-                    }
-                });
 
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("Nét bút:").text_sm().muted();
-                    ui.slider(&mut self.brush_size, 2.0..=14.0).w(180);
-                });
-
-                // Interactive CPU canvas
-                let pointer = ui.pointer();
-                let (cw, ch) = (460.0_f32, 280.0_f32);
-                let strokes_snapshot = self.strokes.clone();
-                let resp = ui.canvas(cw, ch).paint(move |p| {
-                    let (w, h) = p.size();
-                    p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, Color::hex(0xFFFFFF));
-                    for (color, width, pts) in &strokes_snapshot {
-                        for seg in pts.windows(2) {
-                            p.line(seg[0], seg[1], *width, *color);
+                        let er_btn = ui
+                            .button(bi(lang, "Tẩy", "Eraser"))
+                            .icon(IconName::Eraser)
+                            .small();
+                        let er_clicked = if self.eraser {
+                            er_btn.primary().clicked()
+                        } else {
+                            er_btn.outline().clicked()
+                        };
+                        if er_clicked {
+                            self.eraser = !self.eraser;
                         }
-                    }
-                });
 
-                let rect = resp.rect();
-                if resp.pressed() {
-                    if let Some((px, py)) = pointer {
-                        let lx = (px - rect.x).clamp(0.0, cw);
-                        let ly = (py - rect.y).clamp(0.0, ch);
-                        if !self.drawing {
-                            self.drawing = true;
-                            self.strokes
-                                .push((self.active_color, self.brush_size, vec![(lx, ly)]));
-                        } else if let Some(last) = self.strokes.last_mut() {
-                            last.2.push((lx, ly));
+                        if ui
+                            .button(if self.dark_bg {
+                                bi(lang, "Nền tối", "Dark BG")
+                            } else {
+                                bi(lang, "Nền sáng", "Light BG")
+                            })
+                            .icon(if self.dark_bg { IconName::Moon } else { IconName::Sun })
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            self.dark_bg = !self.dark_bg;
                         }
-                    }
-                } else {
-                    self.drawing = false;
-                }
 
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("Đóng").outline().clicked() {
-                        close_now = true;
-                    }
-                    if ui
-                        .button("Gửi hình vẽ")
-                        .icon(IconName::Send)
-                        .primary()
-                        .disabled(self.strokes.is_empty())
-                        .clicked()
-                    {
-                        if let Ok(path) = self.rasterize_to_png(cw as u32, ch as u32, save_dir) {
-                            sent_path = Some(path);
+                        ui.spacer();
+                        if ui
+                            .button(bi(lang, "Hoàn tác", "Undo"))
+                            .icon(IconName::Undo)
+                            .icon_only()
+                            .small()
+                            .outline()
+                            .tooltip(bi(lang, "Hoàn tác", "Undo"))
+                            .disabled(self.strokes.is_empty())
+                            .clicked()
+                        {
+                            if let Some(s) = self.strokes.pop() {
+                                self.redo_stack.push(s);
+                            }
+                        }
+                        if ui
+                            .button(bi(lang, "Làm lại", "Redo"))
+                            .icon(IconName::Redo)
+                            .icon_only()
+                            .small()
+                            .outline()
+                            .tooltip(bi(lang, "Làm lại", "Redo"))
+                            .disabled(self.redo_stack.is_empty())
+                            .clicked()
+                        {
+                            if let Some(s) = self.redo_stack.pop() {
+                                self.strokes.push(s);
+                            }
+                        }
+                        if ui
+                            .button(bi(lang, "Xóa", "Clear"))
+                            .icon(IconName::Trash)
+                            .icon_only()
+                            .small()
+                            .outline()
+                            .tooltip(bi(lang, "Xóa bảng vẽ", "Clear canvas"))
+                            .disabled(self.strokes.is_empty())
+                            .clicked()
+                        {
                             self.strokes.clear();
+                            self.redo_stack.clear();
+                        }
+                    });
+
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(if self.eraser {
+                            bi(lang, "Cỡ tẩy:", "Eraser size:")
+                        } else {
+                            bi(lang, "Nét bút:", "Brush size:")
+                        })
+                        .text_sm()
+                        .muted();
+                        ui.slider(&mut self.brush_size, 2.0..=20.0).w(180);
+                        ui.text(format_args!("{:.0} px", self.brush_size))
+                            .text_sm()
+                            .muted();
+                    });
+
+                    let pointer = ui.pointer();
+                    let (cw, ch) = (460.0_f32, 280.0_f32);
+                    let strokes_snapshot = self.strokes.clone();
+                    let bg = self.canvas_bg_color();
+                    let resp = ui.canvas(cw, ch).paint(move |p| {
+                        let (w, h) = p.size();
+                        p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, bg);
+                        for (maybe_color, width, pts) in &strokes_snapshot {
+                            let stroke_color = maybe_color.unwrap_or(bg);
+                            for seg in pts.windows(2) {
+                                p.line(seg[0], seg[1], *width, stroke_color);
+                            }
+                        }
+                    });
+
+                    let rect = resp.rect();
+                    if resp.pressed() {
+                        if let Some((px, py)) = pointer {
+                            let lx = (px - rect.x).clamp(0.0, cw);
+                            let ly = (py - rect.y).clamp(0.0, ch);
+                            if !self.drawing {
+                                self.drawing = true;
+                                self.redo_stack.clear();
+                                let col = if self.eraser {
+                                    None
+                                } else {
+                                    Some(self.active_color)
+                                };
+                                let w = if self.eraser {
+                                    (self.brush_size * 1.8).min(32.0)
+                                } else {
+                                    self.brush_size
+                                };
+                                self.strokes.push((col, w, vec![(lx, ly)]));
+                            } else if let Some(last) = self.strokes.last_mut() {
+                                last.2.push((lx, ly));
+                            }
+                        }
+                    } else {
+                        self.drawing = false;
+                    }
+
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button(bi(lang, "Đóng", "Close")).outline().clicked() {
                             close_now = true;
                         }
-                    }
+                        if ui
+                            .button(bi(lang, "Gửi hình vẽ", "Send Doodle"))
+                            .icon(IconName::Send)
+                            .primary()
+                            .disabled(self.strokes.is_empty())
+                            .clicked()
+                        {
+                            if let Ok(path) = self.rasterize_to_png(cw as u32, ch as u32, save_dir)
+                            {
+                                sent_path = Some(path);
+                                self.strokes.clear();
+                                self.redo_stack.clear();
+                                close_now = true;
+                            }
+                        }
+                    });
                 });
             });
-        });
 
         if close_now {
             ui.close_dialog("doodle");
@@ -119,8 +235,21 @@ impl DoodleState {
     }
 
     fn rasterize_to_png(&self, w: u32, h: u32, save_dir: &Path) -> anyhow::Result<PathBuf> {
-        let mut rgba = vec![255u8; (w * h * 4) as usize];
-        for (color, width, pts) in &self.strokes {
+        let bg = self.canvas_bg_color();
+        let bgr = (bg.r * 255.0).clamp(0.0, 255.0) as u8;
+        let bgg = (bg.g * 255.0).clamp(0.0, 255.0) as u8;
+        let bgb = (bg.b * 255.0).clamp(0.0, 255.0) as u8;
+
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.push(bgr);
+            rgba.push(bgg);
+            rgba.push(bgb);
+            rgba.push(255);
+        }
+
+        for (maybe_color, width, pts) in &self.strokes {
+            let color = maybe_color.unwrap_or(bg);
             let r = (*width * 0.6).max(1.0) as i32;
             let cr = (color.r * 255.0).clamp(0.0, 255.0) as u8;
             let cg = (color.g * 255.0).clamp(0.0, 255.0) as u8;
@@ -154,7 +283,10 @@ impl DoodleState {
         let png = zalo_native::zimage::encode_rgba_to_png(w, h, &rgba)?;
         let media_dir = save_dir.join("media");
         std::fs::create_dir_all(&media_dir)?;
-        let path = media_dir.join(format!("doodle_{}.png", chrono::Utc::now().timestamp_millis()));
+        let path = media_dir.join(format!(
+            "doodle_{}.png",
+            chrono::Utc::now().timestamp_millis()
+        ));
         std::fs::write(&path, png)?;
         Ok(path)
     }

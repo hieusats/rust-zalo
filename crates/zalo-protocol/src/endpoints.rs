@@ -8,24 +8,37 @@ use std::collections::HashMap;
 pub enum ServiceDomain {
     Auth,
     Chat,
+    ChatE2ee,
     Group,
+    GroupE2ee,
     GroupPoll,
     Friend,
     Profile,
     Sticker,
     File,
+    UpFile,
+    ZCloudUpFile,
     MediaStore,
     VoiceCall,
     Conversation,
     GroupBoard,
     Board,
+    FriendBoard,
     Label,
     Alias,
     LanFriend,
     Cloud,
+    ZCloud,
+    ZFamily,
     Reaction,
     AiFeatures,
     QuickMessage,
+    AutoReply,
+    RecentSearch,
+    Catalog,
+    SyncAction,
+    Banner,
+    Aext,
     SendToMeMediaStore,
 }
 
@@ -42,22 +55,52 @@ pub struct ServiceEndpoints {
     pub base_domain: String,
     pub auth: String,
     pub chat: String,
+    #[serde(default)]
+    pub chat_e2e: String,
     pub group: String,
+    #[serde(default)]
+    pub group_e2e: String,
     pub group_poll: String,
     pub friend: String,
     pub profile: String,
     pub sticker: String,
     pub file: String,
+    #[serde(default)]
+    pub up_file: String,
+    #[serde(default)]
+    pub zcloud_up_file: String,
     pub media_store: String,
     pub voice_call: String,
     pub conversation: String,
     pub group_board: String,
     pub board: String,
+    #[serde(default)]
+    pub friend_board: String,
     pub label: String,
     pub alias: String,
     pub lan_friend: String,
     pub cloud: String,
+    #[serde(default)]
+    pub zcloud: String,
+    #[serde(default)]
+    pub zfamily: String,
     pub reaction: String,
+    #[serde(default)]
+    pub ai_features: String,
+    #[serde(default)]
+    pub quick_message: String,
+    #[serde(default)]
+    pub auto_reply: String,
+    #[serde(default)]
+    pub recent_search: String,
+    #[serde(default)]
+    pub catalog: String,
+    #[serde(default)]
+    pub sync_action: String,
+    #[serde(default)]
+    pub banner: String,
+    #[serde(default)]
+    pub aext: String,
     pub send_to_me_media: String,
     pub uin: String,
     pub static_domain: String,
@@ -73,22 +116,37 @@ impl ServiceEndpoints {
             base_domain: d.to_string(),
             auth: format!("https://wpa.{d}"),
             chat: format!("https://chat-wpa.{d}"),
+            chat_e2e: format!("https://tt-chat-wpa.{d}"),
             group: format!("https://group-wpa.{d}"),
+            group_e2e: format!("https://tt-group-wpa.{d}"),
             group_poll: format!("https://group-wpa.{d}"),
             friend: format!("https://friend-wpa.{d}"),
             profile: format!("https://profile-wpa.{d}"),
             sticker: format!("https://sticker-wpa.{d}"),
             file: format!("https://files-wpa.{d}"),
+            up_file: format!("https://files-wpa.{d}"),
+            zcloud_up_file: format!("https://files-wpa.{d}"),
             media_store: format!("https://media-wpa.{d}"),
             voice_call: format!("https://voicecall-wpa.{d}"),
             conversation: format!("https://convers-wpa.api.{d}"),
             group_board: format!("https://groupboard-wpa.api.{d}"),
             board: format!("https://board-wpa.api.{d}"),
+            friend_board: format!("https://board-wpa.api.{d}"),
             label: format!("https://label-wpa.api.{d}"),
             alias: format!("https://alias-wpa.api.{d}"),
             lan_friend: format!("https://friendlan-wpa.api.{d}"),
             cloud: format!("https://group-cm.api.{d}"),
+            zcloud: format!("https://zcld.chat.{d}"),
+            zfamily: format!("https://zfml.chat.{d}"),
             reaction: format!("https://chat-wpa.{d}"),
+            ai_features: format!("https://chat-wpa.{d}"),
+            quick_message: format!("https://chat-wpa.{d}"),
+            auto_reply: format!("https://chat-wpa.{d}"),
+            recent_search: format!("https://chat-wpa.{d}"),
+            catalog: format!("https://chat-wpa.{d}"),
+            sync_action: format!("https://chat-wpa.{d}"),
+            banner: format!("https://chat-wpa.{d}"),
+            aext: format!("https://aextra-wpa.chat.{d}"),
             send_to_me_media: format!("https://mediasend2me-wpa.api.{d}"),
             uin: format!("https://chat.{d}"),
             static_domain: "https://stc-chat.zdn.vn".to_string(),
@@ -106,58 +164,102 @@ impl ServiceEndpoints {
         }
         if let Some(obj) = service_map.as_object() {
             for (k, v) in obj {
-                if let Some(arr) = v.as_array() {
-                    let list: Vec<String> = arr
-                        .iter()
+                let list: Vec<String> = if let Some(arr) = v.as_array() {
+                    arr.iter()
                         .filter_map(|x| x.as_str().map(|s| s.trim_end_matches('/').to_string()))
-                        .collect();
-                    if let Some(first) = list.first() {
-                        match k.as_str() {
-                            "chat" => self.chat = first.clone(),
-                            "group" => self.group = first.clone(),
-                            "group_poll" => self.group_poll = first.clone(),
-                            "friend" => self.friend = first.clone(),
-                            "profile" => self.profile = first.clone(),
-                            "sticker" => self.sticker = first.clone(),
-                            "file" => self.file = first.clone(),
-                            "media_store" => self.media_store = first.clone(),
-                            "voicecall" => self.voice_call = first.clone(),
-                            "conversation" => self.conversation = first.clone(),
-                            "group_board" => self.group_board = first.clone(),
-                            "board" => self.board = first.clone(),
-                            "label" => self.label = first.clone(),
-                            "alias" => self.alias = first.clone(),
-                            "reaction" => self.reaction = first.clone(),
-                            "group_cloud_message" => self.cloud = first.clone(),
-                            _ => {}
-                        }
+                        .collect()
+                } else if let Some(single) = v.as_str() {
+                    vec![single.trim_end_matches('/').to_string()]
+                } else {
+                    continue;
+                };
+                if let Some(first) = list.first() {
+                    match k.as_str() {
+                        "chat" => self.chat = first.clone(),
+                        "chat_e2e" => self.chat_e2e = first.clone(),
+                        "group" => self.group = first.clone(),
+                        "group_e2e" => self.group_e2e = first.clone(),
+                        "group_poll" => self.group_poll = first.clone(),
+                        "friend" => self.friend = first.clone(),
+                        "profile" => self.profile = first.clone(),
+                        "sticker" => self.sticker = first.clone(),
+                        "file" => self.file = first.clone(),
+                        "up_file" => self.up_file = first.clone(),
+                        "zcloud_up_file" => self.zcloud_up_file = first.clone(),
+                        "media_store" => self.media_store = first.clone(),
+                        "media_store_send2me" => self.send_to_me_media = first.clone(),
+                        "voice_call" | "voicecall" => self.voice_call = first.clone(),
+                        "conversation" => self.conversation = first.clone(),
+                        "group_board" => self.group_board = first.clone(),
+                        "boards" | "board" => self.board = first.clone(),
+                        "friend_board" => self.friend_board = first.clone(),
+                        "label" => self.label = first.clone(),
+                        "alias" => self.alias = first.clone(),
+                        "friendLan" => self.lan_friend = first.clone(),
+                        "reaction" => self.reaction = first.clone(),
+                        "group_cloud_message" => self.cloud = first.clone(),
+                        "zcloud" => self.zcloud = first.clone(),
+                        "zfamily" => self.zfamily = first.clone(),
+                        "ai_features" => self.ai_features = first.clone(),
+                        "quick_message" => self.quick_message = first.clone(),
+                        "auto_reply" => self.auto_reply = first.clone(),
+                        "recent_search" => self.recent_search = first.clone(),
+                        "catalog" => self.catalog = first.clone(),
+                        "sync_action" => self.sync_action = first.clone(),
+                        "banner" => self.banner = first.clone(),
+                        "aext" => self.aext = first.clone(),
+                        _ => {}
                     }
-                    self.overrides.insert(k.clone(), list);
                 }
+                self.overrides.insert(k.clone(), list);
             }
+        }
+    }
+
+    #[inline]
+    fn non_empty_or<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
+        if primary.is_empty() {
+            fallback
+        } else {
+            primary
         }
     }
 
     pub fn base_for(&self, domain: ServiceDomain) -> &str {
         match domain {
             ServiceDomain::Auth => &self.auth,
-            ServiceDomain::Chat | ServiceDomain::AiFeatures | ServiceDomain::QuickMessage => &self.chat,
+            ServiceDomain::Chat => &self.chat,
+            ServiceDomain::ChatE2ee => Self::non_empty_or(&self.chat_e2e, &self.chat),
             ServiceDomain::Group => &self.group,
+            ServiceDomain::GroupE2ee => Self::non_empty_or(&self.group_e2e, &self.group),
             ServiceDomain::GroupPoll => &self.group_poll,
             ServiceDomain::Friend => &self.friend,
             ServiceDomain::Profile => &self.profile,
             ServiceDomain::Sticker => &self.sticker,
             ServiceDomain::File => &self.file,
+            ServiceDomain::UpFile => Self::non_empty_or(&self.up_file, &self.file),
+            ServiceDomain::ZCloudUpFile => Self::non_empty_or(&self.zcloud_up_file, &self.file),
             ServiceDomain::MediaStore => &self.media_store,
             ServiceDomain::VoiceCall => &self.voice_call,
             ServiceDomain::Conversation => &self.conversation,
             ServiceDomain::GroupBoard => &self.group_board,
             ServiceDomain::Board => &self.board,
+            ServiceDomain::FriendBoard => Self::non_empty_or(&self.friend_board, &self.board),
             ServiceDomain::Label => &self.label,
             ServiceDomain::Alias => &self.alias,
             ServiceDomain::LanFriend => &self.lan_friend,
             ServiceDomain::Cloud => &self.cloud,
+            ServiceDomain::ZCloud => Self::non_empty_or(&self.zcloud, &self.cloud),
+            ServiceDomain::ZFamily => Self::non_empty_or(&self.zfamily, &self.cloud),
             ServiceDomain::Reaction => &self.reaction,
+            ServiceDomain::AiFeatures => Self::non_empty_or(&self.ai_features, &self.chat),
+            ServiceDomain::QuickMessage => Self::non_empty_or(&self.quick_message, &self.chat),
+            ServiceDomain::AutoReply => Self::non_empty_or(&self.auto_reply, &self.chat),
+            ServiceDomain::RecentSearch => Self::non_empty_or(&self.recent_search, &self.chat),
+            ServiceDomain::Catalog => Self::non_empty_or(&self.catalog, &self.chat),
+            ServiceDomain::SyncAction => Self::non_empty_or(&self.sync_action, &self.chat),
+            ServiceDomain::Banner => Self::non_empty_or(&self.banner, &self.chat),
+            ServiceDomain::Aext => Self::non_empty_or(&self.aext, &self.auth),
             ServiceDomain::SendToMeMediaStore => &self.send_to_me_media,
         }
     }
@@ -179,19 +281,19 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/alias/update", domain: ServiceDomain::Alias, qos_cmd: 12201 },
     EndpointSpec { path: "/api/archivedchat/list", domain: ServiceDomain::Conversation, qos_cmd: 12076 },
     EndpointSpec { path: "/api/archivedchat/update", domain: ServiceDomain::Conversation, qos_cmd: 12077 },
-    EndpointSpec { path: "/api/autoreply/create", domain: ServiceDomain::QuickMessage, qos_cmd: 12049 },
-    EndpointSpec { path: "/api/autoreply/delete", domain: ServiceDomain::QuickMessage, qos_cmd: 12051 },
-    EndpointSpec { path: "/api/autoreply/list", domain: ServiceDomain::QuickMessage, qos_cmd: 12048 },
-    EndpointSpec { path: "/api/autoreply/update", domain: ServiceDomain::QuickMessage, qos_cmd: 12050 },
+    EndpointSpec { path: "/api/autoreply/create", domain: ServiceDomain::AutoReply, qos_cmd: 12049 },
+    EndpointSpec { path: "/api/autoreply/delete", domain: ServiceDomain::AutoReply, qos_cmd: 12051 },
+    EndpointSpec { path: "/api/autoreply/list", domain: ServiceDomain::AutoReply, qos_cmd: 12048 },
+    EndpointSpec { path: "/api/autoreply/update", domain: ServiceDomain::AutoReply, qos_cmd: 12050 },
     EndpointSpec { path: "/api/backuppc2mb/upload", domain: ServiceDomain::File, qos_cmd: 13538 },
-    EndpointSpec { path: "/api/banner/v1/info", domain: ServiceDomain::Chat, qos_cmd: 0 },
-    EndpointSpec { path: "/api/board/list", domain: ServiceDomain::Board, qos_cmd: 12140 },
-    EndpointSpec { path: "/api/board/listReminder", domain: ServiceDomain::Board, qos_cmd: 12425 },
-    EndpointSpec { path: "/api/board/multi_unpin", domain: ServiceDomain::Board, qos_cmd: 12010 },
-    EndpointSpec { path: "/api/board/oneone/create", domain: ServiceDomain::Board, qos_cmd: 12429 },
-    EndpointSpec { path: "/api/board/oneone/list", domain: ServiceDomain::Board, qos_cmd: 12432 },
-    EndpointSpec { path: "/api/board/oneone/remove", domain: ServiceDomain::Board, qos_cmd: 12431 },
-    EndpointSpec { path: "/api/board/oneone/update", domain: ServiceDomain::Board, qos_cmd: 12430 },
+    EndpointSpec { path: "/api/banner/v1/info", domain: ServiceDomain::Banner, qos_cmd: 0 },
+    EndpointSpec { path: "/api/board/list", domain: ServiceDomain::GroupBoard, qos_cmd: 12140 },
+    EndpointSpec { path: "/api/board/listReminder", domain: ServiceDomain::GroupBoard, qos_cmd: 12425 },
+    EndpointSpec { path: "/api/board/multi_unpin", domain: ServiceDomain::GroupBoard, qos_cmd: 12010 },
+    EndpointSpec { path: "/api/board/oneone/create", domain: ServiceDomain::GroupBoard, qos_cmd: 12429 },
+    EndpointSpec { path: "/api/board/oneone/list", domain: ServiceDomain::GroupBoard, qos_cmd: 12432 },
+    EndpointSpec { path: "/api/board/oneone/remove", domain: ServiceDomain::GroupBoard, qos_cmd: 12431 },
+    EndpointSpec { path: "/api/board/oneone/update", domain: ServiceDomain::GroupBoard, qos_cmd: 12430 },
     EndpointSpec { path: "/api/board/personal/delete", domain: ServiceDomain::Board, qos_cmd: 12415 },
     EndpointSpec { path: "/api/board/personal/get", domain: ServiceDomain::Board, qos_cmd: 12417 },
     EndpointSpec { path: "/api/board/personal/list", domain: ServiceDomain::Board, qos_cmd: 12416 },
@@ -201,20 +303,20 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/board/personal/todo/status", domain: ServiceDomain::Board, qos_cmd: 12418 },
     EndpointSpec { path: "/api/board/personal/todo/update", domain: ServiceDomain::Board, qos_cmd: 12414 },
     EndpointSpec { path: "/api/board/personal/todo/verify", domain: ServiceDomain::Board, qos_cmd: 12603 },
-    EndpointSpec { path: "/api/board/pin", domain: ServiceDomain::Board, qos_cmd: 12144 },
-    EndpointSpec { path: "/api/board/pin/list", domain: ServiceDomain::Board, qos_cmd: 12001 },
-    EndpointSpec { path: "/api/board/pin/update", domain: ServiceDomain::Board, qos_cmd: 12002 },
-    EndpointSpec { path: "/api/board/pinv2", domain: ServiceDomain::Board, qos_cmd: 12004 },
-    EndpointSpec { path: "/api/board/topic/create", domain: ServiceDomain::Board, qos_cmd: 12141 },
-    EndpointSpec { path: "/api/board/topic/createv2", domain: ServiceDomain::Board, qos_cmd: 12007 },
-    EndpointSpec { path: "/api/board/topic/getReminder", domain: ServiceDomain::Board, qos_cmd: 12088 },
-    EndpointSpec { path: "/api/board/topic/listResponseEvent", domain: ServiceDomain::Board, qos_cmd: 12086 },
-    EndpointSpec { path: "/api/board/topic/remove", domain: ServiceDomain::Board, qos_cmd: 12143 },
-    EndpointSpec { path: "/api/board/topic/update", domain: ServiceDomain::Board, qos_cmd: 12142 },
-    EndpointSpec { path: "/api/board/topic/updateEventResponse", domain: ServiceDomain::Board, qos_cmd: 12087 },
-    EndpointSpec { path: "/api/board/topic/updatev2", domain: ServiceDomain::Board, qos_cmd: 12008 },
-    EndpointSpec { path: "/api/board/unpin", domain: ServiceDomain::Board, qos_cmd: 12145 },
-    EndpointSpec { path: "/api/board/unpinv2", domain: ServiceDomain::Board, qos_cmd: 12005 },
+    EndpointSpec { path: "/api/board/pin", domain: ServiceDomain::GroupBoard, qos_cmd: 12144 },
+    EndpointSpec { path: "/api/board/pin/list", domain: ServiceDomain::GroupBoard, qos_cmd: 12001 },
+    EndpointSpec { path: "/api/board/pin/update", domain: ServiceDomain::GroupBoard, qos_cmd: 12002 },
+    EndpointSpec { path: "/api/board/pinv2", domain: ServiceDomain::GroupBoard, qos_cmd: 12004 },
+    EndpointSpec { path: "/api/board/topic/create", domain: ServiceDomain::GroupBoard, qos_cmd: 12141 },
+    EndpointSpec { path: "/api/board/topic/createv2", domain: ServiceDomain::GroupBoard, qos_cmd: 12007 },
+    EndpointSpec { path: "/api/board/topic/getReminder", domain: ServiceDomain::GroupBoard, qos_cmd: 12088 },
+    EndpointSpec { path: "/api/board/topic/listResponseEvent", domain: ServiceDomain::GroupBoard, qos_cmd: 12086 },
+    EndpointSpec { path: "/api/board/topic/remove", domain: ServiceDomain::GroupBoard, qos_cmd: 12143 },
+    EndpointSpec { path: "/api/board/topic/update", domain: ServiceDomain::GroupBoard, qos_cmd: 12142 },
+    EndpointSpec { path: "/api/board/topic/updateEventResponse", domain: ServiceDomain::GroupBoard, qos_cmd: 12087 },
+    EndpointSpec { path: "/api/board/topic/updatev2", domain: ServiceDomain::GroupBoard, qos_cmd: 12008 },
+    EndpointSpec { path: "/api/board/unpin", domain: ServiceDomain::GroupBoard, qos_cmd: 12145 },
+    EndpointSpec { path: "/api/board/unpinv2", domain: ServiceDomain::GroupBoard, qos_cmd: 12005 },
     EndpointSpec { path: "/api/chk", domain: ServiceDomain::Chat, qos_cmd: 0 },
     EndpointSpec { path: "/api/cm/getoldv2", domain: ServiceDomain::Cloud, qos_cmd: 12507 },
     EndpointSpec { path: "/api/cm/getpath", domain: ServiceDomain::Cloud, qos_cmd: 12504 },
@@ -236,37 +338,37 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/convlabel/manage/reorder", domain: ServiceDomain::Label, qos_cmd: 0 },
     EndpointSpec { path: "/api/convlabel/manage/update", domain: ServiceDomain::Label, qos_cmd: 0 },
     EndpointSpec { path: "/api/convlabel/update", domain: ServiceDomain::Label, qos_cmd: 12160 },
-    EndpointSpec { path: "/api/e2ee/pc/group/contact", domain: ServiceDomain::Group, qos_cmd: 16106 },
-    EndpointSpec { path: "/api/e2ee/pc/group/deleteConv", domain: ServiceDomain::Group, qos_cmd: 16110 },
-    EndpointSpec { path: "/api/e2ee/pc/group/deleteMsg", domain: ServiceDomain::Group, qos_cmd: 16109 },
-    EndpointSpec { path: "/api/e2ee/pc/group/file", domain: ServiceDomain::Group, qos_cmd: 16105 },
-    EndpointSpec { path: "/api/e2ee/pc/group/forward", domain: ServiceDomain::Group, qos_cmd: 16112 },
-    EndpointSpec { path: "/api/e2ee/pc/group/gif", domain: ServiceDomain::Group, qos_cmd: 16113 },
-    EndpointSpec { path: "/api/e2ee/pc/group/link", domain: ServiceDomain::Group, qos_cmd: 16102 },
-    EndpointSpec { path: "/api/e2ee/pc/group/mention", domain: ServiceDomain::Group, qos_cmd: 16111 },
-    EndpointSpec { path: "/api/e2ee/pc/group/multiUndoMsg", domain: ServiceDomain::Group, qos_cmd: 16108 },
-    EndpointSpec { path: "/api/e2ee/pc/group/photo", domain: ServiceDomain::Group, qos_cmd: 16104 },
-    EndpointSpec { path: "/api/e2ee/pc/group/quote", domain: ServiceDomain::Group, qos_cmd: 16103 },
-    EndpointSpec { path: "/api/e2ee/pc/group/sms", domain: ServiceDomain::Group, qos_cmd: 16100 },
-    EndpointSpec { path: "/api/e2ee/pc/group/sticker", domain: ServiceDomain::Group, qos_cmd: 16101 },
-    EndpointSpec { path: "/api/e2ee/pc/group/undoMsg", domain: ServiceDomain::Group, qos_cmd: 16107 },
-    EndpointSpec { path: "/api/e2ee/pc/message/contact", domain: ServiceDomain::Chat, qos_cmd: 16006 },
-    EndpointSpec { path: "/api/e2ee/pc/message/delete", domain: ServiceDomain::Chat, qos_cmd: 16009 },
-    EndpointSpec { path: "/api/e2ee/pc/message/deleteconver", domain: ServiceDomain::Chat, qos_cmd: 16010 },
-    EndpointSpec { path: "/api/e2ee/pc/message/file", domain: ServiceDomain::Chat, qos_cmd: 16005 },
-    EndpointSpec { path: "/api/e2ee/pc/message/forward", domain: ServiceDomain::Chat, qos_cmd: 16012 },
-    EndpointSpec { path: "/api/e2ee/pc/message/gif", domain: ServiceDomain::Chat, qos_cmd: 16011 },
-    EndpointSpec { path: "/api/e2ee/pc/message/link", domain: ServiceDomain::Chat, qos_cmd: 16002 },
-    EndpointSpec { path: "/api/e2ee/pc/message/multi_undo", domain: ServiceDomain::Chat, qos_cmd: 16008 },
-    EndpointSpec { path: "/api/e2ee/pc/message/photo", domain: ServiceDomain::Chat, qos_cmd: 16004 },
-    EndpointSpec { path: "/api/e2ee/pc/message/quote", domain: ServiceDomain::Chat, qos_cmd: 16003 },
-    EndpointSpec { path: "/api/e2ee/pc/message/sms", domain: ServiceDomain::Chat, qos_cmd: 0 },
-    EndpointSpec { path: "/api/e2ee/pc/message/sticker", domain: ServiceDomain::Chat, qos_cmd: 16001 },
-    EndpointSpec { path: "/api/e2ee/pc/message/undo", domain: ServiceDomain::Chat, qos_cmd: 16007 },
-    EndpointSpec { path: "/api/e2ee/pc/t/group/delivered", domain: ServiceDomain::Group, qos_cmd: 16203 },
-    EndpointSpec { path: "/api/e2ee/pc/t/group/seen", domain: ServiceDomain::Group, qos_cmd: 16204 },
-    EndpointSpec { path: "/api/e2ee/pc/t/message/delivered", domain: ServiceDomain::Chat, qos_cmd: 16200 },
-    EndpointSpec { path: "/api/e2ee/pc/t/message/seen", domain: ServiceDomain::Chat, qos_cmd: 16201 },
+    EndpointSpec { path: "/api/e2ee/pc/group/contact", domain: ServiceDomain::GroupE2ee, qos_cmd: 16106 },
+    EndpointSpec { path: "/api/e2ee/pc/group/deleteConv", domain: ServiceDomain::GroupE2ee, qos_cmd: 16110 },
+    EndpointSpec { path: "/api/e2ee/pc/group/deleteMsg", domain: ServiceDomain::GroupE2ee, qos_cmd: 16109 },
+    EndpointSpec { path: "/api/e2ee/pc/group/file", domain: ServiceDomain::GroupE2ee, qos_cmd: 16105 },
+    EndpointSpec { path: "/api/e2ee/pc/group/forward", domain: ServiceDomain::GroupE2ee, qos_cmd: 16112 },
+    EndpointSpec { path: "/api/e2ee/pc/group/gif", domain: ServiceDomain::GroupE2ee, qos_cmd: 16113 },
+    EndpointSpec { path: "/api/e2ee/pc/group/link", domain: ServiceDomain::GroupE2ee, qos_cmd: 16102 },
+    EndpointSpec { path: "/api/e2ee/pc/group/mention", domain: ServiceDomain::GroupE2ee, qos_cmd: 16111 },
+    EndpointSpec { path: "/api/e2ee/pc/group/multiUndoMsg", domain: ServiceDomain::GroupE2ee, qos_cmd: 16108 },
+    EndpointSpec { path: "/api/e2ee/pc/group/photo", domain: ServiceDomain::GroupE2ee, qos_cmd: 16104 },
+    EndpointSpec { path: "/api/e2ee/pc/group/quote", domain: ServiceDomain::GroupE2ee, qos_cmd: 16103 },
+    EndpointSpec { path: "/api/e2ee/pc/group/sms", domain: ServiceDomain::GroupE2ee, qos_cmd: 16100 },
+    EndpointSpec { path: "/api/e2ee/pc/group/sticker", domain: ServiceDomain::GroupE2ee, qos_cmd: 16101 },
+    EndpointSpec { path: "/api/e2ee/pc/group/undoMsg", domain: ServiceDomain::GroupE2ee, qos_cmd: 16107 },
+    EndpointSpec { path: "/api/e2ee/pc/message/contact", domain: ServiceDomain::ChatE2ee, qos_cmd: 16006 },
+    EndpointSpec { path: "/api/e2ee/pc/message/delete", domain: ServiceDomain::ChatE2ee, qos_cmd: 16009 },
+    EndpointSpec { path: "/api/e2ee/pc/message/deleteconver", domain: ServiceDomain::ChatE2ee, qos_cmd: 16010 },
+    EndpointSpec { path: "/api/e2ee/pc/message/file", domain: ServiceDomain::ChatE2ee, qos_cmd: 16005 },
+    EndpointSpec { path: "/api/e2ee/pc/message/forward", domain: ServiceDomain::ChatE2ee, qos_cmd: 16012 },
+    EndpointSpec { path: "/api/e2ee/pc/message/gif", domain: ServiceDomain::ChatE2ee, qos_cmd: 16011 },
+    EndpointSpec { path: "/api/e2ee/pc/message/link", domain: ServiceDomain::ChatE2ee, qos_cmd: 16002 },
+    EndpointSpec { path: "/api/e2ee/pc/message/multi_undo", domain: ServiceDomain::ChatE2ee, qos_cmd: 16008 },
+    EndpointSpec { path: "/api/e2ee/pc/message/photo", domain: ServiceDomain::ChatE2ee, qos_cmd: 16004 },
+    EndpointSpec { path: "/api/e2ee/pc/message/quote", domain: ServiceDomain::ChatE2ee, qos_cmd: 16003 },
+    EndpointSpec { path: "/api/e2ee/pc/message/sms", domain: ServiceDomain::ChatE2ee, qos_cmd: 16000 },
+    EndpointSpec { path: "/api/e2ee/pc/message/sticker", domain: ServiceDomain::ChatE2ee, qos_cmd: 16001 },
+    EndpointSpec { path: "/api/e2ee/pc/message/undo", domain: ServiceDomain::ChatE2ee, qos_cmd: 16007 },
+    EndpointSpec { path: "/api/e2ee/pc/t/group/delivered", domain: ServiceDomain::GroupE2ee, qos_cmd: 16203 },
+    EndpointSpec { path: "/api/e2ee/pc/t/group/seen", domain: ServiceDomain::GroupE2ee, qos_cmd: 16204 },
+    EndpointSpec { path: "/api/e2ee/pc/t/message/delivered", domain: ServiceDomain::ChatE2ee, qos_cmd: 16200 },
+    EndpointSpec { path: "/api/e2ee/pc/t/message/seen", domain: ServiceDomain::ChatE2ee, qos_cmd: 16201 },
     EndpointSpec { path: "/api/enterprise/login/emailPassword", domain: ServiceDomain::Auth, qos_cmd: 11177 },
     EndpointSpec { path: "/api/enterprise/loginEmailPassword", domain: ServiceDomain::Auth, qos_cmd: 0 },
     EndpointSpec { path: "/api/enterprise/profiles", domain: ServiceDomain::Auth, qos_cmd: 12193 },
@@ -296,12 +398,12 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/friend/sendreq", domain: ServiceDomain::Friend, qos_cmd: 11424 },
     EndpointSpec { path: "/api/friend/unblock", domain: ServiceDomain::Friend, qos_cmd: 11433 },
     EndpointSpec { path: "/api/friend/undo", domain: ServiceDomain::Friend, qos_cmd: 11441 },
-    EndpointSpec { path: "/api/friendboard/create", domain: ServiceDomain::Friend, qos_cmd: 12067 },
-    EndpointSpec { path: "/api/friendboard/list", domain: ServiceDomain::Friend, qos_cmd: 12065 },
-    EndpointSpec { path: "/api/friendboard/multi_unpin", domain: ServiceDomain::Friend, qos_cmd: 12069 },
-    EndpointSpec { path: "/api/friendboard/reorder", domain: ServiceDomain::Friend, qos_cmd: 12068 },
-    EndpointSpec { path: "/api/getCloudViewerKey", domain: ServiceDomain::Chat, qos_cmd: 0 },
-    EndpointSpec { path: "/api/getFamilyViewerKey", domain: ServiceDomain::Chat, qos_cmd: 0 },
+    EndpointSpec { path: "/api/friendboard/create", domain: ServiceDomain::FriendBoard, qos_cmd: 12067 },
+    EndpointSpec { path: "/api/friendboard/list", domain: ServiceDomain::FriendBoard, qos_cmd: 12065 },
+    EndpointSpec { path: "/api/friendboard/multi_unpin", domain: ServiceDomain::FriendBoard, qos_cmd: 12069 },
+    EndpointSpec { path: "/api/friendboard/reorder", domain: ServiceDomain::FriendBoard, qos_cmd: 12068 },
+    EndpointSpec { path: "/api/getCloudViewerKey", domain: ServiceDomain::ZCloud, qos_cmd: 0 },
+    EndpointSpec { path: "/api/getFamilyViewerKey", domain: ServiceDomain::ZFamily, qos_cmd: 0 },
     EndpointSpec { path: "/api/gid/decrypt", domain: ServiceDomain::Chat, qos_cmd: 12054 },
     EndpointSpec { path: "/api/gid/encrypt", domain: ServiceDomain::Chat, qos_cmd: 12053 },
     EndpointSpec { path: "/api/group/admins/add", domain: ServiceDomain::Group, qos_cmd: 11814 },
@@ -379,21 +481,21 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/group/upavatar", domain: ServiceDomain::Group, qos_cmd: 11195 },
     EndpointSpec { path: "/api/group/updateinfo", domain: ServiceDomain::Group, qos_cmd: 11188 },
     EndpointSpec { path: "/api/group/upgrade/community", domain: ServiceDomain::Group, qos_cmd: 12180 },
-    EndpointSpec { path: "/api/group/upload/photo", domain: ServiceDomain::Group, qos_cmd: 12652 },
+    EndpointSpec { path: "/api/group/upload/photo", domain: ServiceDomain::UpFile, qos_cmd: 12652 },
     EndpointSpec { path: "/api/group/userctx/multiget", domain: ServiceDomain::Group, qos_cmd: 12607 },
-    EndpointSpec { path: "/api/group/video/file/upload", domain: ServiceDomain::Group, qos_cmd: 12061 },
-    EndpointSpec { path: "/api/group/video/thumb/upload", domain: ServiceDomain::Group, qos_cmd: 12062 },
-    EndpointSpec { path: "/api/group/voice/upload", domain: ServiceDomain::Group, qos_cmd: 12063 },
-    EndpointSpec { path: "/api/group/zcloud-upload/photo", domain: ServiceDomain::Group, qos_cmd: 12672 },
-    EndpointSpec { path: "/api/hiddenconvers/add-remove", domain: ServiceDomain::Chat, qos_cmd: 10049 },
-    EndpointSpec { path: "/api/hiddenconvers/get-all", domain: ServiceDomain::Chat, qos_cmd: 10048 },
-    EndpointSpec { path: "/api/hiddenconvers/reset", domain: ServiceDomain::Chat, qos_cmd: 10051 },
-    EndpointSpec { path: "/api/hiddenconvers/update-pin", domain: ServiceDomain::Chat, qos_cmd: 10050 },
-    EndpointSpec { path: "/api/lan/friends", domain: ServiceDomain::Chat, qos_cmd: 12260 },
-    EndpointSpec { path: "/api/lan/leave", domain: ServiceDomain::Chat, qos_cmd: 12262 },
-    EndpointSpec { path: "/api/lan/samemacs", domain: ServiceDomain::Chat, qos_cmd: 12261 },
-    EndpointSpec { path: "/api/lan/status", domain: ServiceDomain::Chat, qos_cmd: 12264 },
-    EndpointSpec { path: "/api/lan/submit", domain: ServiceDomain::Chat, qos_cmd: 12263 },
+    EndpointSpec { path: "/api/group/video/file/upload", domain: ServiceDomain::File, qos_cmd: 12061 },
+    EndpointSpec { path: "/api/group/video/thumb/upload", domain: ServiceDomain::File, qos_cmd: 12062 },
+    EndpointSpec { path: "/api/group/voice/upload", domain: ServiceDomain::File, qos_cmd: 12063 },
+    EndpointSpec { path: "/api/group/zcloud-upload/photo", domain: ServiceDomain::ZCloudUpFile, qos_cmd: 12672 },
+    EndpointSpec { path: "/api/hiddenconvers/add-remove", domain: ServiceDomain::Conversation, qos_cmd: 10049 },
+    EndpointSpec { path: "/api/hiddenconvers/get-all", domain: ServiceDomain::Conversation, qos_cmd: 10048 },
+    EndpointSpec { path: "/api/hiddenconvers/reset", domain: ServiceDomain::Conversation, qos_cmd: 10051 },
+    EndpointSpec { path: "/api/hiddenconvers/update-pin", domain: ServiceDomain::Conversation, qos_cmd: 10050 },
+    EndpointSpec { path: "/api/lan/friends", domain: ServiceDomain::LanFriend, qos_cmd: 12260 },
+    EndpointSpec { path: "/api/lan/leave", domain: ServiceDomain::LanFriend, qos_cmd: 12262 },
+    EndpointSpec { path: "/api/lan/samemacs", domain: ServiceDomain::LanFriend, qos_cmd: 12261 },
+    EndpointSpec { path: "/api/lan/status", domain: ServiceDomain::LanFriend, qos_cmd: 12264 },
+    EndpointSpec { path: "/api/lan/submit", domain: ServiceDomain::LanFriend, qos_cmd: 12263 },
     EndpointSpec { path: "/api/login/actlistv2", domain: ServiceDomain::Auth, qos_cmd: 11346 },
     EndpointSpec { path: "/api/login/chkUpdate", domain: ServiceDomain::Auth, qos_cmd: 11160 },
     EndpointSpec { path: "/api/login/completeRemoveData", domain: ServiceDomain::Auth, qos_cmd: 11179 },
@@ -418,12 +520,12 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/login/reqqr", domain: ServiceDomain::Auth, qos_cmd: 11133 },
     EndpointSpec { path: "/api/login/setting", domain: ServiceDomain::Auth, qos_cmd: 11329 },
     EndpointSpec { path: "/api/login/ssoSyncMp3", domain: ServiceDomain::Auth, qos_cmd: 12600 },
-    EndpointSpec { path: "/api/media/oneone/list", domain: ServiceDomain::Chat, qos_cmd: 12220 },
-    EndpointSpec { path: "/api/media/oneone/preview", domain: ServiceDomain::Chat, qos_cmd: 12221 },
-    EndpointSpec { path: "/api/media/oneone/remove", domain: ServiceDomain::Chat, qos_cmd: 12222 },
-    EndpointSpec { path: "/api/mediastore/list", domain: ServiceDomain::Chat, qos_cmd: 11841 },
-    EndpointSpec { path: "/api/mediastore/preview", domain: ServiceDomain::Chat, qos_cmd: 11843 },
-    EndpointSpec { path: "/api/mediastore/remove", domain: ServiceDomain::Chat, qos_cmd: 11842 },
+    EndpointSpec { path: "/api/media/oneone/list", domain: ServiceDomain::SendToMeMediaStore, qos_cmd: 12220 },
+    EndpointSpec { path: "/api/media/oneone/preview", domain: ServiceDomain::SendToMeMediaStore, qos_cmd: 12221 },
+    EndpointSpec { path: "/api/media/oneone/remove", domain: ServiceDomain::SendToMeMediaStore, qos_cmd: 12222 },
+    EndpointSpec { path: "/api/mediastore/list", domain: ServiceDomain::MediaStore, qos_cmd: 11841 },
+    EndpointSpec { path: "/api/mediastore/preview", domain: ServiceDomain::MediaStore, qos_cmd: 11843 },
+    EndpointSpec { path: "/api/mediastore/remove", domain: ServiceDomain::MediaStore, qos_cmd: 11842 },
     EndpointSpec { path: "/api/message/asyncfile/msg", domain: ServiceDomain::Chat, qos_cmd: 11777 },
     EndpointSpec { path: "/api/message/asyncfile/upload", domain: ServiceDomain::Chat, qos_cmd: 11776 },
     EndpointSpec { path: "/api/message/cancel_pull_mobile_msg", domain: ServiceDomain::Chat, qos_cmd: 12700 },
@@ -469,7 +571,7 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/message/sharefile", domain: ServiceDomain::File, qos_cmd: 11145 },
     EndpointSpec { path: "/api/message/sharefile_full", domain: ServiceDomain::File, qos_cmd: 11146 },
     EndpointSpec { path: "/api/message/sms", domain: ServiceDomain::Chat, qos_cmd: 11151 },
-    EndpointSpec { path: "/api/message/sticker", domain: ServiceDomain::Sticker, qos_cmd: 11154 },
+    EndpointSpec { path: "/api/message/sticker", domain: ServiceDomain::Chat, qos_cmd: 11154 },
     EndpointSpec { path: "/api/message/sticker/ai/list", domain: ServiceDomain::Sticker, qos_cmd: 12190 },
     EndpointSpec { path: "/api/message/sticker/category/detail", domain: ServiceDomain::Sticker, qos_cmd: 11156 },
     EndpointSpec { path: "/api/message/sticker/category/list", domain: ServiceDomain::Sticker, qos_cmd: 11155 },
@@ -486,13 +588,13 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/message/sticker/tenor/mapping", domain: ServiceDomain::Sticker, qos_cmd: 12015 },
     EndpointSpec { path: "/api/message/typing", domain: ServiceDomain::Chat, qos_cmd: 11144 },
     EndpointSpec { path: "/api/message/undo", domain: ServiceDomain::Chat, qos_cmd: 11281 },
-    EndpointSpec { path: "/api/message/upload/photo", domain: ServiceDomain::File, qos_cmd: 12651 },
+    EndpointSpec { path: "/api/message/upload/photo", domain: ServiceDomain::UpFile, qos_cmd: 12651 },
     EndpointSpec { path: "/api/message/upthumb", domain: ServiceDomain::File, qos_cmd: 11293 },
     EndpointSpec { path: "/api/message/video/file/upload", domain: ServiceDomain::File, qos_cmd: 12058 },
     EndpointSpec { path: "/api/message/video/thumb/upload", domain: ServiceDomain::File, qos_cmd: 12059 },
     EndpointSpec { path: "/api/message/voice/upload", domain: ServiceDomain::File, qos_cmd: 12060 },
     EndpointSpec { path: "/api/message/voicemp3", domain: ServiceDomain::File, qos_cmd: 11148 },
-    EndpointSpec { path: "/api/message/zcloud-upload/photo", domain: ServiceDomain::Chat, qos_cmd: 12671 },
+    EndpointSpec { path: "/api/message/zcloud-upload/photo", domain: ServiceDomain::ZCloudUpFile, qos_cmd: 12671 },
     EndpointSpec { path: "/api/pinconvers/list", domain: ServiceDomain::Conversation, qos_cmd: 12120 },
     EndpointSpec { path: "/api/pinconvers/update", domain: ServiceDomain::Conversation, qos_cmd: 12121 },
     EndpointSpec { path: "/api/pinconvers/updatev2", domain: ServiceDomain::Conversation, qos_cmd: 12122 },
@@ -503,18 +605,18 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/poll/share", domain: ServiceDomain::GroupPoll, qos_cmd: 12085 },
     EndpointSpec { path: "/api/poll/vote", domain: ServiceDomain::GroupPoll, qos_cmd: 12084 },
     EndpointSpec { path: "/api/preloadconvers/get-last-msgs", domain: ServiceDomain::Conversation, qos_cmd: 10053 },
-    EndpointSpec { path: "/api/preloadconvers/get-last-seen", domain: ServiceDomain::Conversation, qos_cmd: 12009 },
-    EndpointSpec { path: "/api/prodcatalog/catalog/create", domain: ServiceDomain::Chat, qos_cmd: 12073 },
-    EndpointSpec { path: "/api/prodcatalog/catalog/delete", domain: ServiceDomain::Chat, qos_cmd: 12079 },
-    EndpointSpec { path: "/api/prodcatalog/catalog/list", domain: ServiceDomain::Chat, qos_cmd: 12038 },
-    EndpointSpec { path: "/api/prodcatalog/catalog/register", domain: ServiceDomain::Chat, qos_cmd: 12031 },
-    EndpointSpec { path: "/api/prodcatalog/catalog/update", domain: ServiceDomain::Chat, qos_cmd: 12078 },
-    EndpointSpec { path: "/api/prodcatalog/product/create", domain: ServiceDomain::Chat, qos_cmd: 12040 },
-    EndpointSpec { path: "/api/prodcatalog/product/delete", domain: ServiceDomain::Chat, qos_cmd: 12042 },
-    EndpointSpec { path: "/api/prodcatalog/product/list", domain: ServiceDomain::Chat, qos_cmd: 12039 },
-    EndpointSpec { path: "/api/prodcatalog/product/mdelete", domain: ServiceDomain::Chat, qos_cmd: 12127 },
-    EndpointSpec { path: "/api/prodcatalog/product/update", domain: ServiceDomain::Chat, qos_cmd: 12041 },
-    EndpointSpec { path: "/api/prodcatalog/product/view", domain: ServiceDomain::Chat, qos_cmd: 12057 },
+    EndpointSpec { path: "/api/preloadconvers/get-last-seen", domain: ServiceDomain::Chat, qos_cmd: 12009 },
+    EndpointSpec { path: "/api/prodcatalog/catalog/create", domain: ServiceDomain::Catalog, qos_cmd: 12073 },
+    EndpointSpec { path: "/api/prodcatalog/catalog/delete", domain: ServiceDomain::Catalog, qos_cmd: 12079 },
+    EndpointSpec { path: "/api/prodcatalog/catalog/list", domain: ServiceDomain::Catalog, qos_cmd: 12038 },
+    EndpointSpec { path: "/api/prodcatalog/catalog/register", domain: ServiceDomain::Catalog, qos_cmd: 12031 },
+    EndpointSpec { path: "/api/prodcatalog/catalog/update", domain: ServiceDomain::Catalog, qos_cmd: 12078 },
+    EndpointSpec { path: "/api/prodcatalog/product/create", domain: ServiceDomain::Catalog, qos_cmd: 12040 },
+    EndpointSpec { path: "/api/prodcatalog/product/delete", domain: ServiceDomain::Catalog, qos_cmd: 12042 },
+    EndpointSpec { path: "/api/prodcatalog/product/list", domain: ServiceDomain::Catalog, qos_cmd: 12039 },
+    EndpointSpec { path: "/api/prodcatalog/product/mdelete", domain: ServiceDomain::Catalog, qos_cmd: 12127 },
+    EndpointSpec { path: "/api/prodcatalog/product/update", domain: ServiceDomain::Catalog, qos_cmd: 12041 },
+    EndpointSpec { path: "/api/prodcatalog/product/view", domain: ServiceDomain::Catalog, qos_cmd: 12057 },
     EndpointSpec { path: "/api/product/upload/photo", domain: ServiceDomain::File, qos_cmd: 12036 },
     EndpointSpec { path: "/api/profile/upavatar", domain: ServiceDomain::Profile, qos_cmd: 11819 },
     EndpointSpec { path: "/api/quickmessage/create", domain: ServiceDomain::QuickMessage, qos_cmd: 12029 },
@@ -522,8 +624,8 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/quickmessage/list", domain: ServiceDomain::QuickMessage, qos_cmd: 12025 },
     EndpointSpec { path: "/api/quickmessage/update", domain: ServiceDomain::QuickMessage, qos_cmd: 12026 },
     EndpointSpec { path: "/api/react/gLastSn", domain: ServiceDomain::Reaction, qos_cmd: 12450 },
-    EndpointSpec { path: "/api/recentsearch/list", domain: ServiceDomain::Chat, qos_cmd: 12125 },
-    EndpointSpec { path: "/api/recentsearch/update", domain: ServiceDomain::Chat, qos_cmd: 12126 },
+    EndpointSpec { path: "/api/recentsearch/list", domain: ServiceDomain::RecentSearch, qos_cmd: 12125 },
+    EndpointSpec { path: "/api/recentsearch/update", domain: ServiceDomain::RecentSearch, qos_cmd: 12126 },
     EndpointSpec { path: "/api/register/", domain: ServiceDomain::Auth, qos_cmd: 0 },
     EndpointSpec { path: "/api/register/getActiveCodeBySms", domain: ServiceDomain::Auth, qos_cmd: 11331 },
     EndpointSpec { path: "/api/register/getActiveCodeByVoice", domain: ServiceDomain::Auth, qos_cmd: 11332 },
@@ -577,7 +679,7 @@ pub const ALL_ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec { path: "/api/social/reuse-avatar", domain: ServiceDomain::Profile, qos_cmd: 12453 },
     EndpointSpec { path: "/api/subtab/seen", domain: ServiceDomain::Chat, qos_cmd: 0 },
     EndpointSpec { path: "/api/suggestconvers/list", domain: ServiceDomain::Conversation, qos_cmd: 11233 },
-    EndpointSpec { path: "/api/sync_action/media", domain: ServiceDomain::Chat, qos_cmd: 0 },
+    EndpointSpec { path: "/api/sync_action/media", domain: ServiceDomain::SyncAction, qos_cmd: 16213 },
     EndpointSpec { path: "/api/syncmsg/confirm", domain: ServiceDomain::Chat, qos_cmd: 12111 },
     EndpointSpec { path: "/api/transfer-sync-v2/request-sync", domain: ServiceDomain::Chat, qos_cmd: 12888 },
     EndpointSpec { path: "/api/transfer/card", domain: ServiceDomain::Chat, qos_cmd: 15220 },
@@ -630,4 +732,109 @@ pub fn lookup_endpoint(path: &str) -> Option<&'static EndpointSpec> {
 
 pub fn endpoint_count() -> usize {
     ALL_ENDPOINTS.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_server_map_all_v3_keys_and_endpoint_domains() {
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        let v3 = serde_json::json!({
+            "chat": ["https://s-chat.zalo.me/"],
+            "chat_e2e": ["https://s-e2e.zalo.me"],
+            "group_e2e": ["https://s-ge2e.zalo.me"],
+            "voice_call": ["https://s-vc.zalo.me"],
+            "boards": ["https://s-boards.zalo.me"],
+            "friendLan": ["https://s-flan.zalo.me"],
+            "media_store_send2me": ["https://s-s2m.zalo.me"],
+            "up_file": ["https://s-up.zalo.me"],
+            "zcloud_up_file": ["https://s-zup.zalo.me"],
+            "friend_board": ["https://s-fb.zalo.me"],
+            "auto_reply": ["https://s-ar.zalo.me"],
+            "quick_message": ["https://s-qm.zalo.me"],
+            "recent_search": ["https://s-rs.zalo.me"],
+            "catalog": ["https://s-cat.zalo.me"],
+            "ai_features": ["https://s-ai.zalo.me"],
+            "zcloud": ["https://s-zcld.zalo.me"],
+            "zfamily": ["https://s-zfml.zalo.me"],
+            "sync_action": ["https://s-sync.zalo.me"],
+            "banner": ["https://s-ban.zalo.me"],
+            "aext": ["https://s-aext.zalo.me"],
+            "group_cloud_message": ["https://s-gcm.zalo.me"]
+        });
+        ep.apply_server_map(&v3, Some(&["wss://ws1.zalo.me".into()]));
+
+        assert_eq!(ep.base_for(ServiceDomain::Chat), "https://s-chat.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::ChatE2ee), "https://s-e2e.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::GroupE2ee), "https://s-ge2e.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::VoiceCall), "https://s-vc.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::Board), "https://s-boards.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::LanFriend), "https://s-flan.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::SendToMeMediaStore), "https://s-s2m.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::UpFile), "https://s-up.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::ZCloudUpFile), "https://s-zup.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::FriendBoard), "https://s-fb.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::AutoReply), "https://s-ar.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::QuickMessage), "https://s-qm.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::RecentSearch), "https://s-rs.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::Catalog), "https://s-cat.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::AiFeatures), "https://s-ai.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::ZCloud), "https://s-zcld.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::ZFamily), "https://s-zfml.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::SyncAction), "https://s-sync.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::Banner), "https://s-ban.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::Aext), "https://s-aext.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::Cloud), "https://s-gcm.zalo.me");
+
+        let e2ee_sms = lookup_endpoint("/api/e2ee/pc/message/sms").unwrap();
+        assert_eq!(e2ee_sms.domain, ServiceDomain::ChatE2ee);
+        assert_eq!(e2ee_sms.qos_cmd, 16000);
+        assert_eq!(
+            lookup_endpoint("/api/e2ee/pc/group/sms").unwrap().domain,
+            ServiceDomain::GroupE2ee
+        );
+        assert_eq!(
+            lookup_endpoint("/api/message/sticker").unwrap().domain,
+            ServiceDomain::Chat
+        );
+        assert_eq!(
+            lookup_endpoint("/api/preloadconvers/get-last-seen").unwrap().domain,
+            ServiceDomain::Chat
+        );
+    }
+
+    #[test]
+    fn test_old_service_endpoints_json_deserializes_with_defaults() {
+        let old_json = serde_json::json!({
+            "base_domain": "zalo.me",
+            "auth": "https://wpa.zalo.me",
+            "chat": "https://chat-wpa.zalo.me",
+            "group": "https://group-wpa.zalo.me",
+            "group_poll": "https://group-wpa.zalo.me",
+            "friend": "https://friend-wpa.zalo.me",
+            "profile": "https://profile-wpa.zalo.me",
+            "sticker": "https://sticker-wpa.zalo.me",
+            "file": "https://files-wpa.zalo.me",
+            "media_store": "https://media-wpa.zalo.me",
+            "voice_call": "https://voicecall-wpa.zalo.me",
+            "conversation": "https://convers-wpa.api.zalo.me",
+            "group_board": "https://groupboard-wpa.api.zalo.me",
+            "board": "https://board-wpa.api.zalo.me",
+            "label": "https://label-wpa.api.zalo.me",
+            "alias": "https://alias-wpa.api.zalo.me",
+            "lan_friend": "https://friendlan-wpa.api.zalo.me",
+            "cloud": "https://group-cm.api.zalo.me",
+            "reaction": "https://chat-wpa.zalo.me",
+            "send_to_me_media": "https://mediasend2me-wpa.api.zalo.me",
+            "uin": "https://chat.zalo.me",
+            "static_domain": "https://stc-chat.zdn.vn",
+            "ws_urls": [],
+            "overrides": {}
+        });
+        let ep: ServiceEndpoints = serde_json::from_value(old_json).unwrap();
+        assert_eq!(ep.base_for(ServiceDomain::ChatE2ee), "https://chat-wpa.zalo.me");
+        assert_eq!(ep.base_for(ServiceDomain::GroupE2ee), "https://group-wpa.zalo.me");
+    }
 }

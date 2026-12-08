@@ -65,6 +65,8 @@ export const step = (action, from, to) => {
       return from.alicePendingPreKey
         ? "Alice sends PreKey message"
         : "Alice sends Signal message";
+    case "AliceReinitSession":
+      return "Alice starts a fresh X3DH session";
     case "BobSend":
       return "Bob sends reply";
     case "BobRecvPreKey":

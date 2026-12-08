@@ -37,6 +37,16 @@ pub struct InboundEnvelope {
     pub event_id: Option<i64>,
 }
 
+/// Full decoded server frame metadata preserving outer/inner `error_code`, `error_message`, and `eventId`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecodedServerFrame {
+    pub frame: WireFrame,
+    pub new_cipher_key: Option<String>,
+    pub error_code: i32,
+    pub error_message: Option<String>,
+    pub event_id: Option<i64>,
+}
+
 impl WireFrame {
     pub fn new(cmd: i32, data: Value) -> Self {
         Self {
@@ -94,19 +104,38 @@ impl WireFrame {
         })
     }
 
-    /// Decode an inbound server binary frame, decrypting & decompressing if `encrypt` is 1, 2, or 3.
-    pub fn decode_server_frame(bytes: &[u8], cipher_key_b64: Option<&str>) -> Result<(Self, Option<String>)> {
+    /// Decode an inbound server binary frame, returning full envelope metadata alongside the decoded frame.
+    ///
+    /// Handles Zalo's double-envelope convention after decrypting/decompressing `env.data`:
+    /// - If inner `error_code != 0` (e.g. kickout `600`), surfaces the inner error envelope and `error_code`.
+    /// - If inner `error_code == 0` with `"data"` and envelope-only keys, unwraps inner `"data"`.
+    /// - If decrypted JSON has no `"error_code"`, returns it directly (backward-compatible with flat loopback frames).
+    pub fn decode_server_frame_detailed(
+        bytes: &[u8],
+        cipher_key_b64: Option<&str>,
+    ) -> Result<DecodedServerFrame> {
         let raw = Self::decode_raw(bytes)?;
         let env: InboundEnvelope = match serde_json::from_value(raw.data.clone()) {
             Ok(e) => e,
-            Err(_) => return Ok((raw, None)),
+            Err(_) => {
+                return Ok(DecodedServerFrame {
+                    frame: raw,
+                    new_cipher_key: None,
+                    error_code: 0,
+                    error_message: None,
+                    event_id: None,
+                })
+            }
         };
 
         let new_cipher_key = env.key.clone();
         let active_key = new_cipher_key.as_deref().or(cipher_key_b64);
+        let mut error_code = env.error_code;
+        let mut error_message = env.error_message.clone();
+        let mut event_id = env.event_id;
 
         let decoded_data = if env.error_code == 0 {
-            if let Some(s) = env.data.as_str() {
+            let decrypted_val = if let Some(s) = env.data.as_str() {
                 if env.encrypt != encrypt_type::NONE {
                     let pt = decrypt_socket_payload(s, env.encrypt, active_key)?;
                     serde_json::from_str(&pt).unwrap_or(Value::String(pt))
@@ -115,6 +144,50 @@ impl WireFrame {
                 }
             } else {
                 env.data
+            };
+
+            if let Some(obj) = decrypted_val.as_object() {
+                if let Some(inner_ec) = obj
+                    .get("error_code")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32)
+                {
+                    let inner_msg = obj
+                        .get("error_message")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if event_id.is_none() {
+                        event_id = obj.get("eventId").and_then(|v| v.as_i64());
+                    }
+                    if inner_ec != 0 {
+                        error_code = inner_ec;
+                        error_message = inner_msg.clone();
+                        let inner_data = obj.get("data").cloned().unwrap_or(Value::Null);
+                        serde_json::json!({
+                            "error_code": inner_ec,
+                            "error_message": inner_msg,
+                            "data": inner_data,
+                        })
+                    } else if let Some(inner_data) = obj.get("data") {
+                        let only_envelope_keys = obj.keys().all(|k| {
+                            matches!(
+                                k.as_str(),
+                                "error_code" | "error_message" | "data" | "eventId" | "encrypt" | "key"
+                            )
+                        });
+                        if only_envelope_keys {
+                            inner_data.clone()
+                        } else {
+                            decrypted_val
+                        }
+                    } else {
+                        decrypted_val
+                    }
+                } else {
+                    decrypted_val
+                }
+            } else {
+                decrypted_val
             }
         } else {
             serde_json::json!({
@@ -124,15 +197,24 @@ impl WireFrame {
             })
         };
 
-        Ok((
-            Self {
+        Ok(DecodedServerFrame {
+            frame: Self {
                 version: raw.version,
                 cmd: raw.cmd,
                 sub_cmd: raw.sub_cmd,
                 data: decoded_data,
             },
             new_cipher_key,
-        ))
+            error_code,
+            error_message,
+            event_id,
+        })
+    }
+
+    /// Decode an inbound server binary frame, decrypting & decompressing if `encrypt` is 1, 2, or 3.
+    pub fn decode_server_frame(bytes: &[u8], cipher_key_b64: Option<&str>) -> Result<(Self, Option<String>)> {
+        let detailed = Self::decode_server_frame_detailed(bytes, cipher_key_b64)?;
+        Ok((detailed.frame, detailed.new_cipher_key))
     }
 
     /// Helper to encode a server-style encrypted frame (for loopback testing).
@@ -196,5 +278,48 @@ mod tests {
         assert_eq!(frame.cmd, signal_cmd::AUTHEN as u16);
         assert_eq!(new_key.as_deref(), Some(key_b64.as_str()));
         assert_eq!(frame.data["uid"], "9001");
+    }
+
+    #[test]
+    fn test_server_frame_double_envelope_unwrap_and_kickout() {
+        use crate::constants::client_type;
+        let key_b64 = B64.encode([0x88u8; 32]);
+
+        let ok_inner = serde_json::json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "data": {"msgs": [{"msgId": "101", "msgType": "webchat", "content": "hi"}]}
+        });
+        let ok_bytes = WireFrame::encode_server_frame(
+            signal_cmd::PUSH_MSG_1_1,
+            1,
+            &ok_inner,
+            encrypt_type::AES_GCM_ZLIB,
+            Some(&key_b64),
+            None,
+        )
+        .unwrap();
+        let detailed = WireFrame::decode_server_frame_detailed(&ok_bytes, Some(&key_b64)).unwrap();
+        assert_eq!(detailed.error_code, 0);
+        assert_eq!(detailed.frame.data["msgs"][0]["msgId"], "101");
+
+        let kick_inner = serde_json::json!({
+            "error_code": client_type::ERR_KICKOUT,
+            "error_message": "Kickout session",
+            "data": {"reason": "other_device"}
+        });
+        let kick_bytes = WireFrame::encode_server_frame(
+            signal_cmd::AUTHEN,
+            1,
+            &kick_inner,
+            encrypt_type::AES_GCM_RAW,
+            Some(&key_b64),
+            None,
+        )
+        .unwrap();
+        let kick_dec = WireFrame::decode_server_frame_detailed(&kick_bytes, Some(&key_b64)).unwrap();
+        assert_eq!(kick_dec.error_code, 600);
+        assert_eq!(kick_dec.frame.data["error_code"], 600);
+        assert_eq!(kick_dec.frame.data["error_message"], "Kickout session");
     }
 }
