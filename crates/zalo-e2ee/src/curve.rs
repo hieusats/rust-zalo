@@ -6,8 +6,8 @@ use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::EdwardsPoint;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use curve25519_dalek::scalar::Scalar;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -145,7 +145,7 @@ pub struct DhKeyPair {
 impl DhKeyPair {
     pub fn generate() -> Self {
         let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
+        SysRng.try_fill_bytes(&mut raw).expect("OS CSPRNG failure");
         Self::from_private(raw)
     }
 

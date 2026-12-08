@@ -9,8 +9,8 @@ use base64::Engine as _;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use prost::Message as ProstMessage;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
@@ -75,8 +75,8 @@ pub struct LocalIdentity {
 
 impl LocalIdentity {
     pub fn generate() -> Self {
-        let mut rng = OsRng;
-        let reg_id = (rng.next_u32() & 0x3FFF).max(1);
+        let mut rng = SysRng;
+        let reg_id = (rng.try_next_u32().expect("OS CSPRNG failure") & 0x3FFF).max(1);
         let dh_identity = DhKeyPair::generate();
         Self {
             registration_id: reg_id,
@@ -1287,10 +1287,11 @@ pub struct GroupSenderKey {
 impl GroupSenderKey {
     /// Generate a fresh Group SenderKey with 16-bit `key_id` (matching Zalo `Uint16Array`) and Curve25519 signing keypair.
     pub fn generate() -> Self {
-        let mut rng = OsRng;
-        let key_id = (rng.next_u32() as u16) as u32;
+        let mut rng = SysRng;
+        let key_id = (rng.try_next_u32().expect("OS CSPRNG failure") as u16) as u32;
         let mut chain_key = [0u8; 32];
-        rng.fill_bytes(&mut chain_key);
+        rng.try_fill_bytes(&mut chain_key)
+            .expect("OS CSPRNG failure");
         let signing = DhKeyPair::generate();
         Self {
             key_id,
@@ -1770,7 +1771,7 @@ impl E2eeEngine {
     /// `IK = Curve25519(SHA-256("${user_id}:${device_id}"))`, `signed_pre_key_id = reg_id + 1`,
     /// and 20 one-time prekeys with IDs `reg_id + 3 ..= reg_id + 22`.
     pub fn from_zalo_seed(user_id: &str, device_id: u32) -> Self {
-        let reg_id = (OsRng.next_u32() & 0x3FFF).max(1);
+        let reg_id = (SysRng.try_next_u32().expect("OS CSPRNG failure") & 0x3FFF).max(1);
         Self::from_zalo_seed_with_reg_id(user_id, device_id, reg_id)
     }
 

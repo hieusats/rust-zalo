@@ -23,7 +23,7 @@ use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression;
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
-use rand::Rng;
+use rand::RngExt;
 use sha1::Sha1;
 use sha2::Sha256;
 use std::collections::BTreeMap;
@@ -89,15 +89,15 @@ fn split_even_odd(s: &str) -> (Vec<char>, Vec<char>) {
 }
 
 pub fn random_hex_string(min_len: usize, max_len: usize) -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let len = if max_len > min_len {
-        rng.gen_range(min_len..=max_len)
+        rng.random_range(min_len..=max_len)
     } else {
         min_len
     };
     const HEX: &[u8] = b"0123456789abcdef";
     (0..len)
-        .map(|_| HEX[rng.gen_range(0..HEX.len())] as char)
+        .map(|_| HEX[rng.random_range(0..HEX.len())] as char)
         .collect()
 }
 
@@ -372,7 +372,7 @@ pub fn encrypt_socket_payload(
             } else {
                 plaintext.as_bytes().to_vec()
             };
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
             let mut iv = [0u8; 16];
             let mut aad = [0u8; 16];
             rng.fill(&mut iv);
@@ -453,7 +453,7 @@ pub fn encrypt_socket_payload_gzip(
             } else {
                 plaintext.as_bytes().to_vec()
             };
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
             let mut iv = [0u8; 16];
             let mut aad = [0u8; 16];
             rng.fill(&mut iv);
@@ -1031,7 +1031,7 @@ impl LocalFieldCipher {
 
     pub fn encrypt_field(&self, plaintext: &str) -> Result<String> {
         let mut iv = [0u8; 16];
-        rand::thread_rng().fill(&mut iv);
+        rand::rng().fill(&mut iv);
         let ct = aes_cbc_encrypt_bytes(&self.key, &iv, plaintext.as_bytes())?;
         Ok(format!("v1:{}:{}", hex::encode(iv), B64.encode(ct)))
     }
