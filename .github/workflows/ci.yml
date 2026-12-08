@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux build headers and shellcheck
         run: |
@@ -42,9 +42,13 @@ jobs:
             pkg-config \
             libfontconfig1-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-0 \
             libwayland-dev \
             libx11-dev \
+            libx11-xcb1 \
             libxcb1-dev \
+            libxcursor1 \
+            libxi6 \
             shellcheck
 
       - name: Install Rust toolchain
@@ -75,16 +79,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Cache tla2tools.jar v1.7.4
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/zalo-tla
           key: tla2tools-v1.7.4
@@ -98,7 +102,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux build, runtime, Xvfb E2E, and packaging dependencies
         run: |
@@ -107,9 +111,13 @@ jobs:
             pkg-config \
             libfontconfig1-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-0 \
             libwayland-dev \
             libx11-dev \
+            libx11-xcb1 \
             libxcb1-dev \
+            libxcursor1 \
+            libxi6 \
             ffmpeg \
             tesseract-ocr \
             tesseract-ocr-vie \
@@ -151,7 +159,7 @@ jobs:
 
       - name: Upload Xvfb proof screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xvfb-proof-screenshots
           path: ${{ runner.temp }}/zalo-ci-proof
@@ -160,7 +168,7 @@ jobs:
 
       - name: Upload Linux release packages
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64-release-packages
           path: dist/

@@ -41,10 +41,10 @@ jobs:
     if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download verified Linux release packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-x86_64-release-packages
           path: dist

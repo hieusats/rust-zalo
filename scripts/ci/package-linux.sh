@@ -206,7 +206,7 @@ Maintainer: hieusats
 Section: net
 Priority: optional
 Installed-Size: ${installed_size_kb}
-Depends: libc6
+Depends: libc6, libfontconfig1, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: ffmpeg, tesseract-ocr, libjxl-tools
 Description: Native Linux Rust port of Zalo PC 26.11.12 (CPUI)
  High-performance native Linux desktop client for Zalo PC 26.11.12
