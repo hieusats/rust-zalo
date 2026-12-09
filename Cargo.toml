@@ -32,7 +32,7 @@ urlencoding = "2"
 
 # Cryptography (Zalo wire crypto + Signal E2EE + DB AES)
 aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
+cbc = { version = "0.2", features = ["alloc"] }
 aes-gcm = "0.10"
 cipher = "0.4"
 md-5 = "0.10"
