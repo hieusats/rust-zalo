@@ -18,14 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use zalo_core::{BenchmarkReport, ZaloEngine};
 use zalo_native::os_linux::SingleInstanceGuard;
 use zalo_native::zaudio::DeviceInventory;
 use zalo_native::zcall::{AudioBackendInfo, NativeModuleStatus};
 use zalo_native::zlogger::{LogChannel, ZaloFileLogger};
-use zalo_net::QrScanResult;
+use zalo_net::{QrScanResult, ZaloApiClient};
 use zalo_protocol::constants::{forward_type, limits, msg_type};
 use zalo_protocol::endpoints::ServiceDomain;
 use zalo_protocol::models::*;
@@ -41,10 +41,14 @@ use crate::theme::{
 };
 
 const THUMB_CACHE_MAX: usize = 128;
+const THUMB_MAX_EDGE: u32 = 640;
+const THUMB_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 pub(crate) const AVATAR_CACHE_MAX: usize = 4096;
+const AVATAR_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 const AVATAR_RENDER_SIDE: u32 = 96;
-const IMAGE_FETCH_CONCURRENCY: usize = 8;
-const AVATAR_DISK_CONCURRENCY: usize = 16;
+const AVATAR_DECODE_MAX_EDGE: u32 = 256;
+const IMAGE_FETCH_CONCURRENCY: usize = 4;
+const AVATAR_DISK_CONCURRENCY: usize = 4;
 pub(crate) const CLOUD_MAX_MSG_ID: &str = "9223372036854775808";
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -55,51 +59,97 @@ pub(crate) enum DownloadOpenMode {
     PhotoViewer { title: String },
 }
 
+fn bitmap_byte_len(bmp: &Bitmap) -> usize {
+    let (w, h) = bmp.size();
+    (w as usize).saturating_mul(h as usize).saturating_mul(4)
+}
+
+struct LruBitmapEntry {
+    bmp: Bitmap,
+    rgba: Option<(Arc<[u8]>, u32, u32)>,
+    bytes: usize,
+    last_used: u64,
+}
+
 pub(crate) struct LruBitmapCache {
     cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
     tick: u64,
-    map: HashMap<String, (Bitmap, Option<(Arc<[u8]>, u32, u32)>, u64)>,
+    map: HashMap<String, LruBitmapEntry>,
 }
 
 impl LruBitmapCache {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub(crate) fn with_byte_budget(cap: usize, max_bytes: usize) -> Self {
         Self {
-            cap: cap.max(8),
+            cap: cap.max(1),
+            max_bytes,
+            total_bytes: 0,
             tick: 0,
             map: HashMap::new(),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     pub(crate) fn get(&mut self, key: &str) -> Option<Bitmap> {
         let entry = self.map.get_mut(key)?;
         self.tick = self.tick.wrapping_add(1);
-        entry.2 = self.tick;
-        Some(entry.0.clone())
+        entry.last_used = self.tick;
+        Some(entry.bmp.clone())
     }
 
     pub(crate) fn get_rgba(&self, key: &str) -> Option<(&[u8], u32, u32)> {
-        let (_, rgba, _) = self.map.get(key)?;
-        let (buf, w, h) = rgba.as_ref()?;
+        let entry = self.map.get(key)?;
+        let (buf, w, h) = entry.rgba.as_ref()?;
         Some((buf.as_ref(), *w, *h))
     }
 
-    fn evict_if_full(&mut self, key: &str) {
-        if self.map.len() >= self.cap && !self.map.contains_key(key) {
-            if let Some(oldest_k) = self
+    fn insert_entry(
+        &mut self,
+        key: String,
+        bmp: Bitmap,
+        rgba: Option<(Arc<[u8]>, u32, u32)>,
+    ) {
+        let entry_bytes = bitmap_byte_len(&bmp)
+            .max(rgba.as_ref().map_or(0, |(buf, _, _)| buf.len()));
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= self.cap
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+        {
+            let Some(oldest_k) = self
                 .map
                 .iter()
-                .min_by_key(|(_, (_, _, t))| *t)
+                .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(k, _)| k.clone())
-            {
-                self.map.remove(&oldest_k);
+            else {
+                break;
+            };
+            if let Some(removed) = self.map.remove(&oldest_k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
         }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.map.insert(
+            key,
+            LruBitmapEntry {
+                bmp,
+                rgba,
+                bytes: entry_bytes,
+                last_used: self.tick,
+            },
+        );
     }
 
     pub(crate) fn insert(&mut self, key: String, bmp: Bitmap) {
-        self.tick = self.tick.wrapping_add(1);
-        self.evict_if_full(&key);
-        self.map.insert(key, (bmp, None, self.tick));
+        self.insert_entry(key, bmp, None);
     }
 
     pub(crate) fn insert_with_rgba(
@@ -110,15 +160,24 @@ impl LruBitmapCache {
         w: u32,
         h: u32,
     ) {
-        self.tick = self.tick.wrapping_add(1);
-        self.evict_if_full(&key);
-        self.map.insert(key, (bmp, Some((rgba, w, h)), self.tick));
+        self.insert_entry(key, bmp, Some((rgba, w, h)));
     }
 
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        self.total_bytes = 0;
         self.tick = 0;
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ConvUiCache {
+    pub(crate) conv_id: String,
+    pub(crate) data_rev: u64,
+    pub(crate) pinned_msgs: Vec<Message>,
+    pub(crate) mfl: zalo_storage::ConvMediaFilesLinks,
+    pub(crate) polls: Vec<Poll>,
+    pub(crate) query_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +242,6 @@ pub(crate) enum AsyncEvent {
         group_id: String,
         raw: Value,
     },
-    OnlineFriendsLoaded(Value),
     FriendRequestsLoaded(Value),
     SentFriendRequestsLoaded(Value),
     BlockedListLoaded(Value),
@@ -231,16 +289,16 @@ pub(crate) enum AsyncEvent {
     },
     AvatarLoaded {
         key: String,
-        rgba: Vec<u8>,
+        bitmap: Bitmap,
+        rgba: Arc<[u8]>,
         w: u32,
         h: u32,
     },
     RemoteImageLoaded {
         key: String,
-        rgba: Vec<u8>,
-        w: u32,
-        h: u32,
+        bitmap: Bitmap,
     },
+    SingleInstanceCommand(String),
     RemoteImageFailed(String),
     RemoteFileDownloaded {
         path: PathBuf,
@@ -303,6 +361,7 @@ pub struct ZaloCpuiApp {
     async_rx: mpsc::UnboundedReceiver<AsyncEvent>,
     sync_task: Option<tokio::task::JoinHandle<()>>,
     ws_relay_task: Option<tokio::task::JoinHandle<()>>,
+    keepalive_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) waker_slot: Arc<Mutex<Option<Waker>>>,
     bootstrapped_net: bool,
     zoom_applied: bool,
@@ -383,6 +442,8 @@ pub struct ZaloCpuiApp {
 
     pub(crate) thumb_cache: LruBitmapCache,
     pub(crate) avatar_cache: LruBitmapCache,
+    pub(crate) conv_ui_cache: ConvUiCache,
+    pub(crate) friend_avatar_cache: (u64, HashMap<String, String>),
     pub(crate) image_fetch_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) avatar_disk_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) avatar_wake_pending: Arc<AtomicBool>,
@@ -413,6 +474,7 @@ pub struct ZaloCpuiApp {
     pub(crate) native_inventory: Vec<NativeModuleStatus>,
     last_frame_instant: Instant,
     last_housekeeping: Instant,
+    last_rss_sample: Option<Instant>,
     smoothed_fps: f32,
     auto_exit_ms: Option<u64>,
     launch_instant: Instant,
@@ -443,6 +505,7 @@ impl ZaloCpuiApp {
             async_rx,
             sync_task: None,
             ws_relay_task: None,
+            keepalive_task: None,
             waker_slot: Arc::new(Mutex::new(None)),
             bootstrapped_net: false,
             zoom_applied: false,
@@ -519,8 +582,10 @@ impl ZaloCpuiApp {
             new_qm_content: String::new(),
             ocr_tool_path: String::new(),
             ocr_tool_output: String::new(),
-            thumb_cache: LruBitmapCache::new(THUMB_CACHE_MAX),
-            avatar_cache: LruBitmapCache::new(AVATAR_CACHE_MAX),
+            thumb_cache: LruBitmapCache::with_byte_budget(THUMB_CACHE_MAX, THUMB_CACHE_MAX_BYTES),
+            avatar_cache: LruBitmapCache::with_byte_budget(AVATAR_CACHE_MAX, AVATAR_CACHE_MAX_BYTES),
+            conv_ui_cache: ConvUiCache::default(),
+            friend_avatar_cache: (0, HashMap::new()),
             image_fetch_sem: Arc::new(tokio::sync::Semaphore::new(IMAGE_FETCH_CONCURRENCY)),
             avatar_disk_sem: Arc::new(tokio::sync::Semaphore::new(AVATAR_DISK_CONCURRENCY)),
             avatar_wake_pending: Arc::new(AtomicBool::new(false)),
@@ -547,6 +612,7 @@ impl ZaloCpuiApp {
             native_inventory: Vec::new(),
             last_frame_instant: Instant::now(),
             last_housekeeping: Instant::now(),
+            last_rss_sample: None,
             smoothed_fps: 60.0,
             auto_exit_ms,
             launch_instant: Instant::now(),
@@ -570,7 +636,44 @@ impl ZaloCpuiApp {
             .unwrap_or(0)
     }
 
+    pub(crate) fn cached_conv_ui(&mut self, conv_id: &str) -> &ConvUiCache {
+        let rev = self.engine.storage.data_rev();
+        if self.conv_ui_cache.conv_id != conv_id || self.conv_ui_cache.data_rev != rev {
+            self.conv_ui_cache.conv_id.clear();
+            self.conv_ui_cache.conv_id.push_str(conv_id);
+            self.conv_ui_cache.data_rev = rev;
+            self.conv_ui_cache.pinned_msgs = self.engine.list_pinned_messages(conv_id);
+            self.conv_ui_cache.mfl = self
+                .engine
+                .storage
+                .list_conv_media_files_links(conv_id, 40)
+                .unwrap_or_default();
+            self.conv_ui_cache.polls = self
+                .engine
+                .storage
+                .list_polls_for_conv(conv_id)
+                .unwrap_or_default();
+            self.conv_ui_cache.query_count = self.conv_ui_cache.query_count.saturating_add(1);
+        }
+        &self.conv_ui_cache
+    }
+
+    pub(crate) fn cached_friend_avatar_urls(&mut self) -> &HashMap<String, String> {
+        let rev = self.engine.storage.data_rev();
+        if self.friend_avatar_cache.0 != rev {
+            let mut map = HashMap::with_capacity(self.engine.friends.len());
+            for f in &self.engine.friends {
+                if !f.avatar_url.is_empty() {
+                    map.insert(f.user_id.clone(), f.avatar_url.clone());
+                }
+            }
+            self.friend_avatar_cache = (rev, map);
+        }
+        &self.friend_avatar_cache.1
+    }
+
     pub(crate) fn build_group_composite_avatar(&mut self, group_id: &str) -> Option<Bitmap> {
+        let _ = self.cached_friend_avatar_urls();
         let group = self.engine.groups.iter().find(|g| g.group_id == group_id)?;
         if !group.avatar_url.trim().is_empty() {
             return None;
@@ -580,11 +683,11 @@ impl ZaloCpuiApp {
             let candidate = if !m.avatar_url.trim().is_empty() {
                 Some(m.avatar_url.as_str())
             } else {
-                self.engine
-                    .friends
-                    .iter()
-                    .find(|f| f.user_id == m.user_id && !f.avatar_url.trim().is_empty())
-                    .map(|f| f.avatar_url.as_str())
+                self.friend_avatar_cache
+                    .1
+                    .get(&m.user_id)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
             };
             if let Some(raw_url) = candidate {
                 if let Some(norm) = normalize_remote_media_url(raw_url) {
@@ -863,6 +966,17 @@ impl ZaloCpuiApp {
             *g = Some(waker.clone());
         }
 
+        if let Some(ref guard) = self.instance_guard {
+            let tx_ipc = self.async_tx.clone();
+            let w_ipc = waker.clone();
+            if let Err(e) = guard.start_listener(move |cmd| {
+                let _ = tx_ipc.send(AsyncEvent::SingleInstanceCommand(cmd));
+                w_ipc.wake();
+            }) {
+                warn!("failed to start event-driven single-instance IPC listener: {e}");
+            }
+        }
+
         let tx_probe = self.async_tx.clone();
         let w_probe = waker.clone();
         self.rt.spawn_blocking(move || {
@@ -907,15 +1021,20 @@ impl ZaloCpuiApp {
         if let Some(h) = self.sync_task.take() {
             h.abort();
         }
+        if let Some(h) = self.keepalive_task.take() {
+            h.abort();
+        }
         self.sync_in_progress = false;
     }
 
-    pub(crate) fn start_live_session_sync(&mut self, waker: Waker) {
-        self.abort_live_tasks();
+    fn restart_realtime_socket(&mut self, waker: Waker) {
+        if let Some(h) = self.ws_relay_task.take() {
+            h.abort();
+        }
         self.engine.start_realtime_socket(&self.rt);
         if let Some(mut ws_rx) = self.engine.ws_rx.take() {
             let tx_ws = self.async_tx.clone();
-            let w_ws = waker.clone();
+            let w_ws = waker;
             self.ws_relay_task = Some(self.rt.spawn(async move {
                 while let Some(ev) = ws_rx.recv().await {
                     if tx_ws.send(AsyncEvent::RealtimeEventReceived(ev)).is_err() {
@@ -925,6 +1044,57 @@ impl ZaloCpuiApp {
                 }
             }));
         }
+    }
+
+    fn restart_keepalive_task(&mut self) {
+        if let Some(h) = self.keepalive_task.take() {
+            h.abort();
+        }
+        if !self.is_live_session() || self.engine.auth_expired {
+            return;
+        }
+        let api = self.engine.api.clone();
+        let tx = self.async_tx.clone();
+        let waker_slot = self.waker_slot.clone();
+        let interval_secs = self
+            .engine
+            .server_config
+            .keepalive_duration_secs
+            .clamp(30, 600);
+        self.keepalive_task = Some(self.rt.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match api.keep_alive().await {
+                    Ok(resp) if ZaloApiClient::is_kickout_response(&resp) => {
+                        warn!("HTTP keepalive returned kickout error_code=600 — expiring session");
+                        let _ = tx.send(AsyncEvent::RealtimeEventReceived(
+                            RealtimeEvent::AuthExpired,
+                        ));
+                        if let Ok(guard) = waker_slot.lock() {
+                            if let Some(w) = guard.as_ref() {
+                                w.wake();
+                            }
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        debug!(interval_secs, "HTTP keepalive succeeded");
+                    }
+                    Err(e) => {
+                        debug!(interval_secs, error = %e, "HTTP keepalive failed");
+                    }
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn start_live_session_sync(&mut self, waker: Waker) {
+        self.abort_live_tasks();
+        self.restart_realtime_socket(waker.clone());
+        self.restart_keepalive_task();
         self.trigger_live_message_sync(waker, false);
     }
 
@@ -1207,7 +1377,6 @@ impl ZaloCpuiApp {
                 (preload_ok, preload_fail),
                 (mget_ok, mget_fail),
                 (cloud_ok, cloud_fail),
-                onl,
                 reqs_in,
                 reqs_out,
                 blocked,
@@ -1223,7 +1392,6 @@ impl ZaloCpuiApp {
                 preload_fut,
                 mget_fut,
                 cloud_fut,
-                api.get_online_friends(),
                 api.get_friend_requests(false),
                 api.get_friend_requests(true),
                 api.get_blocked_list(1, 200),
@@ -1250,7 +1418,6 @@ impl ZaloCpuiApp {
                     }
                 }
             };
-            tally(onl, AsyncEvent::OnlineFriendsLoaded);
             tally(reqs_in, AsyncEvent::FriendRequestsLoaded);
             tally(reqs_out, AsyncEvent::SentFriendRequestsLoaded);
             tally(blocked, AsyncEvent::BlockedListLoaded);
@@ -1354,21 +1521,18 @@ impl ZaloCpuiApp {
         }
     }
 
-    pub(crate) fn trigger_mobile_sync_wakeup(&self) {
-        if !self.is_live_session() {
-            return;
+    pub(crate) fn trigger_mobile_sync_wakeup(&self) -> bool {
+        if !self.is_live_session() || !self.engine.perf.ws_connected {
+            return false;
         }
-        if let Some(ref handle) = self.engine.socket_handle {
-            if let Err(e) = handle.request_mobile_sync() {
-                warn!("request_mobile_sync WS send failed: {e}");
-            }
+        let Some(ref handle) = self.engine.socket_handle else {
+            return false;
+        };
+        if let Err(e) = handle.request_mobile_sync() {
+            warn!("request_mobile_sync WS send failed: {e}");
+            return false;
         }
-        let api = self.engine.api.clone();
-        self.rt.spawn(async move {
-            if let Err(e) = api.request_transfer_sync().await {
-                warn!("request_transfer_sync failed: {e}");
-            }
-        });
+        true
     }
 
     pub(crate) fn request_live_qr(&mut self, waker: Waker) {
@@ -1595,11 +1759,43 @@ impl ZaloCpuiApp {
         if normalize_remote_media_url(path).is_some() {
             return self.get_or_fetch_remote_image(path);
         }
-        let bytes = std::fs::read(path).ok()?;
-        let dec = zalo_native::zimage::decode_bytes_rgba(&bytes).ok()?;
-        let bmp = Bitmap::from_rgba(dec.width, dec.height, dec.rgba)?;
-        self.thumb_cache.insert(path.to_string(), bmp.clone());
-        Some(bmp)
+        if self.inflight_images.contains(path)
+            || should_skip_failed_image(&self.failed_images, path, Instant::now())
+        {
+            return None;
+        }
+        let key = path.to_string();
+        self.inflight_images.insert(key.clone());
+        let tx = self.async_tx.clone();
+        let waker = self.waker();
+        let wake_pending = self.avatar_wake_pending.clone();
+        let sem = self.image_fetch_sem.clone();
+        self.rt.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let path_for_io = key.clone();
+            let dec_res = tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path_for_io)?;
+                let dec = zalo_native::zimage::decode_bytes_rgba_bounded(&bytes, THUMB_MAX_EDGE)?;
+                Bitmap::from_rgba(dec.width, dec.height, dec.rgba)
+                    .ok_or_else(|| anyhow::anyhow!("invalid decoded thumbnail dimensions"))
+            })
+            .await;
+            match dec_res {
+                Ok(Ok(bitmap)) => {
+                    let _ = tx.send(AsyncEvent::RemoteImageLoaded { key, bitmap });
+                }
+                Ok(Err(e)) => {
+                    warn!("local thumbnail decode failed for {key}: {e}");
+                    let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
+                }
+                Err(e) => {
+                    warn!("local thumbnail decode task failed for {key}: {e}");
+                    let _ = tx.send(AsyncEvent::RemoteImageFailed(key));
+                }
+            }
+            wake_coalesced(&wake_pending, &waker);
+        });
+        None
     }
 
     pub(crate) fn get_or_fetch_remote_avatar(&mut self, url: &str) -> Option<Bitmap> {
@@ -1626,18 +1822,31 @@ impl ZaloCpuiApp {
                 if let Ok(cached_bytes) = tokio::fs::read(&disk_path).await {
                     if !cached_bytes.is_empty() {
                         let dec_res = tokio::task::spawn_blocking(move || {
-                            let dec = zalo_native::zimage::decode_bytes_rgba(&cached_bytes)?;
-                            prepare_circular_avatar_rgba(
+                            let dec = zalo_native::zimage::decode_bytes_rgba_bounded(
+                                &cached_bytes,
+                                AVATAR_DECODE_MAX_EDGE,
+                            )?;
+                            let (rgba, w, h) = prepare_circular_avatar_rgba(
                                 &dec.rgba,
                                 dec.width,
                                 dec.height,
                                 AVATAR_RENDER_SIDE,
                             )
-                            .ok_or_else(|| anyhow::anyhow!("invalid circular avatar dimensions"))
+                            .ok_or_else(|| anyhow::anyhow!("invalid circular avatar dimensions"))?;
+                            let arc: Arc<[u8]> = rgba.into();
+                            let bitmap = Bitmap::from_rgba(w, h, Arc::clone(&arc))
+                                .ok_or_else(|| anyhow::anyhow!("invalid circular avatar bitmap"))?;
+                            Ok::<_, anyhow::Error>((bitmap, arc, w, h))
                         })
                         .await;
-                        if let Ok(Ok((rgba, w, h))) = dec_res {
-                            let _ = tx.send(AsyncEvent::AvatarLoaded { key, rgba, w, h });
+                        if let Ok(Ok((bitmap, rgba, w, h))) = dec_res {
+                            let _ = tx.send(AsyncEvent::AvatarLoaded {
+                                key,
+                                bitmap,
+                                rgba,
+                                w,
+                                h,
+                            });
                             wake_coalesced(&wake_pending, &waker);
                             return;
                         }
@@ -1649,22 +1858,36 @@ impl ZaloCpuiApp {
             match api.download_bytes(&key).await {
                 Ok(bytes) => {
                     let dec_res = tokio::task::spawn_blocking(move || {
-                        let res = zalo_native::zimage::decode_bytes_rgba(&bytes).and_then(|dec| {
-                            prepare_circular_avatar_rgba(
+                        let res = zalo_native::zimage::decode_bytes_rgba_bounded(
+                            &bytes,
+                            AVATAR_DECODE_MAX_EDGE,
+                        )
+                        .and_then(|dec| {
+                            let (rgba, w, h) = prepare_circular_avatar_rgba(
                                 &dec.rgba,
                                 dec.width,
                                 dec.height,
                                 AVATAR_RENDER_SIDE,
                             )
-                            .ok_or_else(|| anyhow::anyhow!("invalid circular avatar dimensions"))
+                            .ok_or_else(|| anyhow::anyhow!("invalid circular avatar dimensions"))?;
+                            let arc: Arc<[u8]> = rgba.into();
+                            let bitmap = Bitmap::from_rgba(w, h, Arc::clone(&arc))
+                                .ok_or_else(|| anyhow::anyhow!("invalid circular avatar bitmap"))?;
+                            Ok((bitmap, arc, w, h))
                         });
                         (bytes, res)
                     })
                     .await;
                     match dec_res {
-                        Ok((raw_bytes, Ok((rgba, w, h)))) => {
+                        Ok((raw_bytes, Ok((bitmap, rgba, w, h)))) => {
                             let _ = write_file_atomic(&disk_path, &raw_bytes).await;
-                            let _ = tx.send(AsyncEvent::AvatarLoaded { key, rgba, w, h });
+                            let _ = tx.send(AsyncEvent::AvatarLoaded {
+                                key,
+                                bitmap,
+                                rgba,
+                                w,
+                                h,
+                            });
                         }
                         Ok((_, Err(e))) => {
                             warn!("remote avatar decode failed for {key}: {e}");
@@ -1707,17 +1930,15 @@ impl ZaloCpuiApp {
             match api.download_bytes(&key).await {
                 Ok(bytes) => {
                     let dec_res = tokio::task::spawn_blocking(move || {
-                        zalo_native::zimage::decode_bytes_rgba(&bytes)
+                        let dec =
+                            zalo_native::zimage::decode_bytes_rgba_bounded(&bytes, THUMB_MAX_EDGE)?;
+                        Bitmap::from_rgba(dec.width, dec.height, dec.rgba)
+                            .ok_or_else(|| anyhow::anyhow!("invalid decoded image dimensions"))
                     })
                     .await;
                     match dec_res {
-                        Ok(Ok(dec)) => {
-                            let _ = tx.send(AsyncEvent::RemoteImageLoaded {
-                                key,
-                                rgba: dec.rgba,
-                                w: dec.width,
-                                h: dec.height,
-                            });
+                        Ok(Ok(bitmap)) => {
+                            let _ = tx.send(AsyncEvent::RemoteImageLoaded { key, bitmap });
                         }
                         Ok(Err(e)) => {
                             warn!("remote image decode failed for {key}: {e}");
@@ -1757,11 +1978,22 @@ impl ZaloCpuiApp {
             .chars()
             .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
             .collect();
-        let dest = dl_dir.join(if safe_name.is_empty() {
+        let unique_name = if safe_name.is_empty() {
             format!("zalo_file_{}", chrono::Utc::now().timestamp_millis())
+        } else if matches!(open_mode, DownloadOpenMode::PhotoViewer { .. }) {
+            if let Some(ref mid) = msg_id.as_deref().filter(|s| !s.is_empty()) {
+                if safe_name.contains(mid) {
+                    safe_name
+                } else {
+                    format!("{mid}_{safe_name}")
+                }
+            } else {
+                safe_name
+            }
         } else {
             safe_name
-        });
+        };
+        let dest = dl_dir.join(unique_name);
         let api = self.engine.api.clone();
         let tx = self.async_tx.clone();
         let w = ui.waker();
@@ -2131,6 +2363,15 @@ impl ZaloCpuiApp {
                             return;
                         };
                         let img_dims = msg.attachment.as_ref().and_then(|a| a.width.zip(a.height));
+                        let photo_bundle = msg.attachment.as_ref().and_then(|a| {
+                            let gid = a.group_layout_id.as_ref().filter(|s| !s.is_empty())?;
+                            let total = a.total_item_in_group.filter(|&t| t > 1)?;
+                            Some(PhotoBundleMeta {
+                                group_layout_id: gid.clone(),
+                                id_in_group: a.id_in_group.unwrap_or(0),
+                                total_item_in_group: total,
+                            })
+                        });
                         let fpath = PathBuf::from(lp);
                         self.rt.spawn(async move {
                             let res = match tokio::fs::read(&fpath).await {
@@ -2143,9 +2384,16 @@ impl ZaloCpuiApp {
                                     let (img_w, img_h) = img_dims.unwrap_or_else(|| {
                                         image::image_dimensions(&fpath).unwrap_or((0, 0))
                                     });
-                                    api.send_photo_multipart(
-                                        &target_cid, is_group, &fname, bytes, img_w, img_h, "",
+                                    api.send_photo_multipart_with_bundle(
+                                        &target_cid,
+                                        is_group,
+                                        &fname,
+                                        bytes,
+                                        img_w,
+                                        img_h,
+                                        "",
                                         client_id,
+                                        photo_bundle.as_ref(),
                                     )
                                     .await
                                 }
@@ -2292,6 +2540,46 @@ impl ZaloCpuiApp {
         }
     }
 
+    pub(crate) fn send_attachments_batch_and_sync(
+        &mut self,
+        conv_id: &str,
+        paths: &[PathBuf],
+        ui: &mut Ui<'_>,
+    ) {
+        let is_image_flags: Vec<bool> = paths
+            .iter()
+            .map(|p| {
+                let head = std::fs::read(p)
+                    .map(|b| b.into_iter().take(16).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                zalo_native::zfile::detect_mime(p, &head).starts_with("image/")
+            })
+            .collect();
+        let image_count = is_image_flags.iter().filter(|&&v| v).count();
+        let shared_gid = if image_count > 1 {
+            Some(zalo_core::engine::next_unique_msg_ms_id().to_string())
+        } else {
+            None
+        };
+        let mut img_idx = 0u32;
+        for (p, &is_img) in paths.iter().zip(is_image_flags.iter()) {
+            let bundle = if is_img {
+                shared_gid.as_ref().map(|gid| {
+                    let meta = PhotoBundleMeta {
+                        group_layout_id: gid.clone(),
+                        id_in_group: img_idx,
+                        total_item_in_group: image_count as u32,
+                    };
+                    img_idx += 1;
+                    meta
+                })
+            } else {
+                None
+            };
+            self.send_attachment_with_bundle_and_sync(conv_id, p, false, bundle.as_ref(), ui);
+        }
+    }
+
     pub(crate) fn send_attachment_and_sync(
         &mut self,
         conv_id: &str,
@@ -2299,8 +2587,22 @@ impl ZaloCpuiApp {
         is_doodle: bool,
         ui: &mut Ui<'_>,
     ) {
+        self.send_attachment_with_bundle_and_sync(conv_id, path, is_doodle, None, ui);
+    }
+
+    pub(crate) fn send_attachment_with_bundle_and_sync(
+        &mut self,
+        conv_id: &str,
+        path: &Path,
+        is_doodle: bool,
+        photo_bundle: Option<&PhotoBundleMeta>,
+        ui: &mut Ui<'_>,
+    ) {
         let lang = self.engine.settings.language;
-        match self.engine.send_attachment_message(conv_id, path, is_doodle) {
+        match self
+            .engine
+            .send_attachment_message_with_bundle(conv_id, path, is_doodle, photo_bundle)
+        {
             Ok(sent) => {
                 self.jump_to_bottom_requested = true;
                 let fname = path
@@ -2345,6 +2647,11 @@ impl ZaloCpuiApp {
                         .cli_msg_id
                         .parse::<i64>()
                         .unwrap_or(sent.timestamp_ms);
+                    let bundle_owned = if is_doodle {
+                        None
+                    } else {
+                        photo_bundle.cloned()
+                    };
 
                     self.rt.spawn(async move {
                         let res = if is_photo {
@@ -2358,9 +2665,16 @@ impl ZaloCpuiApp {
                                     let (img_w, img_h) = img_dims.unwrap_or_else(|| {
                                         image::image_dimensions(&fpath).unwrap_or((0, 0))
                                     });
-                                    api.send_photo_multipart(
-                                        &target_cid, is_group, &fname, bytes, img_w, img_h, "",
+                                    api.send_photo_multipart_with_bundle(
+                                        &target_cid,
+                                        is_group,
+                                        &fname,
+                                        bytes,
+                                        img_w,
+                                        img_h,
+                                        "",
                                         client_id,
+                                        bundle_owned.as_ref(),
                                     )
                                     .await
                                 }
@@ -2580,44 +2894,21 @@ impl ZaloCpuiApp {
                 }
                 ModalAction::RequestMobileSync => {
                     if self.is_live_session() {
-                        if let Some(ref handle) = self.engine.socket_handle {
-                            if let Err(e) = handle.request_mobile_sync() {
-                                warn!("request_mobile_sync WS failed: {e}");
-                            }
+                        if self.trigger_mobile_sync_wakeup() {
+                            ui.toast(bi(
+                                lang,
+                                "Đã gửi yêu cầu đồng bộ tin nhắn từ điện thoại!",
+                                "Requested message sync from phone!",
+                            ))
+                            .success();
+                        } else {
+                            ui.toast(bi(
+                                lang,
+                                "Chưa kết nối WebSocket — đang đồng bộ lịch sử qua HTTP, thử lại khi realtime sẵn sàng.",
+                                "WebSocket not connected yet — syncing history over HTTP; retry once realtime connects.",
+                            ))
+                            .warning();
                         }
-                        let api = self.engine.api.clone();
-                        let tx = self.async_tx.clone();
-                        let w = ui.waker();
-                        self.rt.spawn(async move {
-                            let (text, is_err) =
-                                match check_api_response_ok(api.request_transfer_sync().await) {
-                                    Ok(_) => (
-                                        bi(
-                                            lang,
-                                            "Đã gửi yêu cầu đồng bộ tin nhắn từ điện thoại!",
-                                            "Requested message sync from phone!",
-                                        )
-                                        .to_string(),
-                                        false,
-                                    ),
-                                    Err(e) => {
-                                        warn!("request_transfer_sync failed: {e}");
-                                        (
-                                            format!(
-                                                "{}: {e}",
-                                                bi(
-                                                    lang,
-                                                    "Lỗi yêu cầu đồng bộ điện thoại",
-                                                    "Mobile sync request failed"
-                                                )
-                                            ),
-                                            true,
-                                        )
-                                    }
-                                };
-                            let _ = tx.send(AsyncEvent::ToastNotice { text, is_err });
-                            w.wake();
-                        });
                         let w2 = ui.waker();
                         self.trigger_live_message_sync(w2, true);
                     } else {
@@ -3083,8 +3374,49 @@ impl ZaloCpuiApp {
         while let Ok(ev) = self.async_rx.try_recv() {
             match ev {
                 AsyncEvent::ServerInfoLoaded(Ok(cfg)) => {
+                    let prev_ws_urls = self
+                        .engine
+                        .session
+                        .as_ref()
+                        .map(|s| s.endpoints.ws_urls.clone())
+                        .unwrap_or_default();
+                    let prev_ping_secs = self.engine.server_config.socket_ping_interval_secs;
+                    let prev_keepalive_secs = self.engine.server_config.keepalive_duration_secs;
+                    let prev_establish_ms = self.engine.server_config.establish_timeout_ms;
+                    let prev_authen_ms = self.engine.server_config.authen_timeout_ms;
+
                     self.engine.server_config = cfg;
                     self.engine.sync_endpoints_from_api();
+
+                    if self.is_live_session() && !self.engine.auth_expired {
+                        let new_ws_urls = self.engine.api.current_ws_urls();
+                        let ws_urls_changed =
+                            !new_ws_urls.is_empty() && new_ws_urls != prev_ws_urls;
+                        let socket_timing_changed =
+                            self.engine.server_config.socket_ping_interval_secs != prev_ping_secs
+                                || self.engine.server_config.establish_timeout_ms
+                                    != prev_establish_ms
+                                || self.engine.server_config.authen_timeout_ms != prev_authen_ms;
+                        let keepalive_changed =
+                            self.engine.server_config.keepalive_duration_secs
+                                != prev_keepalive_secs;
+
+                        if (ws_urls_changed || socket_timing_changed)
+                            && !self.engine.perf.ws_connected
+                        {
+                            info!(
+                                ws_urls_changed,
+                                socket_timing_changed,
+                                ping_secs = self.engine.server_config.socket_ping_interval_secs,
+                                "Restarting realtime socket after ServerInfoLoaded refresh"
+                            );
+                            self.restart_realtime_socket(ui.waker());
+                        }
+                        if keepalive_changed || self.keepalive_task.is_none() {
+                            self.restart_keepalive_task();
+                        }
+                    }
+
                     if self.engine.qr_session.is_none() {
                         self.login_status = bi(
                             lang,
@@ -3224,42 +3556,6 @@ impl ZaloCpuiApp {
                         if let Err(e) = self.engine.ingest_group_members_profiles(&group_id, &raw) {
                             warn!("ingest_group_members_profiles({group_id}) failed: {e}");
                         }
-                    }
-                }
-                AsyncEvent::OnlineFriendsLoaded(raw) => {
-                    if let Some(arr) = raw["data"]["onlines"]
-                        .as_array()
-                        .or_else(|| raw["data"].as_array())
-                    {
-                        let online_ids: HashSet<String> = arr
-                            .iter()
-                            .filter_map(|v| {
-                                v["userId"]
-                                    .as_str()
-                                    .map(str::to_string)
-                                    .or_else(|| v["userId"].as_i64().map(|n| n.to_string()))
-                                    .or_else(|| v["userId"].as_u64().map(|n| n.to_string()))
-                                    .or_else(|| v.as_str().map(str::to_string))
-                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-                            })
-                            .collect();
-                        for f in &mut self.engine.friends {
-                            let next = online_ids.contains(&f.user_id);
-                            if f.is_online != next {
-                                f.is_online = next;
-                                let _ = self.engine.storage.upsert_friend(f);
-                            }
-                        }
-                        for c in &mut self.engine.conversations {
-                            if !c.is_group && !c.is_cloud {
-                                let next = online_ids.contains(&c.id);
-                                if c.is_online != next {
-                                    c.is_online = next;
-                                    let _ = self.engine.storage.upsert_conversation(c);
-                                }
-                            }
-                        }
-                        self.engine.sort_contacts_and_groups();
                     }
                 }
                 AsyncEvent::FriendRequestsLoaded(raw) => {
@@ -3531,20 +3827,24 @@ impl ZaloCpuiApp {
                     ))
                     .success();
                 }
-                AsyncEvent::AvatarLoaded { key, rgba, w, h } => {
+                AsyncEvent::AvatarLoaded {
+                    key,
+                    bitmap,
+                    rgba,
+                    w,
+                    h,
+                } => {
                     self.inflight_images.remove(&key);
                     self.failed_images.remove(&key);
-                    let arc: Arc<[u8]> = rgba.into();
-                    if let Some(bmp) = Bitmap::from_rgba(w, h, Arc::clone(&arc)) {
-                        self.avatar_cache.insert_with_rgba(key, bmp, arc, w, h);
-                    }
+                    self.avatar_cache.insert_with_rgba(key, bitmap, rgba, w, h);
                 }
-                AsyncEvent::RemoteImageLoaded { key, rgba, w, h } => {
+                AsyncEvent::RemoteImageLoaded { key, bitmap } => {
                     self.inflight_images.remove(&key);
                     self.failed_images.remove(&key);
-                    if let Some(bmp) = Bitmap::from_rgba(w, h, rgba) {
-                        self.thumb_cache.insert(key, bmp);
-                    }
+                    self.thumb_cache.insert(key, bitmap);
+                }
+                AsyncEvent::SingleInstanceCommand(cmd) => {
+                    self.handle_deep_link(&cmd);
                 }
                 AsyncEvent::RemoteImageFailed(key) => {
                     self.inflight_images.remove(&key);
@@ -3609,8 +3909,9 @@ impl ZaloCpuiApp {
                             } else {
                                 title
                             };
-                            self.photo_viewer.open_file_with_carousel(
+                            self.photo_viewer.apply_remote_entry_downloaded(
                                 ui,
+                                msg_id.as_deref(),
                                 &path,
                                 viewer_title,
                                 carousel,
@@ -3648,6 +3949,7 @@ impl ZaloCpuiApp {
                     }
                 }
                 AsyncEvent::RemoteFileDownloadFailed(e) => {
+                    self.photo_viewer.apply_remote_download_failed(&e, lang);
                     ui.toast(format!("{}: {e}", bi(lang, "Lỗi tải tệp", "Download failed")))
                         .danger();
                 }
@@ -3763,7 +4065,11 @@ impl ZaloCpuiApp {
                     .success();
                 }
                 AsyncEvent::RealtimeEventReceived(rt_ev) => {
+                    let is_auth_expired = matches!(rt_ev, RealtimeEvent::AuthExpired);
                     self.engine.handle_realtime_event(rt_ev);
+                    if is_auth_expired {
+                        self.abort_live_tasks();
+                    }
                 }
                 AsyncEvent::ToastNotice { text, is_err } => {
                     if is_err {
@@ -3884,21 +4190,6 @@ impl App for ZaloCpuiApp {
             }
         }
 
-        if std::mem::take(&mut self.minimize_requested) {
-            ui.minimize_window();
-        }
-        if std::mem::take(&mut self.focus_window_requested) {
-            ui.focus_window();
-        }
-
-        if let Some(cmd) = self
-            .instance_guard
-            .as_ref()
-            .and_then(|g| g.poll_incoming_command())
-        {
-            self.handle_deep_link(&cmd);
-        }
-
         if !self.bootstrapped_net {
             let waker = ui.waker();
             self.bootstrap_network_once(waker);
@@ -3911,10 +4202,26 @@ impl App for ZaloCpuiApp {
         self.last_frame_instant = frame_start;
         self.smoothed_fps = self.smoothed_fps * 0.9 + (1.0 / dt).clamp(1.0, 240.0) * 0.1;
         self.engine.perf.fps = self.smoothed_fps;
-        self.engine.perf.rss_mb = zalo_native::os_linux::get_process_rss_mb();
+        if !self.engine.is_logged_in() || self.nav_tab == NavTab::Tools {
+            let rss_due = match self.last_rss_sample {
+                None => true,
+                Some(prev) => prev.elapsed() >= Duration::from_secs(1),
+            };
+            if rss_due {
+                self.last_rss_sample = Some(frame_start);
+                self.engine.perf.rss_mb = zalo_native::os_linux::get_process_rss_mb();
+            }
+        }
 
         self.drain_async_events(ui);
         let _ = self.engine.poll_realtime_events();
+
+        if std::mem::take(&mut self.minimize_requested) {
+            ui.minimize_window();
+        }
+        if std::mem::take(&mut self.focus_window_requested) {
+            ui.focus_window();
+        }
 
         if !self.engine.typing_expiries.is_empty() {
             self.engine.prune_expired_typing();
@@ -3922,7 +4229,9 @@ impl App for ZaloCpuiApp {
         }
         if self.last_housekeeping.elapsed() >= Duration::from_secs(5) {
             self.last_housekeeping = Instant::now();
-            self.engine.purge_expired_messages();
+            if self.engine.storage.has_ttl_messages() {
+                self.engine.purge_expired_messages();
+            }
         }
         if self.playing_voice_id.is_some() {
             if !self.engine.audio_player.is_playing() {
@@ -3937,9 +4246,6 @@ impl App for ZaloCpuiApp {
         if !self.engine.is_logged_in() && self.qr_loaded_at.is_some() {
             ui.request_repaint_after(Duration::from_secs(1));
         }
-        if self.instance_guard.is_some() {
-            ui.request_repaint_after(Duration::from_secs(1));
-        }
 
         let total_unread = self.engine.total_unread();
         if total_unread > 0 {
@@ -3951,9 +4257,7 @@ impl App for ZaloCpuiApp {
         let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
         if !dropped.is_empty() {
             if let Some(cid) = self.engine.active_conv_id.clone() {
-                for p in dropped {
-                    self.send_attachment_and_sync(&cid, &p, false, ui);
-                }
+                self.send_attachments_batch_and_sync(&cid, &dropped, ui);
             }
         }
 
@@ -3961,9 +4265,7 @@ impl App for ZaloCpuiApp {
         if let Some(paths) = ui.file_dialog_result("attach_chat") {
             let list: Vec<PathBuf> = paths.to_vec();
             if let Some(cid) = self.engine.active_conv_id.clone() {
-                for p in list {
-                    self.send_attachment_and_sync(&cid, &p, false, ui);
-                }
+                self.send_attachments_batch_and_sync(&cid, &list, ui);
             }
         }
         if let Some([ocr_path]) = ui.file_dialog_result("ocr_pick") {
@@ -4010,6 +4312,22 @@ impl App for ZaloCpuiApp {
                         });
                         w.wake();
                     });
+                }
+                PhotoViewerAction::FetchRemoteEntry { msg_id, url, title } => {
+                    let conv_id = self.engine.active_conv_id.clone();
+                    let fname = if title.trim().is_empty() {
+                        format!("{msg_id}.jpg")
+                    } else {
+                        title.clone()
+                    };
+                    self.download_remote_attachment(
+                        url,
+                        fname,
+                        DownloadOpenMode::PhotoViewer { title },
+                        conv_id,
+                        Some(msg_id),
+                        ui,
+                    );
                 }
             }
         }
@@ -5553,36 +5871,45 @@ pub(crate) fn select_visible_sidebar_conversations(
     hidden_unlocked: bool,
     stub_limit: usize,
 ) -> (Vec<Conversation>, usize) {
-    let mut active = Vec::new();
-    let mut stubs = Vec::new();
+    let mut active: Vec<&Conversation> = Vec::new();
+    let mut stubs: Vec<&Conversation> = Vec::with_capacity(stub_limit.min(convs.len()));
+    let mut total_stubs = 0usize;
     for c in convs {
-        let meta = conv_meta.get(&c.id).cloned().unwrap_or_default();
+        let meta = conv_meta.get(&c.id);
+        let hidden = meta.is_some_and(|m| m.hidden);
+        let is_other_tab = meta.is_some_and(|m| m.is_other_tab);
+        let unread_marked = meta.is_some_and(|m| m.unread_marked);
         let matches = match filter {
-            ConversationFilter::All => !c.archived && !meta.hidden,
-            ConversationFilter::Focused => !c.archived && !meta.hidden && !meta.is_other_tab,
-            ConversationFilter::Other => !c.archived && !meta.hidden && meta.is_other_tab,
-            ConversationFilter::Unread => {
-                !meta.hidden && (c.unread_count > 0 || meta.unread_marked)
-            }
-            ConversationFilter::Groups => !meta.hidden && c.is_group,
-            ConversationFilter::Archived => !meta.hidden && c.archived,
-            ConversationFilter::Hidden => hidden_unlocked && meta.hidden,
+            ConversationFilter::All => !c.archived && !hidden,
+            ConversationFilter::Focused => !c.archived && !hidden && !is_other_tab,
+            ConversationFilter::Other => !c.archived && !hidden && is_other_tab,
+            ConversationFilter::Unread => !hidden && (c.unread_count > 0 || unread_marked),
+            ConversationFilter::Groups => !hidden && c.is_group,
+            ConversationFilter::Archived => !hidden && c.archived,
+            ConversationFilter::Hidden => hidden_unlocked && hidden,
             ConversationFilter::Label(lid) => {
-                !meta.hidden && (c.label_id == Some(lid) || meta.label_ids.contains(&lid))
+                !hidden
+                    && (c.label_id == Some(lid)
+                        || meta.is_some_and(|m| m.label_ids.contains(&lid)))
             }
         };
         if !matches {
             continue;
         }
         if conversation_has_sidebar_activity(c) {
-            active.push(c.clone());
+            active.push(c);
         } else {
-            stubs.push(c.clone());
+            total_stubs += 1;
+            if stubs.len() < stub_limit {
+                stubs.push(c);
+            }
         }
     }
-    let hidden_stub_count = stubs.len().saturating_sub(stub_limit);
-    active.extend(stubs.into_iter().take(stub_limit));
-    (active, hidden_stub_count)
+    let hidden_stub_count = total_stubs.saturating_sub(stub_limit);
+    let mut out = Vec::with_capacity(active.len() + stubs.len());
+    out.extend(active.into_iter().cloned());
+    out.extend(stubs.into_iter().cloned());
+    (out, hidden_stub_count)
 }
 
 pub(crate) fn first_non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -6543,7 +6870,7 @@ mod tests {
             "AVATAR_CACHE_MAX must be >= 512 to prevent sidebar/contacts avatar churn, got {AVATAR_CACHE_MAX}"
         );
 
-        let mut cache = LruBitmapCache::new(AVATAR_CACHE_MAX);
+        let mut cache = LruBitmapCache::with_byte_budget(AVATAR_CACHE_MAX, AVATAR_CACHE_MAX_BYTES);
         for i in 0..512 {
             let bmp = Bitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap();
             cache.insert(format!("https://ava.example/{i}.jpg"), bmp);
@@ -7200,5 +7527,497 @@ mod tests {
         assert!(!claim_coalesced_wake(&pending));
         pending.store(false, Ordering::Release);
         assert!(claim_coalesced_wake(&pending));
+    }
+
+    #[test]
+    fn test_repro_unit2_live_sync_and_mobile_wakeup_zero_404_on_retired_routes() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let enk_b64 = B64.encode([0x5Au8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk_b64).unwrap();
+        let recorded_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_http = recorded_paths.clone();
+
+        let (http_base, http_srv) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = rec_http.clone();
+                    let cipher = cipher_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16384];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let target = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let path = target.split('?').next().unwrap_or("").to_string();
+                        rec.lock().unwrap().push(path.clone());
+
+                        if path == "/api/social/friend/onlines"
+                            || path == "/api/transfer-sync-v2/request-sync"
+                        {
+                            let body = r#"{"error_code":404,"error_message":"Retired"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+
+                        let resp_body = if path == "/api/login/getServerInfo" {
+                            json!({
+                                "error_code": 0,
+                                "data": {
+                                    "settings": { "features": {} }
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            let inner = match path.as_str() {
+                                "/api/social/profile/me" => json!({
+                                    "error_code": 0,
+                                    "data": { "userId": "222135", "displayName": "Test User" }
+                                }),
+                                "/api/social/friend/getfriends" => json!({
+                                    "error_code": 0,
+                                    "data": []
+                                }),
+                                "/api/group/getlg/v4" => json!({
+                                    "error_code": 0,
+                                    "data": { "gridVerMap": {} }
+                                }),
+                                "/api/message/sticker/category/list/v2" => json!({
+                                    "error_code": 0,
+                                    "data": []
+                                }),
+                                _ => json!({
+                                    "error_code": 0,
+                                    "data": {}
+                                }),
+                            };
+                            let ct = cipher.encode_aes(&inner.to_string()).unwrap();
+                            json!({ "error_code": 0, "data": ct }).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (base, task)
+        });
+
+        let dir = TempDirGuard::new("unit2_zero_404_sync");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.auth = http_base.clone();
+        ep.chat = http_base.clone();
+        ep.group = http_base.clone();
+        ep.group_poll = http_base.clone();
+        ep.friend = http_base.clone();
+        ep.profile = http_base.clone();
+        ep.sticker = http_base.clone();
+        ep.file = http_base.clone();
+        ep.media_store = http_base.clone();
+        ep.voice_call = http_base.clone();
+        ep.conversation = http_base.clone();
+        ep.group_board = http_base.clone();
+        ep.board = http_base.clone();
+        ep.label = http_base.clone();
+        ep.alias = http_base.clone();
+        ep.lan_friend = http_base.clone();
+        ep.cloud = http_base.clone();
+        ep.reaction = http_base.clone();
+        ep.quick_message = http_base.clone();
+        ep.send_to_me_media = http_base.clone();
+
+        let session = LoginSession {
+            uid: "222135".into(),
+            zpw_sek: "sek_sync_test".into(),
+            zpw_enk: enk_b64,
+            dkey: None,
+            imei: "imei-sync-test".into(),
+            domain: "zalo.me".into(),
+            cookies: HashMap::from([("zpw_sek".into(), "sek_sync_test".into())]),
+            endpoints: ep,
+            profile: UserProfile {
+                uid: "222135".into(),
+                display_name: "Test User".into(),
+                zalo_name: "Test User".into(),
+                phone: String::new(),
+                avatar_url: String::new(),
+                cover_url: String::new(),
+                status_text: String::new(),
+                gender: 0,
+                dob: String::new(),
+                is_online: true,
+                last_seen_ms: 0,
+            },
+            is_demo: false,
+        };
+        engine.activate_live_session(session, None).unwrap();
+
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert!(
+            !app.trigger_mobile_sync_wakeup(),
+            "trigger_mobile_sync_wakeup must return false when WS is not connected"
+        );
+        assert!(app.trigger_live_message_sync(Waker::new(|| {}), true));
+
+        let mut completed: Option<(String, usize, usize)> = None;
+        for _ in 0..120 {
+            while let Ok(ev) = app.async_rx.try_recv() {
+                if let AsyncEvent::SyncCompleted {
+                    summary,
+                    succeeded,
+                    failed,
+                    ..
+                } = ev
+                {
+                    completed = Some((summary, succeeded, failed));
+                }
+            }
+            if completed.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        std::thread::sleep(Duration::from_millis(120));
+        http_srv.abort();
+
+        let (summary, succeeded, failed) =
+            completed.expect("trigger_live_message_sync must emit AsyncEvent::SyncCompleted");
+        assert_eq!(
+            failed, 0,
+            "live message sync must complete with 0 failed endpoints; summary={summary}"
+        );
+        assert!(succeeded > 0, "expected active sync calls to succeed");
+        assert!(
+            summary.contains("Đồng bộ hoàn tất") || summary.contains("Sync complete"),
+            "expected complete sync summary, got: {summary}"
+        );
+
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert!(
+            !paths.iter().any(|p| p == "/api/social/friend/onlines"),
+            "live sync must NEVER call retired /api/social/friend/onlines; paths={paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "/api/transfer-sync-v2/request-sync"),
+            "mobile sync wakeup must NEVER call retired HTTP /api/transfer-sync-v2/request-sync; paths={paths:?}"
+        );
+    }
+
+    #[test]
+    fn test_lru_bitmap_cache_byte_budget_evicts_oldest_and_bounds_memory() {
+        const MB: usize = 1024 * 1024;
+        let mut cache = LruBitmapCache::with_byte_budget(128, 4 * MB);
+        for i in 0..8 {
+            let bmp = Bitmap::from_rgba(512, 512, vec![i as u8; MB]).unwrap();
+            cache.insert(format!("img_{i}"), bmp);
+        }
+
+        assert!(
+            cache.total_bytes() <= 4 * MB,
+            "byte-bounded cache must stay <= 4 MiB, got {}",
+            cache.total_bytes()
+        );
+        assert_eq!(cache.total_bytes(), 4 * MB);
+        for i in 0..4 {
+            assert!(
+                cache.get(&format!("img_{i}")).is_none(),
+                "oldest entry img_{i} must be evicted under 4 MiB cap"
+            );
+        }
+        for i in 4..8 {
+            assert!(
+                cache.get(&format!("img_{i}")).is_some(),
+                "newest entry img_{i} must remain cached under 4 MiB cap"
+            );
+        }
+    }
+
+    #[test]
+    fn test_conv_ui_cache_and_friend_avatar_cache_hit_and_invalidate_on_rev_or_conv_switch() {
+        let dir = TempDirGuard::new("conv_ui_cache");
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        engine.enter_demo_workspace().unwrap();
+
+        let conv_ids: Vec<String> = engine
+            .conversations
+            .iter()
+            .take(2)
+            .map(|c| c.id.clone())
+            .collect();
+        assert!(conv_ids.len() >= 2, "demo workspace must have >= 2 conversations");
+        let c1 = conv_ids[0].clone();
+        let c2 = conv_ids[1].clone();
+        let pin_target_id = engine
+            .messages_by_conv
+            .get(&c1)
+            .and_then(|msgs| msgs.iter().find(|m| !m.is_pinned))
+            .map(|m| m.msg_id.clone())
+            .expect("first demo conversation must have at least one unpinned message");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let q1 = app.cached_conv_ui(&c1).query_count;
+        let q2 = app.cached_conv_ui(&c1).query_count;
+        assert_eq!(q1, 1, "first cached_conv_ui call must query SQLite once");
+        assert_eq!(
+            q2, 1,
+            "second cached_conv_ui call with unchanged (conv_id, data_rev) must hit cache without re-querying SQLite"
+        );
+
+        app.engine.toggle_pin_message(&c1, &pin_target_id);
+        let cache_after_pin = app.cached_conv_ui(&c1);
+        assert_eq!(
+            cache_after_pin.query_count, 2,
+            "pinning a message must invalidate ConvUiCache"
+        );
+        assert!(
+            cache_after_pin
+                .pinned_msgs
+                .iter()
+                .any(|m| m.msg_id == pin_target_id),
+            "refreshed ConvUiCache must immediately reflect newly pinned message"
+        );
+
+        let poll = Poll {
+            id: "poll_cache_test".into(),
+            conv_id: c1.clone(),
+            question: "Cache invalidation?".into(),
+            creator_id: "u1".into(),
+            creator_name: "Test".into(),
+            options: vec![PollOption {
+                id: "o1".into(),
+                text: "Yes".into(),
+                voter_ids: vec![],
+            }],
+            allow_multi_choice: false,
+            anonymous: false,
+            closed: false,
+            created_ms: 1_700_000_000_000,
+            expire_ms: None,
+        };
+        app.engine.storage.upsert_poll(&poll).unwrap();
+        let cache_after_poll = app.cached_conv_ui(&c1);
+        assert_eq!(
+            cache_after_poll.query_count, 3,
+            "upserting a poll must invalidate ConvUiCache"
+        );
+        assert!(
+            cache_after_poll.polls.iter().any(|p| p.id == "poll_cache_test"),
+            "refreshed ConvUiCache must immediately include newly upserted poll"
+        );
+
+        let media_msg = Message {
+            msg_id: "m_cache_media".into(),
+            cli_msg_id: "cli_cache_media".into(),
+            conv_id: c1.clone(),
+            from_uid: "u1".into(),
+            sender_name: "Test".into(),
+            msg_type: zalo_protocol::constants::msg_type::PHOTO,
+            content: String::new(),
+            timestamp_ms: 1_700_000_001_000,
+            status: zalo_protocol::constants::msg_type::STATUS_SENT,
+            is_outgoing: true,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: Some(Attachment {
+                id: "att_cache_media".into(),
+                name: "photo.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                size_bytes: 12345,
+                local_path: None,
+                url: Some("https://cdn.zalo.me/cache_media.jpg".into()),
+                thumb_url: None,
+                width: Some(800),
+                height: Some(600),
+                duration_secs: None,
+                ocr_text: None,
+                transfer_progress: None,
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
+            }),
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        };
+        app.engine.storage.upsert_message(&media_msg).unwrap();
+        let cache_after_media = app.cached_conv_ui(&c1);
+        assert_eq!(
+            cache_after_media.query_count, 4,
+            "upserting a media message must invalidate ConvUiCache"
+        );
+        assert!(
+            cache_after_media
+                .mfl
+                .media
+                .iter()
+                .any(|img| img.media_id == "att_cache_media"),
+            "refreshed ConvUiCache must immediately include newly upserted media in mfl"
+        );
+
+        let cache_c2 = app.cached_conv_ui(&c2);
+        assert_eq!(
+            cache_c2.query_count, 5,
+            "switching conv_id must refresh ConvUiCache"
+        );
+        assert!(
+            !cache_c2.polls.iter().any(|p| p.id == "poll_cache_test"),
+            "ConvUiCache for c2 must not leak c1 polls"
+        );
+
+        let _ = app.cached_friend_avatar_urls();
+        let rev_before = app.friend_avatar_cache.0;
+        let _ = app.cached_friend_avatar_urls();
+        assert_eq!(
+            app.friend_avatar_cache.0, rev_before,
+            "friend_avatar_cache must stay pinned to current data_rev"
+        );
+
+        let new_friend = Friend {
+            user_id: "u_cache_ava".into(),
+            display_name: "Avatar Cache Test".into(),
+            alias: None,
+            phone: String::new(),
+            avatar_url: "https://ava.example/new_friend.jpg".into(),
+            status_text: String::new(),
+            is_online: false,
+            last_online_ms: 0,
+            is_close_friend: false,
+            is_blocked: false,
+        };
+        app.engine.storage.upsert_friend(&new_friend).unwrap();
+        app.engine.friends.push(new_friend);
+        let urls = app.cached_friend_avatar_urls();
+        assert_eq!(
+            urls.get("u_cache_ava").map(String::as_str),
+            Some("https://ava.example/new_friend.jpg"),
+            "friend_avatar_cache must refresh immediately after friend mutation"
+        );
+    }
+
+    #[test]
+    fn test_local_thumb_loads_asynchronously_and_bounded_off_ui_thread() {
+        let dir = TempDirGuard::new("async_local_thumb");
+        let img_path = dir.0.join("large_2400x1800.jpg");
+        {
+            let img = image::RgbImage::from_fn(2400, 1800, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70);
+            enc.encode_image(&img).unwrap();
+            std::fs::write(&img_path, out.into_inner()).unwrap();
+        }
+
+        let mut engine = ZaloEngine::initialize(dir.0.clone(), None).unwrap();
+        engine.suppress_os_side_effects = true;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = ZaloCpuiApp::new(
+            engine,
+            rt.handle().clone(),
+            false,
+            NavTab::Chats,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let path_str = img_path.to_string_lossy().to_string();
+        assert!(
+            app.get_or_load_thumb(&path_str).is_none(),
+            "local disk thumbnail miss must return None immediately and decode off the UI thread"
+        );
+        assert!(app.inflight_images.contains(&path_str));
+
+        let mut loaded_bmp: Option<Bitmap> = None;
+        for _ in 0..100 {
+            while let Ok(ev) = app.async_rx.try_recv() {
+                if let AsyncEvent::RemoteImageLoaded { key, bitmap } = ev {
+                    if key == path_str {
+                        loaded_bmp = Some(bitmap);
+                    }
+                }
+            }
+            if loaded_bmp.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let bmp = loaded_bmp.expect("background task must emit AsyncEvent::RemoteImageLoaded");
+        assert_eq!(
+            bmp.size(),
+            (640, 480),
+            "async local thumbnail must be bounded to THUMB_MAX_EDGE (640px)"
+        );
     }
 }

@@ -3410,6 +3410,7 @@ mod tests {
                 1,
                 serde_json::json!({
                     "error_code": 0,
+                    "key": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x22u8; 32]),
                     "data": { "uid": "u_sync_1" }
                 }),
             );
@@ -3478,7 +3479,10 @@ mod tests {
         handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(handle.request_mobile_sync().is_ok());
+        assert!(
+            handle.request_mobile_sync().is_err(),
+            "request_mobile_sync must report closed socket channel cleanly without panicking"
+        );
     }
 
     #[tokio::test]
@@ -3968,5 +3972,1374 @@ mod tests {
         assert_eq!(tsync.0, "GET");
         assert_eq!(tsync.2["reqId"], 9999);
         assert_eq!(tsync.2["data"], "sync_payload");
+    }
+
+    #[tokio::test]
+    async fn test_ws_post_101_close_3002_backoff_max_retries_and_endpoint_stickiness() {
+        use futures_util::SinkExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a0 = l0.local_addr().unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+
+        let ep0_accepts = Arc::new(AtomicUsize::new(0));
+        let ep1_accepts = Arc::new(AtomicUsize::new(0));
+        let ep0_times: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ep0_cnt = ep0_accepts.clone();
+        let ep0_ts = ep0_times.clone();
+        let srv0 = tokio::spawn(async move {
+            while let Ok((stream, _)) = l0.accept().await {
+                ep0_cnt.fetch_add(1, Ordering::SeqCst);
+                ep0_ts.lock().unwrap().push(Instant::now());
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _ = ws
+                        .send(WsMsg::Close(Some(CloseFrame {
+                            code: CloseCode::Library(3002),
+                            reason: "NOT_FOUND_WORKER".into(),
+                        })))
+                        .await;
+                }
+            }
+        });
+
+        let ep1_cnt = ep1_accepts.clone();
+        let srv1 = tokio::spawn(async move {
+            while let Ok((stream, _)) = l1.accept().await {
+                ep1_cnt.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _ = ws
+                        .send(WsMsg::Close(Some(CloseFrame {
+                            code: CloseCode::Library(3002),
+                            reason: "NOT_FOUND_WORKER".into(),
+                        })))
+                        .await;
+                }
+            }
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![format!("ws://{a0}/ws"), format!("ws://{a1}/ws")],
+                cookie_header: "zpw_sek=test".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(2),
+            }
+            .with_backoff_ms(vec![60, 220, 500])
+            .with_rotate_after_failures(3),
+        );
+
+        let terminated = tokio::time::timeout(Duration::from_secs(3), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await;
+
+        handle.shutdown();
+        srv0.abort();
+        srv1.abort();
+
+        assert!(
+            terminated.is_ok(),
+            "post-101 close(3002) with max_retries=Some(2) must stop instead of looping forever"
+        );
+        assert_eq!(
+            ep0_accepts.load(Ordering::SeqCst),
+            3,
+            "expected 3 total attempts (1 initial + 2 retries) on ep0 without rotating early"
+        );
+        assert_eq!(
+            ep1_accepts.load(Ordering::SeqCst),
+            0,
+            "ep0 must remain sticky while consecutive failures < rotate_after_failures (3)"
+        );
+
+        let times = ep0_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 3);
+        let gap1 = times[1].duration_since(times[0]);
+        let gap2 = times[2].duration_since(times[1]);
+        assert!(
+            gap2 > gap1 && gap2 >= Duration::from_millis(160),
+            "backoff must escalate across post-101 drops (gap1={gap1:?}, gap2={gap2:?})"
+        );
+
+        let r0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ra0 = r0.local_addr().unwrap();
+        let r1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ra1 = r1.local_addr().unwrap();
+        let r0_cnt = Arc::new(AtomicUsize::new(0));
+        let r1_cnt = Arc::new(AtomicUsize::new(0));
+        let r0_c = r0_cnt.clone();
+        let r0_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = r0.accept().await {
+                r0_c.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _ = ws
+                        .send(WsMsg::Close(Some(CloseFrame {
+                            code: CloseCode::Library(3002),
+                            reason: "NOT_FOUND_WORKER".into(),
+                        })))
+                        .await;
+                }
+            }
+        });
+        let r1_c = r1_cnt.clone();
+        let r1_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = r1.accept().await {
+                r1_c.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _ = ws
+                        .send(WsMsg::Close(Some(CloseFrame {
+                            code: CloseCode::Library(3002),
+                            reason: "NOT_FOUND_WORKER".into(),
+                        })))
+                        .await;
+                }
+            }
+        });
+        let (h2, mut rx2) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![format!("ws://{ra0}/ws"), format!("ws://{ra1}/ws")],
+                cookie_header: "zpw_sek=test".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(3),
+            }
+            .with_backoff_ms(vec![20, 30, 40])
+            .with_rotate_after_failures(3),
+        );
+        let done2 = tokio::time::timeout(Duration::from_secs(2), async {
+            while rx2.recv().await.is_some() {}
+        })
+        .await;
+        h2.shutdown();
+        r0_srv.abort();
+        r1_srv.abort();
+        assert!(done2.is_ok());
+        assert_eq!(r0_cnt.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            r1_cnt.load(Ordering::SeqCst),
+            1,
+            "endpoint must rotate to ep1 on attempt 4 once rotate_after_failures=3 is reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ws_zlpws_post_101_raw_http_200_error_600_vs_transient_tcp() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_srv = accepts.clone();
+
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    acc_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let ws_key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                                Some(v.trim().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default();
+                    let accept = derive_accept_key(ws_key.as_bytes());
+                    let upgrade = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = sock.write_all(upgrade.as_bytes()).await;
+                    let http200_err = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Connection: Close\r\n",
+                        "\r\n",
+                        r#"{"error_code":600,"error_message":"zpw_sek not found or invalid","data":null}"#
+                    );
+                    let _ = sock.write_all(http200_err.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let (handle, mut rx) = socket::spawn_socket_engine(
+                socket::SocketConfig {
+                    ws_urls: vec![format!("ws://{addr}/ws")],
+                    cookie_header: "zpw_sek=invalid".into(),
+                    domain: "zalo.me".into(),
+                    ping_interval_secs: 60,
+                    max_retries: None,
+                }
+                .with_backoff_ms(vec![40, 80, 160]),
+            );
+
+            let mut events = Vec::new();
+            let finished = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = rx.recv().await {
+                    let is_expired = matches!(ev, RealtimeEvent::AuthExpired);
+                    events.push(ev);
+                    if is_expired {
+                        break;
+                    }
+                }
+            })
+            .await;
+
+            handle.shutdown();
+            srv.abort();
+
+            let saw_auth_expired = events
+                .iter()
+                .any(|e| matches!(e, RealtimeEvent::AuthExpired));
+            let count = accepts.load(Ordering::SeqCst);
+            assert!(
+                finished.is_ok() && saw_auth_expired,
+                "post-101 zlpws HTTP 200 error_code:600 must emit AuthExpired and stop; accepts={count}, events={events:?}"
+            );
+            assert!(
+                count <= 3,
+                "must not spin infinitely on post-101 zlpws rejection (accepts={count})"
+            );
+        }
+
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_srv = accepts.clone();
+
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    acc_srv.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(ws) = accept_async(stream).await {
+                        drop(ws);
+                    }
+                }
+            });
+
+            let (handle, mut rx) = socket::spawn_socket_engine(
+                socket::SocketConfig {
+                    ws_urls: vec![format!("ws://{addr}/ws")],
+                    cookie_header: "zpw_sek=valid".into(),
+                    domain: "zalo.me".into(),
+                    ping_interval_secs: 60,
+                    max_retries: Some(2),
+                }
+                .with_backoff_ms(vec![30, 60]),
+            );
+
+            let mut events = Vec::new();
+            let finished = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = rx.recv().await {
+                    events.push(ev);
+                }
+            })
+            .await;
+
+            handle.shutdown();
+            srv.abort();
+
+            assert!(finished.is_ok(), "transient TCP drops with max_retries=Some(2) must stop");
+            assert!(
+                !events.iter().any(|e| matches!(e, RealtimeEvent::AuthExpired)),
+                "transient TCP drop must NEVER emit false AuthExpired: {events:?}"
+            );
+            assert_eq!(accepts.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ws_establish_timeout_fails_fast_and_rotates_immediately() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::SinkExt;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::encrypt_type;
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let dead_accepts = Arc::new(AtomicUsize::new(0));
+        let dead_cnt = dead_accepts.clone();
+        let dead_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = dead_listener.accept().await {
+                dead_cnt.fetch_add(1, Ordering::SeqCst);
+                held.push(sock);
+            }
+        });
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let key = B64.encode([0x44u8; 32]);
+        let ok_srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = ok_listener.accept().await {
+                let mut ws = accept_async(stream).await.unwrap();
+                let auth = WireFrame::encode_server_frame(
+                    signal_cmd::AUTHEN,
+                    1,
+                    &json!({ "uid": "fast_failover_uid" }),
+                    encrypt_type::AES_GCM_ZLIB,
+                    Some(&key),
+                    Some(&key),
+                )
+                .unwrap();
+                let _ = ws.send(WsMsg::Binary(auth)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let t0 = Instant::now();
+        let (handle, mut rx) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![
+                    format!("ws://{dead_addr}/ws"),
+                    format!("ws://{ok_addr}/ws"),
+                ],
+                cookie_header: "zpw_sek=test".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(2),
+            }
+            .with_establish_timeout_ms(150)
+            .with_backoff_ms(vec![30, 60])
+            .with_rotate_after_failures(3),
+        );
+
+        let mut got_auth_uid = None;
+        let res = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(ev) = rx.recv().await {
+                if let RealtimeEvent::Authenticated { uid, .. } = ev {
+                    got_auth_uid = Some(uid);
+                    break;
+                }
+            }
+        })
+        .await;
+        let elapsed = t0.elapsed();
+
+        handle.shutdown();
+        dead_srv.abort();
+        ok_srv.abort();
+
+        assert!(
+            res.is_ok() && got_auth_uid.as_deref() == Some("fast_failover_uid"),
+            "establish_timeout=150ms must fail dead endpoint within <1s and rotate immediately (elapsed={elapsed:?}, dead_accepts={})",
+            dead_accepts.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            dead_accepts.load(Ordering::SeqCst),
+            1,
+            "establish_timeout must rotate immediately on first timeout (not wait for rotate_after_failures=3)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ws_authen_timeout_and_invalid_authen_rejected() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::SinkExt;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::encrypt_type;
+
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_srv = accepts.clone();
+            let srv = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    acc_srv.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(ws) = accept_async(stream).await {
+                        held.push(ws);
+                    }
+                }
+            });
+
+            let (handle, mut rx) = socket::spawn_socket_engine(
+                socket::SocketConfig {
+                    ws_urls: vec![format!("ws://{addr}/ws")],
+                    cookie_header: "zpw_sek=test".into(),
+                    domain: "zalo.me".into(),
+                    ping_interval_secs: 60,
+                    max_retries: Some(1),
+                }
+                .with_authen_timeout_ms(150)
+                .with_backoff_ms(vec![40, 120]),
+            );
+
+            let mut events = Vec::new();
+            let res = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = rx.recv().await {
+                    events.push(ev);
+                }
+            })
+            .await;
+
+            handle.shutdown();
+            srv.abort();
+
+            assert!(res.is_ok(), "authen_timeout must disconnect and terminate after max_retries=1");
+            assert!(
+                !events.iter().any(|e| matches!(e, RealtimeEvent::Authenticated { .. })),
+                "Authenticated must never be emitted without AUTHEN frame"
+            );
+            assert_eq!(accepts.load(Ordering::SeqCst), 2, "expected 1 initial + 1 retry");
+            assert!(
+                events.iter().any(|e| matches!(e, RealtimeEvent::Disconnected { reason } if reason.contains("AUTHEN_TIMEOUT"))),
+                "expected AUTHEN_TIMEOUT disconnect reason, got: {events:?}"
+            );
+        }
+
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_srv = accepts.clone();
+            let key = B64.encode([0x66u8; 32]);
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let n = acc_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let k = key.clone();
+                    tokio::spawn(async move {
+                        let mut ws = accept_async(stream).await.unwrap();
+                        let frame = if n == 1 {
+                            WireFrame::with_sub_cmd(
+                                signal_cmd::AUTHEN,
+                                1,
+                                json!({ "error_code": 0, "data": { "uid": "bad_no_key" } }),
+                            )
+                            .encode()
+                        } else {
+                            WireFrame::encode_server_frame(
+                                signal_cmd::AUTHEN,
+                                1,
+                                &json!({ "error_code": 102, "error_message": "invalid session" }),
+                                encrypt_type::AES_GCM_ZLIB,
+                                Some(&k),
+                                Some(&k),
+                            )
+                            .unwrap()
+                        };
+                        let _ = ws.send(WsMsg::Binary(frame)).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    });
+                }
+            });
+
+            let (handle, mut rx) = socket::spawn_socket_engine(
+                socket::SocketConfig {
+                    ws_urls: vec![format!("ws://{addr}/ws")],
+                    cookie_header: "zpw_sek=test".into(),
+                    domain: "zalo.me".into(),
+                    ping_interval_secs: 60,
+                    max_retries: Some(1),
+                }
+                .with_authen_timeout_ms(400)
+                .with_backoff_ms(vec![40, 120]),
+            );
+
+            let mut events = Vec::new();
+            let res = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = rx.recv().await {
+                    events.push(ev);
+                }
+            })
+            .await;
+
+            handle.shutdown();
+            srv.abort();
+
+            assert!(res.is_ok(), "invalid AUTHEN must not reset retry_count or hang");
+            assert!(
+                !events.iter().any(|e| matches!(e, RealtimeEvent::Authenticated { .. })),
+                "invalid AUTHEN (missing key / error_code!=0) must NOT emit Authenticated: {events:?}"
+            );
+            assert_eq!(accepts.load(Ordering::SeqCst), 2, "expected 1 initial + 1 retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_server_info_parses_socket_and_keepalive_timings_with_defaults_and_clamps() {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_http = format!("http://{addr}");
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let idx_srv = req_idx.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                if read_full_http_request(&mut sock).await.is_none() {
+                    continue;
+                }
+                let n = idx_srv.fetch_add(1, Ordering::SeqCst);
+                let body = match n {
+                    0 => json!({
+                        "error_code": 0,
+                        "data": {
+                            "server_time": 1733700000000i64,
+                            "setttings": {
+                                "features": {
+                                    "socket": {
+                                        "ping_interval": 180000,
+                                        "establish_timeout": 15000,
+                                        "timeout_authen": 15000
+                                    }
+                                },
+                                "keepalive": {
+                                    "keepalive_duration": 120
+                                }
+                            }
+                        }
+                    }),
+                    1 => json!({
+                        "error_code": 0,
+                        "data": {
+                            "server_time": 1733700000001i64
+                        }
+                    }),
+                    _ => json!({
+                        "error_code": 0,
+                        "data": {
+                            "server_time": 1733700000002i64,
+                            "setttings": {
+                                "features": {
+                                    "socket": {
+                                        "ping_interval": 5000,
+                                        "establish_timeout": 500,
+                                        "timeout_authen": 120000
+                                    }
+                                },
+                                "keepalive": {
+                                    "keepalive_duration": 10
+                                }
+                            }
+                        }
+                    }),
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-srvinfo".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.auth = base_http;
+        client.override_endpoints(ep);
+
+        let cfg_live = client.get_server_info().await.unwrap();
+        assert_eq!(cfg_live.socket_ping_interval_secs, 180);
+        assert_eq!(cfg_live.keepalive_duration_secs, 120);
+        assert_eq!(cfg_live.establish_timeout_ms, 15_000);
+        assert_eq!(cfg_live.authen_timeout_ms, 15_000);
+
+        let cfg_default = client.get_server_info().await.unwrap();
+        assert_eq!(cfg_default.socket_ping_interval_secs, 60);
+        assert_eq!(cfg_default.keepalive_duration_secs, 120);
+        assert_eq!(cfg_default.establish_timeout_ms, 15_000);
+        assert_eq!(cfg_default.authen_timeout_ms, 15_000);
+
+        let cfg_clamped = client.get_server_info().await.unwrap();
+        assert_eq!(cfg_clamped.socket_ping_interval_secs, 15);
+        assert_eq!(cfg_clamped.keepalive_duration_secs, 30);
+        assert_eq!(cfg_clamped.establish_timeout_ms, 3_000);
+        assert_eq!(cfg_clamped.authen_timeout_ms, 60_000);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ws_offline_queue_cursor_persists_across_reconnect_and_none_ids_queue_uses_int_one() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::encrypt_type;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = B64.encode([0x59u8; 32]);
+        let conn_num = Arc::new(AtomicUsize::new(0));
+        let recorded: Arc<Mutex<Vec<(usize, WireFrame)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let conn_srv = conn_num.clone();
+        let rec_srv = recorded.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let n = conn_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut ws = accept_async(stream).await.unwrap();
+                let auth = WireFrame::encode_server_frame(
+                    signal_cmd::AUTHEN,
+                    1,
+                    &json!({
+                        "error_code": 0,
+                        "data": {
+                            "uid": "cursor_uid",
+                            "qCmds": [
+                                { "cmd": 510, "subCmd": 1 },
+                                { "cmd": 518, "subCmd": 0 },
+                                { "cmd": 519, "subCmd": 0 }
+                            ]
+                        }
+                    }),
+                    encrypt_type::AES_GCM_ZLIB,
+                    Some(&key),
+                    Some(&key),
+                )
+                .unwrap();
+                let _ = ws.send(WsMsg::Binary(auth)).await;
+
+                let mut seen_this_conn = 0usize;
+                while let Some(Ok(WsMsg::Binary(bytes))) = ws.next().await {
+                    if let Ok(frame) = WireFrame::decode_raw(&bytes) {
+                        rec_srv.lock().unwrap().push((n, frame.clone()));
+                        seen_this_conn += 1;
+                        if n == 1 && frame.cmd as i32 == signal_cmd::PULL_MSG_1_1 {
+                            let resp = WireFrame::encode_server_frame(
+                                signal_cmd::PULL_MSG_1_1,
+                                1,
+                                &json!({
+                                    "error_code": 0,
+                                    "data": {
+                                        "lastActionId": "987654",
+                                        "more": false,
+                                        "msgs": []
+                                    }
+                                }),
+                                encrypt_type::AES_GCM_ZLIB,
+                                Some(&key),
+                                None,
+                            )
+                            .unwrap();
+                            let _ = ws.send(WsMsg::Binary(resp)).await;
+                        }
+                        if n == 1 && seen_this_conn >= 3 {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let _ = ws
+                                .send(WsMsg::Close(Some(CloseFrame {
+                                    code: CloseCode::Library(3002),
+                                    reason: "RECONNECT".into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                        if n >= 2 && seen_this_conn >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(
+            socket::SocketConfig {
+                ws_urls: vec![format!("ws://{addr}/ws")],
+                cookie_header: "zpw_sek=cursor".into(),
+                domain: "zalo.me".into(),
+                ping_interval_secs: 60,
+                max_retries: Some(2),
+            }
+            .with_backoff_ms(vec![40, 80]),
+        );
+
+        let mut auths = 0usize;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, RealtimeEvent::Authenticated { .. }) {
+                    auths += 1;
+                    if auths >= 2 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        handle.shutdown();
+        srv.abort();
+
+        assert_eq!(auths, 2, "expected 2 authenticated sessions across reconnect");
+        let frames = recorded.lock().unwrap().clone();
+        let find_pull = |conn: usize, cmd: i32| {
+            frames
+                .iter()
+                .find(|(c, f)| *c == conn && f.cmd as i32 == cmd)
+                .map(|(_, f)| f.clone())
+                .unwrap_or_else(|| panic!("missing cmd={cmd} pull on conn={conn}; frames={frames:?}"))
+        };
+
+        let p510_1 = find_pull(1, signal_cmd::PULL_MSG_1_1);
+        assert_eq!(p510_1.data["lastId"], json!("1"));
+
+        let p518_1 = find_pull(1, signal_cmd::OFFLINE_ACK_ONE_ONE);
+        assert_eq!(
+            p518_1.data["lastId"],
+            json!(1),
+            "cmd 518 (none_ids_queue) must send integer 1 for lastId, got: {}",
+            p518_1.data["lastId"]
+        );
+        let p519_1 = find_pull(1, signal_cmd::OFFLINE_ACK_GROUP);
+        assert_eq!(
+            p519_1.data["lastId"],
+            json!(1),
+            "cmd 519 (none_ids_queue) must send integer 1 for lastId, got: {}",
+            p519_1.data["lastId"]
+        );
+
+        let p510_2 = find_pull(2, signal_cmd::PULL_MSG_1_1);
+        assert_eq!(
+            p510_2.data["lastId"],
+            json!("987654"),
+            "cmd 510 pull on reconnect must resume persisted cursor instead of resetting to \"1\""
+        );
+        let p518_2 = find_pull(2, signal_cmd::OFFLINE_ACK_ONE_ONE);
+        assert_eq!(p518_2.data["lastId"], json!(1));
+        let p519_2 = find_pull(2, signal_cmd::OFFLINE_ACK_GROUP);
+        assert_eq!(p519_2.data["lastId"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn test_repro_unit2_wrong_domain_404_routes_and_logout_v2() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+        use zalo_protocol::models::Language;
+
+        let enk = B64.encode([0x77u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+
+        #[derive(Debug, Clone)]
+        struct DomainHit {
+            domain: &'static str,
+            method: String,
+            path: String,
+            params: Value,
+            query: HashMap<String, String>,
+        }
+        let recorded: Arc<Mutex<Vec<DomainHit>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn_strict_domain = |label: &'static str,
+                                   allowed_paths: &'static [&'static str],
+                                   rec: Arc<Mutex<Vec<DomainHit>>>,
+                                   cipher: ZpwSekCipher| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let Some((method, path_q, _headers, body)) =
+                        read_full_http_request(&mut sock).await
+                    else {
+                        continue;
+                    };
+                    let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                    let q = parse_kv_pairs(qs);
+                    let form = parse_kv_pairs(&body);
+                    let enc_param = form.get("params").or_else(|| q.get("params"));
+                    let dec = enc_param
+                        .and_then(|ep| cipher.decode_aes(ep).ok())
+                        .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                        .unwrap_or(Value::Null);
+                    rec.lock().unwrap().push(DomainHit {
+                        domain: label,
+                        method,
+                        path: path.to_string(),
+                        params: dec,
+                        query: q,
+                    });
+
+                    if !allowed_paths.contains(&path) {
+                        let not_found = r#"{"error_code":404,"error_message":"Not Found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            not_found.len(),
+                            not_found
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        continue;
+                    }
+
+                    let resp_body = if path == "/api/login/logOut" {
+                        json!({ "error_code": 0, "error_message": "Logged out" }).to_string()
+                    } else {
+                        let inner = json!({ "error_code": 0, "data": { "domain": label, "path": path } });
+                        let ct = cipher.encode_aes(&inner.to_string()).unwrap();
+                        json!({ "error_code": 0, "data": ct }).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (base, task)
+        };
+
+        let (chat_base, t_chat) =
+            spawn_strict_domain("chat", &[], recorded.clone(), cipher_srv.clone()).await;
+        let (group_base, t_group) =
+            spawn_strict_domain("group", &[], recorded.clone(), cipher_srv.clone()).await;
+        let (file_base, t_file) = spawn_strict_domain(
+            "file",
+            &[
+                "/api/message/forward",
+                "/api/group/forward",
+                "/api/message/mforward",
+                "/api/group/mforward",
+                "/api/message/parselink",
+            ],
+            recorded.clone(),
+            cipher_srv.clone(),
+        )
+        .await;
+        let (sticker_base, t_sticker) = spawn_strict_domain(
+            "sticker",
+            &["/api/message/giphy/search"],
+            recorded.clone(),
+            cipher_srv.clone(),
+        )
+        .await;
+        let (profile_base, t_profile) = spawn_strict_domain(
+            "profile",
+            &["/api/social/profile/lastOnline"],
+            recorded.clone(),
+            cipher_srv.clone(),
+        )
+        .await;
+        let (cloud_base, t_cloud) = spawn_strict_domain(
+            "cloud",
+            &["/api/cm/getoldv2"],
+            recorded.clone(),
+            cipher_srv.clone(),
+        )
+        .await;
+        let (auth_base, t_auth) = spawn_strict_domain(
+            "auth",
+            &["/api/login/logOut"],
+            recorded.clone(),
+            cipher_srv,
+        )
+        .await;
+
+        let client = ZaloApiClient::new("zalo.me", "imei-unit2".into(), "LinuxPC".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.chat = chat_base;
+        ep.group = group_base;
+        ep.file = file_base;
+        ep.sticker = sticker_base;
+        ep.profile = profile_base;
+        ep.cloud = cloud_base;
+        ep.auth = auth_base;
+        client
+            .set_session_credentials("222135".into(), "sek_unit2".into(), enk, Some(ep), None)
+            .unwrap();
+
+        client
+            .forward_message(&["333444".into()], false, json!({ "message": "hi" }), 1, 1001)
+            .await
+            .expect("1:1 forward must hit ServiceDomain::File");
+        client
+            .forward_message(&["g888001".into()], true, json!({ "message": "hi" }), 1, 1002)
+            .await
+            .expect("group forward must hit ServiceDomain::File");
+        client
+            .forward_message(
+                &["333444".into(), "555666".into()],
+                false,
+                json!({ "message": "multi" }),
+                1,
+                1003,
+            )
+            .await
+            .expect("1:1 mforward must hit ServiceDomain::File");
+        client
+            .forward_message(
+                &["g888001".into(), "g888002".into()],
+                true,
+                json!({ "message": "multi" }),
+                1,
+                1004,
+            )
+            .await
+            .expect("group mforward must hit ServiceDomain::File");
+        client
+            .parse_link("https://example.com")
+            .await
+            .expect("parse_link must hit ServiceDomain::File");
+        client
+            .search_gifs("hello", 0, 10)
+            .await
+            .expect("search_gifs must hit ServiceDomain::Sticker");
+        client
+            .get_last_online("333444", 0)
+            .await
+            .expect("get_last_online must hit ServiceDomain::Profile");
+        client
+            .get_group_history("g888001", 25)
+            .await
+            .expect("get_group_history must hit ServiceDomain::Cloud /api/cm/getoldv2");
+        client
+            .logout_v2(Language::Vietnamese, Some("comp_1"))
+            .await
+            .expect("logout_v2 must hit active /api/login/logOut without 404");
+
+        assert!(client.uid().is_none(), "logout_v2 must clear uid");
+        assert!(
+            client.cookie_header_for_ws().is_empty(),
+            "logout_v2 must clear cookies"
+        );
+
+        for t in [t_chat, t_group, t_file, t_sticker, t_profile, t_cloud, t_auth] {
+            t.abort();
+        }
+
+        let hits = recorded.lock().unwrap().clone();
+        let assert_hit = |path: &str, domain: &str, expected_method: &str| {
+            let h = hits
+                .iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("missing hit for {path}; hits={hits:?}"));
+            assert_eq!(h.domain, domain, "{path} hit wrong domain");
+            assert_eq!(h.method, expected_method, "{path} used wrong HTTP method");
+            h.clone()
+        };
+        let fwd1 = assert_hit("/api/message/forward", "file", "POST");
+        assert_eq!(fwd1.params["toId"].as_str(), Some("333444"));
+        let fwdg = assert_hit("/api/group/forward", "file", "POST");
+        assert_eq!(fwdg.params["grid"].as_str(), Some("888001"));
+        assert_hit("/api/message/mforward", "file", "POST");
+        assert_hit("/api/group/mforward", "file", "POST");
+        let pl = assert_hit("/api/message/parselink", "file", "GET");
+        assert_eq!(pl.params["link"].as_str(), Some("https://example.com"));
+        let gif = assert_hit("/api/message/giphy/search", "sticker", "GET");
+        assert_eq!(gif.params["keyword"].as_str(), Some("hello"));
+        let last_onl = assert_hit("/api/social/profile/lastOnline", "profile", "GET");
+        assert_eq!(last_onl.params["uid"].as_str(), Some("333444"));
+        assert_eq!(last_onl.params["conv_type"].as_i64(), Some(0));
+        assert_eq!(last_onl.params["imei"].as_str(), Some("imei-unit2"));
+        let gh = assert_hit("/api/cm/getoldv2", "cloud", "GET");
+        assert_eq!(gh.params["groupId"].as_str(), Some("888001"));
+        let lo = assert_hit("/api/login/logOut", "auth", "GET");
+        assert_eq!(lo.query.get("imei").map(String::as_str), Some("imei-unit2"));
+        assert!(
+            !hits.iter().any(|r| r.path == "/api/v2/login/logOut"),
+            "logout_v2 must not waste a 404 roundtrip on retired /api/v2/login/logOut"
+        );
+        assert!(
+            !hits.iter().any(|r| r.path == "/api/group/history"),
+            "get_group_history must not hit retired /api/group/history"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repro_unit2_transfer_sync_v2_ws_590_592_payloads_and_closed_channel_err() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (frames_tx, frames_rx) =
+            tokio::sync::oneshot::channel::<Vec<(i32, u8, serde_json::Value)>>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let auth_frame = WireFrame::with_sub_cmd(
+                signal_cmd::AUTHEN,
+                1,
+                serde_json::json!({
+                    "error_code": 0,
+                    "key": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x23u8; 32]),
+                    "data": { "uid": "u_sync_v2" }
+                }),
+            );
+            ws.send(WsMsg::Binary(auth_frame.encode())).await.unwrap();
+
+            let mut received = Vec::new();
+            let deadline = tokio::time::sleep(Duration::from_secs(3));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    msg = ws.next() => match msg {
+                        Some(Ok(WsMsg::Binary(b))) if b.len() >= 4 => {
+                            let raw = WireFrame::decode_raw(&b).unwrap();
+                            received.push((raw.cmd as i32, raw.sub_cmd, raw.data));
+                            if received.len() >= 2 {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMsg::Close(_))) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+            let _ = frames_tx.send(received);
+        });
+
+        let (handle, mut rx) = socket::spawn_socket_engine(socket::SocketConfig {
+            ws_urls: vec![format!("ws://{addr}/ws")],
+            cookie_header: "zpw_sek=syncv2".into(),
+            domain: "zalo.me".into(),
+            ping_interval_secs: 60,
+            max_retries: Some(0),
+        });
+
+        let mut authed = false;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, RealtimeEvent::Authenticated { .. }) {
+                    authed = true;
+                    handle.request_mobile_sync().unwrap();
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(authed, "expected loopback AUTHEN");
+
+        let frames = tokio::time::timeout(Duration::from_secs(3), frames_rx)
+            .await
+            .expect("timed out waiting for Transfer Sync v2 frames")
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+
+        let (cmd0, sub0, body0) = &frames[0];
+        assert_eq!(*cmd0, signal_cmd::SYNC_MESSAGE_REQUEST);
+        assert_eq!(*sub0, 0);
+        let req_id_0 = body0["reqId"]
+            .as_u64()
+            .expect("cmd 590 must include positive numeric reqId");
+        assert!(req_id_0 > 0);
+        let d0 = &body0["data"];
+        let sync_id_0 = d0["syncId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("cmd 590 data must include non-empty syncId");
+        assert_eq!(d0["ver"].as_i64(), Some(1), "cmd 590 data.ver must be 1");
+        assert!(d0["syncType"].as_i64().is_some(), "cmd 590 data.syncType missing");
+        assert_eq!(d0["toDevice"].as_i64(), Some(0), "cmd 590 data.toDevice must be 0 (Mobile)");
+        assert!(
+            d0["deviceName"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "cmd 590 data.deviceName must be non-empty"
+        );
+        let req_obj = d0["req"].as_object().expect("cmd 590 data.req must be an object");
+        assert!(req_obj.contains_key("type"), "cmd 590 data.req.type missing");
+        assert!(req_obj.contains_key("queries"), "cmd 590 data.req.queries missing");
+
+        let (cmd1, sub1, body1) = &frames[1];
+        assert_eq!(*cmd1, signal_cmd::SYNC_MESSAGE_REQUEST_MOBILE_WAKE_UP);
+        assert_eq!(*sub1, 0);
+        let req_id_1 = body1["reqId"]
+            .as_u64()
+            .expect("cmd 592 must include positive numeric reqId");
+        assert!(req_id_1 > 0 && req_id_1 != req_id_0);
+        assert_eq!(
+            body1["syncId"].as_str(),
+            Some(sync_id_0),
+            "cmd 592 syncId must match cmd 590 syncId"
+        );
+        assert_eq!(
+            body1["toDevice"].as_i64(),
+            Some(0),
+            "cmd 592 toDevice must be 0 (Mobile)"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            handle.request_mobile_sync().is_err(),
+            "request_mobile_sync must return Err when WS channel is closed"
+        );
+    }
+
+    #[test]
+    fn test_parse_push_message_photo_group_metadata_and_hd_url_priority() {
+        use serde_json::json;
+
+        let msg_str = socket::parse_push_message(
+            &json!({
+                "msgId": "pg_str_1",
+                "cliMsgId": "1796784577002",
+                "uidFrom": "333444",
+                "idTo": "222135",
+                "msgType": "chat.photo",
+                "content": {
+                    "href": "https://cdn/normal.jpg",
+                    "thumb": "https://cdn/thumb.jpg",
+                    "params": "{\"is_group_layout\":1,\"group_layout_id\":\"1796784577000\",\"total_item_in_group\":4,\"id_in_group\":2,\"hd\":\"https://cdn/hd.jpg\",\"width\":1536,\"height\":2048}"
+                },
+                "ts": 1796784577002i64
+            }),
+            false,
+            Some("222135"),
+            Some("222135"),
+        )
+        .unwrap();
+        let att_str = msg_str.attachment.expect("photo attachment");
+        assert_eq!(att_str.group_layout_id.as_deref(), Some("1796784577000"));
+        assert_eq!(att_str.id_in_group, Some(2));
+        assert_eq!(att_str.total_item_in_group, Some(4));
+        assert_eq!(att_str.url.as_deref(), Some("https://cdn/hd.jpg"));
+        assert_eq!(att_str.thumb_url.as_deref(), Some("https://cdn/thumb.jpg"));
+        assert_eq!(att_str.width, Some(1536));
+        assert_eq!(att_str.height, Some(2048));
+
+        let msg_num = socket::parse_push_message(
+            &json!({
+                "msgId": "pg_num_1",
+                "cliMsgId": "1796784577003",
+                "uidFrom": "333444",
+                "idTo": "222135",
+                "msgType": "chat.photo",
+                "content": {
+                    "href": "https://cdn/normal_only.jpg",
+                    "params": {
+                        "is_group_layout": 1,
+                        "group_layout_id": 1796784577000i64,
+                        "total_item_in_group": 4,
+                        "id_in_group": 3,
+                        "hd": "https://cdn/hd_num.jpg",
+                        "width": 1536,
+                        "height": 2048
+                    }
+                },
+                "ts": 1796784577003i64
+            }),
+            false,
+            Some("222135"),
+            Some("222135"),
+        )
+        .unwrap();
+        let att_num = msg_num.attachment.expect("photo attachment");
+        assert_eq!(att_num.group_layout_id.as_deref(), Some("1796784577000"));
+        assert_eq!(att_num.id_in_group, Some(3));
+        assert_eq!(att_num.total_item_in_group, Some(4));
+        assert_eq!(att_num.url.as_deref(), Some("https://cdn/hd_num.jpg"));
+        assert_eq!(att_num.thumb_url.as_deref(), Some("https://cdn/normal_only.jpg"));
+
+        let msg_camel = socket::parse_push_message(
+            &json!({
+                "msgId": "pg_camel_1",
+                "cliMsgId": "1796784577004",
+                "uidFrom": "333444",
+                "idTo": "222135",
+                "msgType": "chat.photo",
+                "content": {
+                    "href": "https://cdn/camel_normal.jpg",
+                    "thumbUrl": "https://cdn/camel_thumb.jpg",
+                    "hdUrl": "https://cdn/camel_hd.jpg",
+                    "params": "{\"isGroupLayout\":1,\"groupLayoutId\":1796784577999,\"totalItemInGroup\":5,\"idInGroup\":1}"
+                },
+                "ts": 1796784577004i64
+            }),
+            false,
+            Some("222135"),
+            Some("222135"),
+        )
+        .unwrap();
+        let att_camel = msg_camel.attachment.expect("camelCase photo attachment");
+        assert_eq!(att_camel.group_layout_id.as_deref(), Some("1796784577999"));
+        assert_eq!(att_camel.id_in_group, Some(1));
+        assert_eq!(att_camel.total_item_in_group, Some(5));
+        assert_eq!(att_camel.url.as_deref(), Some("https://cdn/camel_hd.jpg"));
+        assert_eq!(att_camel.thumb_url.as_deref(), Some("https://cdn/camel_thumb.jpg"));
+
+        let msg_single = socket::parse_push_message(
+            &json!({
+                "msgId": "pg_single_1",
+                "uidFrom": "333444",
+                "idTo": "222135",
+                "msgType": "chat.photo",
+                "content": {
+                    "href": "https://cdn/single.jpg",
+                    "params": "{\"is_group_layout\":0,\"group_layout_id\":0,\"total_item_in_group\":0,\"id_in_group\":0}"
+                },
+                "ts": 1796784577005i64
+            }),
+            false,
+            Some("222135"),
+            Some("222135"),
+        )
+        .unwrap();
+        let att_single = msg_single.attachment.expect("single photo attachment");
+        assert_eq!(att_single.group_layout_id, None);
+        assert_eq!(att_single.id_in_group, None);
+        assert_eq!(att_single.total_item_in_group, None);
+    }
+
+    #[tokio::test]
+    async fn test_send_photo_multipart_with_bundle_merges_group_layout_params() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use zalo_protocol::crypto::ZpwSekCipher;
+        use zalo_protocol::endpoints::ServiceEndpoints;
+        use zalo_protocol::models::PhotoBundleMeta;
+
+        let enk = B64.encode([0x42u8; 32]);
+        let cipher_srv = ZpwSekCipher::from_base64(&enk).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = recorded.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((_method, path_q, _hdrs, _body)) = read_full_http_request(&mut sock).await
+                else {
+                    continue;
+                };
+                let (path, qs) = path_q.split_once('?').unwrap_or((&path_q, ""));
+                let q = parse_kv_pairs(qs);
+                let dec = q
+                    .get("params")
+                    .and_then(|ep| cipher_srv.decode_aes(ep).ok())
+                    .and_then(|pt| serde_json::from_str::<Value>(&pt).ok())
+                    .unwrap_or(Value::Null);
+                rec_srv.lock().unwrap().push((path.to_string(), dec));
+
+                let ok_body = r#"{"error_code":0,"error_message":"Successful.","data":{"msgId":"777"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = ZaloApiClient::new("zalo.me", "imei-bundle-test".into(), "Linux".into()).unwrap();
+        let mut ep = ServiceEndpoints::for_domain("zalo.me");
+        ep.file = api_base;
+        client
+            .set_session_credentials("222135".into(), "sek_b".into(), enk, Some(ep), None)
+            .unwrap();
+
+        for idx in 0..3u32 {
+            let bundle = PhotoBundleMeta {
+                group_layout_id: "1796784599000".into(),
+                id_in_group: idx,
+                total_item_in_group: 3,
+            };
+            client
+                .send_photo_multipart_with_bundle(
+                    "333444",
+                    false,
+                    &format!("p_{idx}.jpg"),
+                    b"JPEG".to_vec(),
+                    800,
+                    600,
+                    "",
+                    6000 + idx as i64,
+                    Some(&bundle),
+                )
+                .await
+                .unwrap();
+        }
+        let single_bundle = PhotoBundleMeta {
+            group_layout_id: "1796784599001".into(),
+            id_in_group: 0,
+            total_item_in_group: 1,
+        };
+        client
+            .send_photo_multipart_with_bundle(
+                "g888001",
+                true,
+                "solo.jpg",
+                b"JPEG".to_vec(),
+                640,
+                480,
+                "",
+                6010,
+                Some(&single_bundle),
+            )
+            .await
+            .unwrap();
+
+        srv.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4);
+        for (idx, (path, params)) in reqs.iter().enumerate().take(3) {
+            assert_eq!(path, "/api/message/photo");
+            assert_eq!(params["isGroupLayout"], 1, "bundle photo {idx} must set isGroupLayout=1");
+            assert_eq!(params["groupLayoutId"], "1796784599000");
+            assert_eq!(params["totalItemInGroup"], 3);
+            assert_eq!(params["idInGroup"], idx as u64);
+        }
+        let (solo_path, solo_params) = &reqs[3];
+        assert_eq!(solo_path, "/api/group/sendpt");
+        assert!(solo_params.get("isGroupLayout").is_none());
+        assert!(solo_params.get("groupLayoutId").is_none());
     }
 }

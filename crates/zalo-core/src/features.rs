@@ -778,6 +778,9 @@ impl ZaloEngine {
                 duration_secs: Some(duration_secs),
                 ocr_text: None,
                 transfer_progress: Some(1.0),
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             }),
             poll: None,
             sticker_id: None,
@@ -884,6 +887,9 @@ impl ZaloEngine {
                 duration_secs: None,
                 ocr_text: None,
                 transfer_progress: Some(1.0),
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             }),
             poll: None,
             sticker_id: None,
@@ -957,6 +963,9 @@ impl ZaloEngine {
                 duration_secs: None,
                 ocr_text: None,
                 transfer_progress: Some(1.0),
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             }),
             poll: None,
             sticker_id: None,
@@ -2305,6 +2314,7 @@ impl ZaloEngine {
         self.friend_meta.clear();
         self.typing_expiries.clear();
         self.e2ee_conv_states.clear();
+        self.e2ee_bundle_submitted = false;
         self.last_prepared_e2ee = None;
         self.recent_sticker_ids.clear();
         self.recent_emojis.clear();

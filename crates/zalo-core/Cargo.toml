@@ -21,3 +21,7 @@ base64.workspace = true
 tracing.workspace = true
 dirs.workspace = true
 rand.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

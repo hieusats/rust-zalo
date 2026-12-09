@@ -25,6 +25,23 @@ use crate::e2ee_bridge::{E2eeConvState, PreparedE2eeWire, PreparedOutgoingMessag
 use crate::emoji::{default_sticker_categories, expand_zalo_shortcodes};
 use crate::features::extract_first_url;
 
+/// Process-wide strictly monotonic millisecond ID generator so rapid multi-photo
+/// or burst sends within the same millisecond never collide on `cli_msg_id` or
+/// `Attachment.id` (which backs SQLite `image.mediaId PRIMARY KEY`).
+pub fn next_unique_msg_ms_id() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_MS_ID: AtomicI64 = AtomicI64::new(0);
+    let now = Utc::now().timestamp_millis();
+    let mut prev = LAST_MS_ID.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev.saturating_add(1));
+        match LAST_MS_ID.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BenchmarkReport {
     pub sqlite_89_tables_verified: usize,
@@ -76,6 +93,7 @@ pub struct ZaloEngine {
     pub search_results: Vec<SearchResult>,
     pub typing_expiries: HashMap<(String, String), Instant>,
     pub e2ee_conv_states: HashMap<String, E2eeConvState>,
+    pub e2ee_bundle_submitted: bool,
     pub last_prepared_e2ee: Option<(String, PreparedE2eeWire)>,
     pub hidden_convs_unlocked: bool,
     pub perf: PerfMetrics,
@@ -158,6 +176,7 @@ impl ZaloEngine {
             search_results: vec![],
             typing_expiries: HashMap::new(),
             e2ee_conv_states: HashMap::new(),
+            e2ee_bundle_submitted: false,
             last_prepared_e2ee: None,
             hidden_convs_unlocked: false,
             perf: PerfMetrics {
@@ -345,6 +364,7 @@ impl ZaloEngine {
         self.storage.save_session(&session)?;
         self.session = Some(session);
         self.auth_expired = false;
+        self.e2ee_bundle_submitted = false;
         self.hydrate_from_storage()?;
         self.register_current_account();
         // Select Rust Linux Core Team by default so the user sees rich messages, quotes, photo, file, and poll!
@@ -389,10 +409,12 @@ impl ZaloEngine {
             ws_urls,
             cookie_header: self.api.cookie_header_for_ws(),
             domain: sess.domain.clone(),
-            ping_interval_secs: 25,
+            ping_interval_secs: self.server_config.socket_ping_interval_secs,
             max_retries: None,
         }
-        .with_uid(sess.uid.clone());
+        .with_uid(sess.uid.clone())
+        .with_establish_timeout_ms(self.server_config.establish_timeout_ms)
+        .with_authen_timeout_ms(self.server_config.authen_timeout_ms);
 
         if let Some(s2m) = self
             .session_meta
@@ -491,7 +513,7 @@ impl ZaloEngine {
             0
         };
 
-        let now = Utc::now().timestamp_millis();
+        let now = next_unique_msg_ms_id();
         let my_uid = self.current_uid();
         let my_name = self.current_display_name();
 
@@ -519,6 +541,9 @@ impl ZaloEngine {
                     duration_secs: None,
                     ocr_text: None,
                     transfer_progress: Some(1.0),
+                    group_layout_id: None,
+                    id_in_group: None,
+                    total_item_in_group: None,
                 }),
             )
         } else {
@@ -661,6 +686,16 @@ impl ZaloEngine {
         file_path: &Path,
         is_doodle: bool,
     ) -> Result<Message> {
+        self.send_attachment_message_with_bundle(conv_id, file_path, is_doodle, None)
+    }
+
+    pub fn send_attachment_message_with_bundle(
+        &mut self,
+        conv_id: &str,
+        file_path: &Path,
+        is_doodle: bool,
+        photo_bundle: Option<&PhotoBundleMeta>,
+    ) -> Result<Message> {
         if zalo_native::zfile::is_blocked_extension(file_path) {
             return Err(anyhow!(
                 "Định dạng tệp không được hỗ trợ vì lý do bảo mật"
@@ -685,7 +720,7 @@ impl ZaloEngine {
             .unwrap_or("file")
             .to_string();
 
-        let now = Utc::now().timestamp_millis();
+        let now = next_unique_msg_ms_id();
         let mut width: Option<u32> = None;
         let mut height: Option<u32> = None;
         let mut duration_secs: Option<u32> = None;
@@ -742,6 +777,12 @@ impl ZaloEngine {
             .map(|c| c.auto_delete_ttl_secs)
             .unwrap_or(0);
 
+        let active_bundle = if is_img && !is_doodle {
+            photo_bundle.filter(|b| b.total_item_in_group > 1 && !b.group_layout_id.is_empty())
+        } else {
+            None
+        };
+
         let msg = Message {
             msg_id: format!("att_{now}_{}", rand::random::<u16>()),
             cli_msg_id: now.to_string(),
@@ -777,6 +818,9 @@ impl ZaloEngine {
                 duration_secs,
                 ocr_text: None,
                 transfer_progress: Some(1.0),
+                group_layout_id: active_bundle.map(|b| b.group_layout_id.clone()),
+                id_in_group: active_bundle.map(|b| b.id_in_group),
+                total_item_in_group: active_bundle.map(|b| b.total_item_in_group),
             }),
             poll: None,
             sticker_id: None,
@@ -814,7 +858,7 @@ impl ZaloEngine {
         allow_multi: bool,
         anonymous: bool,
     ) -> Result<Message> {
-        let now = Utc::now().timestamp_millis();
+        let now = next_unique_msg_ms_id();
         let my_uid = self.current_uid();
         let my_name = self.current_display_name();
         let poll = Poll {
@@ -2655,6 +2699,9 @@ mod tests {
                 duration_secs: None,
                 ocr_text: None,
                 transfer_progress: None,
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             }),
             poll: None,
             sticker_id: None,
@@ -2764,6 +2811,9 @@ mod tests {
                     duration_secs: None,
                     ocr_text: None,
                     transfer_progress: None,
+                    group_layout_id: None,
+                    id_in_group: None,
+                    total_item_in_group: None,
                 }),
                 poll: None,
                 sticker_id: None,
@@ -3945,6 +3995,433 @@ mod tests {
         assert_eq!(
             eng.session.as_ref().unwrap().endpoints.ws_urls,
             vec!["wss://refreshed.zalo.me".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_e2ee_cmd_540_wire_format_and_once_per_session_gating() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use zalo_protocol::constants::{encrypt_type, signal_cmd};
+        use zalo_protocol::frame::WireFrame;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let captured: Arc<Mutex<Vec<WireFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = captured.clone();
+        let key = B64.encode([0x41u8; 32]);
+
+        let (ws_url, srv_handle) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}/ws");
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let mut ws = accept_async(stream).await.unwrap();
+                    let auth = WireFrame::encode_server_frame(
+                        signal_cmd::AUTHEN,
+                        1,
+                        &json!({ "uid": "u_e2ee_540" }),
+                        encrypt_type::AES_GCM_ZLIB,
+                        Some(&key),
+                        Some(&key),
+                    )
+                    .unwrap();
+                    let _ = ws.send(WsMsg::Binary(auth)).await;
+                    while let Some(Ok(WsMsg::Binary(bytes))) = ws.next().await {
+                        if let Ok(frame) = WireFrame::decode_raw(&bytes) {
+                            cap_srv.lock().unwrap().push(frame);
+                        }
+                    }
+                }
+            });
+            (url, task)
+        });
+
+        let dir = TempDirGuard::new("e2ee_540_wire_gating");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        let mut sess = make_live_session("u_e2ee_540", "E2EE User", None);
+        sess.endpoints.ws_urls = vec![ws_url.clone()];
+        eng.activate_live_session(sess, None).unwrap();
+        eng.start_realtime_socket(rt.handle());
+
+        let mut saw_540 = false;
+        for _ in 0..40 {
+            eng.poll_realtime_events();
+            if captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.cmd as i32 == signal_cmd::E2EE_SUBMIT_BUNDLE)
+            {
+                saw_540 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_540, "expected cmd=540 E2EE_SUBMIT_BUNDLE after Authenticated");
+
+        eng.handle_realtime_event(RealtimeEvent::Authenticated {
+            uid: "u_e2ee_540".into(),
+            cipher_key_present: true,
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        let sent_540: Vec<WireFrame> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.cmd as i32 == signal_cmd::E2EE_SUBMIT_BUNDLE)
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent_540.len(),
+            1,
+            "cmd=540 must be submitted only once per session across reconnects, got {}",
+            sent_540.len()
+        );
+
+        let f540 = &sent_540[0];
+        assert_eq!(f540.sub_cmd, 0, "cmd=540 must use subCmd=0");
+        assert!(
+            f540.data["reqId"].as_u64().is_some_and(|n| n > 0),
+            "cmd=540 must include positive reqId, got: {}",
+            f540.data
+        );
+        let inner = &f540.data["data"];
+        assert_eq!(inner["delSS"].as_i64(), Some(0));
+        let key_obj = &inner["key"];
+        assert_eq!(key_obj["deviceId"].as_u64(), Some(zalo_e2ee::DEVICE_PC as u64));
+        let pre_key = &key_obj["preKey"];
+        assert_eq!(
+            pre_key["iKey"]["id"].as_u64(),
+            Some(eng.e2ee.identity.registration_id as u64)
+        );
+        let ik_bytes = B64
+            .decode(pre_key["iKey"]["key"].as_str().unwrap_or_default())
+            .unwrap();
+        assert_eq!(ik_bytes.len(), 33);
+        assert_eq!(ik_bytes[0], 0x05);
+        assert_eq!(&ik_bytes[1..], &eng.e2ee.identity.dh_identity.public);
+
+        assert_eq!(
+            pre_key["spKey"]["id"].as_u64(),
+            Some(eng.e2ee.signed_pre_key_id as u64)
+        );
+        let spk_bytes = B64
+            .decode(pre_key["spKey"]["key"].as_str().unwrap_or_default())
+            .unwrap();
+        assert_eq!(spk_bytes.len(), 33);
+        assert_eq!(spk_bytes[0], 0x05);
+        assert_eq!(&spk_bytes[1..], &eng.e2ee.signed_pre_key.public);
+
+        let sig_bytes = B64
+            .decode(pre_key["signature"].as_str().unwrap_or_default())
+            .unwrap();
+        assert_eq!(sig_bytes.as_slice(), &eng.e2ee.signed_pre_key_sig);
+
+        let op_keys = key_obj["opKeys"].as_array().expect("data.key.opKeys array");
+        assert!(!op_keys.is_empty());
+        assert!(op_keys[0]["id"].as_u64().is_some());
+        let first_opk = B64
+            .decode(op_keys[0]["key"].as_str().unwrap_or_default())
+            .unwrap();
+        assert_eq!(first_opk.len(), 33);
+        assert_eq!(first_opk[0], 0x05);
+
+        eng.logout().unwrap();
+        let mut sess2 = make_live_session("u_e2ee_540", "E2EE User", None);
+        sess2.endpoints.ws_urls = vec![ws_url];
+        eng.activate_live_session(sess2, None).unwrap();
+        eng.start_realtime_socket(rt.handle());
+
+        let mut sent_after_relogin = 0usize;
+        for _ in 0..40 {
+            eng.poll_realtime_events();
+            sent_after_relogin = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.cmd as i32 == signal_cmd::E2EE_SUBMIT_BUNDLE)
+                .count();
+            if sent_after_relogin >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            sent_after_relogin, 2,
+            "logout + new live session must reset cmd=540 gating and submit once more"
+        );
+
+        if let Some(h) = eng.socket_handle.take() {
+            h.shutdown();
+        }
+        srv_handle.abort();
+    }
+
+    #[test]
+    fn test_repro_unit2_transfer_sync2_and_transfer_msg_control_events_update_status_banner() {
+        let dir = TempDirGuard::new("transfer_sync2_ctrl");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.status_banner = None;
+
+        eng.handle_realtime_event(RealtimeEvent::ControlEvent {
+            control_id: "c1".into(),
+            act_type: "transfer_sync2".into(),
+            act: "transfer_status".into(),
+            data: serde_json::json!({ "status": 3, "fromDevice": 0, "syncId": "sync_1" }),
+        });
+        let waiting = eng
+            .status_banner
+            .clone()
+            .expect("transfer_status WaitingConfirm must set status_banner");
+        assert!(
+            waiting.contains("xác nhận") || waiting.to_lowercase().contains("confirm"),
+            "unexpected WaitingConfirm banner: {waiting}"
+        );
+
+        eng.handle_realtime_event(RealtimeEvent::ControlEvent {
+            control_id: "c2".into(),
+            act_type: "transfer_sync2".into(),
+            act: "upload_batch".into(),
+            data: serde_json::json!({ "syncId": "sync_1", "idx": 2, "err": 0, "isLast": false }),
+        });
+        let batch = eng
+            .status_banner
+            .clone()
+            .expect("upload_batch must update status_banner");
+        assert!(
+            batch.contains("2") && batch != waiting,
+            "unexpected upload_batch banner: {batch}"
+        );
+
+        eng.handle_realtime_event(RealtimeEvent::ControlEvent {
+            control_id: "c3".into(),
+            act_type: "transfer_sync2".into(),
+            act: "transfer_error".into(),
+            data: serde_json::json!({ "syncId": "sync_1", "error_code": 1200 }),
+        });
+        let err_banner = eng
+            .status_banner
+            .clone()
+            .expect("transfer_error must update status_banner");
+        assert!(
+            err_banner.contains("1200") && err_banner != batch,
+            "unexpected transfer_error banner: {err_banner}"
+        );
+
+        eng.status_banner = None;
+        eng.settings.language = Language::English;
+        eng.handle_realtime_event(RealtimeEvent::ControlEvent {
+            control_id: "c4".into(),
+            act_type: "transfer_msg".into(),
+            act: "transfer_after_login".into(),
+            data: serde_json::json!({ "temp_key": "tk_abc", "imei": "imei_1" }),
+        });
+        let after_login = eng
+            .status_banner
+            .clone()
+            .expect("transfer_msg transfer_after_login must update status_banner");
+        assert!(
+            after_login.to_lowercase().contains("sync"),
+            "transfer_after_login English banner must mention sync: {after_login}"
+        );
+    }
+
+    #[test]
+    fn test_photo_group_metadata_storage_roundtrip_legacy_compat_and_reconciliation() {
+        let dir = TempDirGuard::new("photo_group_storage_reconcile");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+        eng.select_conversation("u_quoc_bao").unwrap();
+
+        let grouped_msg = Message {
+            msg_id: "srv_pg_rt_1".into(),
+            cli_msg_id: "1796784600001".into(),
+            conv_id: "u_quoc_bao".into(),
+            from_uid: "u_quoc_bao".into(),
+            sender_name: "Quốc Bảo".into(),
+            msg_type: msg_type::PHOTO,
+            content: "[Hình ảnh]".into(),
+            timestamp_ms: 1_796_784_600_001,
+            status: msg_type::STATUS_DELIVERED,
+            is_outgoing: false,
+            is_recalled: false,
+            is_starred: false,
+            is_pinned: false,
+            e2ee_status: 0,
+            quote: None,
+            mentions: vec![],
+            reactions: vec![],
+            attachment: Some(Attachment {
+                id: "srv_pg_rt_1".into(),
+                name: "photo_1.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                size_bytes: 2048,
+                url: Some("https://cdn.zalo.me/hd_1.jpg".into()),
+                thumb_url: Some("https://cdn.zalo.me/th_1.jpg".into()),
+                local_path: None,
+                width: Some(1536),
+                height: Some(2048),
+                duration_secs: None,
+                ocr_text: None,
+                transfer_progress: Some(1.0),
+                group_layout_id: Some("1796784600000".into()),
+                id_in_group: Some(1),
+                total_item_in_group: Some(4),
+            }),
+            poll: None,
+            sticker_id: None,
+            ttl_secs: 0,
+        };
+        eng.storage
+            .upsert_messages_batch(std::slice::from_ref(&grouped_msg))
+            .unwrap();
+        let (loaded, _) = eng
+            .storage
+            .get_messages_before("u_quoc_bao", None, None, 200)
+            .unwrap();
+        let found = loaded
+            .iter()
+            .find(|m| m.msg_id == "srv_pg_rt_1")
+            .expect("grouped photo must round-trip through SQLite");
+        let found_att = found.attachment.as_ref().expect("attachment present");
+        assert_eq!(found_att.group_layout_id.as_deref(), Some("1796784600000"));
+        assert_eq!(found_att.id_in_group, Some(1));
+        assert_eq!(found_att.total_item_in_group, Some(4));
+
+        let old_json = serde_json::json!({
+            "id": "old_1",
+            "name": "legacy.jpg",
+            "mime_type": "image/jpeg",
+            "size_bytes": 500,
+            "url": "https://cdn.zalo.me/old.jpg",
+            "thumb_url": null,
+            "local_path": null,
+            "width": 640,
+            "height": 480,
+            "duration_secs": null,
+            "ocr_text": null,
+            "transfer_progress": 1.0
+        });
+        let legacy_att: Attachment = serde_json::from_value(old_json).unwrap();
+        assert_eq!(legacy_att.group_layout_id, None);
+        assert_eq!(legacy_att.id_in_group, None);
+        assert_eq!(legacy_att.total_item_in_group, None);
+
+        let prev = found_att.clone();
+        let mut incoming = Some(Attachment {
+            id: "srv_echo_pg".into(),
+            name: "photo_1.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            size_bytes: 0,
+            url: Some("https://cdn.zalo.me/echo_hd.jpg".into()),
+            thumb_url: None,
+            local_path: None,
+            width: None,
+            height: None,
+            duration_secs: None,
+            ocr_text: None,
+            transfer_progress: None,
+            group_layout_id: None,
+            id_in_group: None,
+            total_item_in_group: None,
+        });
+        crate::sync_events::merge_reconciled_attachment(Some(&prev), &mut incoming);
+        let merged = incoming.unwrap();
+        assert_eq!(
+            merged.group_layout_id.as_deref(),
+            Some("1796784600000"),
+            "merge_reconciled_attachment must preserve group_layout_id"
+        );
+        assert_eq!(merged.id_in_group, Some(1));
+        assert_eq!(merged.total_item_in_group, Some(4));
+    }
+
+    #[test]
+    fn test_rapid_multi_photo_send_produces_distinct_ids_and_shared_bundle_meta() {
+        let dir = TempDirGuard::new("rapid_multi_photo_send");
+        let mut eng = ZaloEngine::initialize(dir.path(), None).unwrap();
+        eng.suppress_os_side_effects = true;
+        eng.enter_demo_workspace().unwrap();
+        eng.select_conversation("u_quoc_bao").unwrap();
+
+        let rgba = vec![200u8; 8 * 8 * 4];
+        let png_bytes = zalo_native::zimage::encode_rgba_to_png(8, 8, &rgba).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..3 {
+            let p = dir.path().join(format!("multi_{i}.png"));
+            std::fs::write(&p, &png_bytes).unwrap();
+            paths.push(p);
+        }
+
+        let shared_gid = "1796784700000".to_string();
+        let mut sent = Vec::new();
+        for (idx, p) in paths.iter().enumerate() {
+            let bundle = PhotoBundleMeta {
+                group_layout_id: shared_gid.clone(),
+                id_in_group: idx as u32,
+                total_item_in_group: 3,
+            };
+            let m = eng
+                .send_attachment_message_with_bundle("u_quoc_bao", p, false, Some(&bundle))
+                .unwrap();
+            sent.push(m);
+        }
+
+        let cli_ids: std::collections::HashSet<&str> =
+            sent.iter().map(|m| m.cli_msg_id.as_str()).collect();
+        let att_ids: std::collections::HashSet<&str> = sent
+            .iter()
+            .filter_map(|m| m.attachment.as_ref().map(|a| a.id.as_str()))
+            .collect();
+        assert_eq!(
+            cli_ids.len(),
+            3,
+            "3 rapid photo sends must have 3 strictly distinct cli_msg_ids: {:?}",
+            sent.iter().map(|m| &m.cli_msg_id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            att_ids.len(),
+            3,
+            "3 rapid photo sends must have 3 strictly distinct Attachment.ids to prevent SQLite image row overwrite"
+        );
+
+        for (idx, m) in sent.iter().enumerate() {
+            let att = m.attachment.as_ref().expect("photo attachment");
+            assert_eq!(
+                att.group_layout_id.as_deref(),
+                Some(shared_gid.as_str()),
+                "sent photo {idx} must carry shared group_layout_id"
+            );
+            assert_eq!(att.id_in_group, Some(idx as u32));
+            assert_eq!(att.total_item_in_group, Some(3));
+        }
+
+        let mfl = eng
+            .storage
+            .list_conv_media_files_links("u_quoc_bao", 200)
+            .unwrap();
+        let matching_imgs = mfl
+            .media
+            .iter()
+            .filter(|img| att_ids.contains(img.media_id.as_str()))
+            .count();
+        assert_eq!(
+            matching_imgs, 3,
+            "all 3 rapid photos must persist as distinct rows in SQLite image table"
         );
     }
 }
