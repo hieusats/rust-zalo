@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use zalo_protocol::constants::msg_type;
@@ -192,6 +192,8 @@ pub struct ZaloStorage {
     res_cache: Mutex<LruCache<String, Vec<u8>>>,
     db_path: PathBuf,
     fts_recreated_on_open: AtomicBool,
+    data_rev: AtomicU64,
+    has_ttl_msgs: AtomicBool,
 }
 
 impl ZaloStorage {
@@ -205,12 +207,15 @@ impl ZaloStorage {
         }
         let conn = Connection::open(&db_path).context("open sqlite database")?;
         let fts_recreated = Self::configure_and_init(&conn)?;
+        let has_ttl = Self::query_has_ttl(&conn).unwrap_or(false);
         let store = Self {
             conn: Mutex::new(conn),
             cipher: RwLock::new(StorageCipher::new(encryption_seed)),
             res_cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
             db_path,
             fts_recreated_on_open: AtomicBool::new(fts_recreated),
+            data_rev: AtomicU64::new(1),
+            has_ttl_msgs: AtomicBool::new(has_ttl),
         };
         if fts_recreated {
             store.rebuild_fts_index()?;
@@ -221,17 +226,45 @@ impl ZaloStorage {
     pub fn open_in_memory(encryption_seed: &str) -> Result<Self> {
         let conn = Connection::open_in_memory().context("open in-memory sqlite")?;
         let fts_recreated = Self::configure_and_init(&conn)?;
+        let has_ttl = Self::query_has_ttl(&conn).unwrap_or(false);
         let store = Self {
             conn: Mutex::new(conn),
             cipher: RwLock::new(StorageCipher::new(encryption_seed)),
             res_cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
             db_path: PathBuf::from(":memory:"),
             fts_recreated_on_open: AtomicBool::new(fts_recreated),
+            data_rev: AtomicU64::new(1),
+            has_ttl_msgs: AtomicBool::new(has_ttl),
         };
         if fts_recreated {
             store.rebuild_fts_index()?;
         }
         Ok(store)
+    }
+
+    /// Monotonically increasing write-revision counter bumped on every data mutation
+    /// (messages, pins, polls, friends, groups, conversations, media, labels, clear_user_data).
+    pub fn data_rev(&self) -> u64 {
+        self.data_rev.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_data_rev(&self) {
+        self.data_rev.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Cheap lock-free check indicating whether any ephemeral TTL messages exist in SQLite.
+    pub fn has_ttl_messages(&self) -> bool {
+        self.has_ttl_msgs.load(Ordering::Acquire)
+    }
+
+    fn query_has_ttl(conn: &Connection) -> Result<bool> {
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM TTLItem LIMIT 1) OR EXISTS(SELECT 1 FROM ttlmsg LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     fn configure_and_init(conn: &Connection) -> Result<bool> {
@@ -530,6 +563,8 @@ impl ZaloStorage {
         self.res_cache.lock().clear();
         self.cipher.write().reset_to_base();
         self.fts_recreated_on_open.store(false, Ordering::Release);
+        self.has_ttl_msgs.store(false, Ordering::Release);
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -580,6 +615,7 @@ impl ZaloStorage {
             params![c.id, c.unread_count as i64],
         )?;
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -632,6 +668,7 @@ impl ZaloStorage {
             "UPDATE conversation SET draftText = ?1 WHERE userId = ?2",
             params![draft_text, conv_id],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -717,6 +754,7 @@ impl ZaloStorage {
             )?;
         }
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -765,6 +803,7 @@ impl ZaloStorage {
                 conv_id,
             ],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -813,7 +852,16 @@ impl ZaloStorage {
         tx.execute("DELETE FROM message WHERE toUid = ?1", [conv_id])?;
         tx.execute("DELETE FROM unread_conv WHERE userId = ?1", [conv_id])?;
         tx.execute("DELETE FROM conversation WHERE userId = ?1", [conv_id])?;
+        let remaining_ttl = if self.has_ttl_msgs.load(Ordering::Acquire) {
+            Some(Self::query_has_ttl(&tx)?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(has_ttl) = remaining_ttl {
+            self.has_ttl_msgs.store(has_ttl, Ordering::Release);
+        }
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -831,6 +879,7 @@ impl ZaloStorage {
         let mut conn = self.conn.lock();
         let cipher = self.cipher.read();
         let tx = conn.transaction()?;
+        let mut inserted_ttl = false;
         {
             let mut stmt_msg = tx.prepare_cached(
                 "INSERT INTO message(
@@ -1090,10 +1139,15 @@ impl ZaloStorage {
                         Option::<&str>::None
                     ])?;
                     stmt_ttl_msg.execute(params![m.msg_id, m.conv_id, expire_at])?;
+                    inserted_ttl = true;
                 }
             }
         }
         tx.commit()?;
+        if inserted_ttl {
+            self.has_ttl_msgs.store(true, Ordering::Release);
+        }
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1140,7 +1194,16 @@ impl ZaloStorage {
                 del_image.execute([mid])?;
             }
         }
+        let remaining_ttl = if self.has_ttl_msgs.load(Ordering::Acquire) {
+            Some(Self::query_has_ttl(&tx)?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(has_ttl) = remaining_ttl {
+            self.has_ttl_msgs.store(has_ttl, Ordering::Release);
+        }
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1397,6 +1460,9 @@ impl ZaloStorage {
                 params![status, msg_id],
             )?;
         }
+        if changed > 0 {
+            self.bump_data_rev();
+        }
         Ok(changed > 0)
     }
 
@@ -1419,6 +1485,9 @@ impl ZaloStorage {
         )?;
         tx.execute("DELETE FROM message_fts WHERE msgId = ?1", [&actual_id])?;
         tx.commit()?;
+        if changed > 0 {
+            self.bump_data_rev();
+        }
         Ok(changed > 0)
     }
 
@@ -1429,6 +1498,7 @@ impl ZaloStorage {
              ON CONFLICT(msgId, userId, reaction) DO UPDATE SET count = excluded.count",
             params![r.msg_id, r.user_id, r.icon, r.count],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1438,6 +1508,7 @@ impl ZaloStorage {
             "DELETE FROM reaction WHERE msgId = ?1 AND userId = ?2 AND reaction = ?3",
             params![msg_id, user_id, icon],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1843,6 +1914,7 @@ impl ZaloStorage {
             )?;
         }
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1871,6 +1943,7 @@ impl ZaloStorage {
         tx.execute(r#"DELETE FROM "friend-blocked" WHERE userId = ?1"#, [user_id])?;
         tx.execute("DELETE FROM friends_info WHERE userId = ?1", [user_id])?;
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1900,6 +1973,7 @@ impl ZaloStorage {
         } else {
             conn.execute(r#"DELETE FROM "friend-blocked" WHERE userId = ?1"#, [user_id])?;
         }
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1930,6 +2004,7 @@ impl ZaloStorage {
             "UPDATE friend SET isOnline = ?1, lastOnlineMs = ?2 WHERE userId = ?3",
             params![is_online as i32, last_online_ms, user_id],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1939,6 +2014,7 @@ impl ZaloStorage {
             "UPDATE friend SET isOa = ?1 WHERE userId = ?2",
             params![is_oa as i32, user_id],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1964,6 +2040,7 @@ impl ZaloStorage {
              ON CONFLICT(userId) DO UPDATE SET data = excluded.data",
             params![req.user_id, data],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -1982,6 +2059,7 @@ impl ZaloStorage {
     pub fn delete_friend_request(&self, user_id: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM friends_info WHERE userId = ?1", [user_id])?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2000,6 +2078,7 @@ impl ZaloStorage {
             params![g.group_id, info_json],
         )?;
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2071,6 +2150,7 @@ impl ZaloStorage {
         tx.execute("DELETE FROM group_info WHERE groupId = ?1", [group_id])?;
         tx.execute("DELETE FROM group_topics WHERE groupId = ?1", [group_id])?;
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2098,6 +2178,7 @@ impl ZaloStorage {
             tx.execute("DELETE FROM reminder_extra WHERE id = ?1", [&topic.id])?;
         }
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2127,6 +2208,7 @@ impl ZaloStorage {
         tx.execute("DELETE FROM group_topics WHERE topicId = ?1", [id])?;
         tx.execute("DELETE FROM reminder_extra WHERE id = ?1", [id])?;
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2138,6 +2220,7 @@ impl ZaloStorage {
              ON CONFLICT(id) DO UPDATE SET convId = excluded.convId, data = excluded.data",
             params![p.id, p.conv_id, data],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2169,6 +2252,7 @@ impl ZaloStorage {
              ON CONFLICT(id) DO UPDATE SET convId=excluded.convId, title=excluded.title, content=excluded.content, done=excluded.done, dueMs=excluded.dueMs, data=excluded.data",
             params![t.id, t.conv_id, t.title, t.description, t.done as i32, t.due_ms, data],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2185,6 +2269,7 @@ impl ZaloStorage {
     pub fn delete_todo(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM todo WHERE id = ?1", [id])?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2195,6 +2280,7 @@ impl ZaloStorage {
              ON CONFLICT(id) DO UPDATE SET shortcut=excluded.shortcut, content=excluded.content",
             params![q.id, q.shortcut, q.content],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2215,6 +2301,7 @@ impl ZaloStorage {
     pub fn delete_quick_message(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM quick_message WHERE id = ?1", [id])?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2228,6 +2315,7 @@ impl ZaloStorage {
             "INSERT INTO label(id, name, colorHex) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET name=excluded.name, colorHex=excluded.colorHex",
             params![l.id, l.name, hex_c],
         )?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2254,6 +2342,7 @@ impl ZaloStorage {
         tx.execute("DELETE FROM label WHERE id = ?1", [id])?;
         tx.execute("UPDATE conversation SET label = NULL WHERE label = ?1", [id])?;
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2316,6 +2405,7 @@ impl ZaloStorage {
             )?;
         }
         tx.commit()?;
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2681,6 +2771,8 @@ impl ZaloStorage {
             params![msg_id, conv_id, expire_at_ms],
         )?;
         tx.commit()?;
+        self.has_ttl_msgs.store(true, Ordering::Release);
+        self.bump_data_rev();
         Ok(())
     }
 
@@ -2688,6 +2780,9 @@ impl ZaloStorage {
     /// `reaction`, `star_message`, `Quotes`, `mention`, `TTLItem`, `ttlmsg`, etc.
     /// Returns the list of purged message IDs.
     pub fn purge_expired_ttl_messages(&self, now_ms: i64) -> Result<Vec<String>> {
+        if !self.has_ttl_msgs.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let expired_ids: Vec<String> = {
@@ -2731,7 +2826,12 @@ impl ZaloStorage {
                 del_ttl_msg.execute([mid])?;
             }
         }
+        let remaining_ttl = Self::query_has_ttl(&tx)?;
         tx.commit()?;
+        self.has_ttl_msgs.store(remaining_ttl, Ordering::Release);
+        if !expired_ids.is_empty() {
+            self.bump_data_rev();
+        }
         Ok(expired_ids)
     }
 
@@ -3698,6 +3798,9 @@ mod tests {
             duration_secs: None,
             ocr_text: Some("Chữ ký giám đốc Nguyễn Văn Hùng".into()),
             transfer_progress: None,
+            group_layout_id: None,
+            id_in_group: None,
+            total_item_in_group: None,
         });
 
         let mut m_link = make_msg(
@@ -4134,6 +4237,9 @@ mod tests {
             duration_secs: None,
             ocr_text: None,
             transfer_progress: None,
+            group_layout_id: None,
+            id_in_group: None,
+            total_item_in_group: None,
         });
         db.upsert_message(&m).unwrap();
 
@@ -4431,6 +4537,114 @@ mod tests {
                 ("c_one".to_string(), "1009".to_string()),
                 ("g_two".to_string(), "10000".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn test_data_rev_and_has_ttl_messages_track_mutations() {
+        let db = ZaloStorage::open_in_memory("data-rev-seed").unwrap();
+        let mut rev = db.data_rev();
+        assert!(rev >= 1, "initial data_rev must be >= 1");
+        assert!(
+            !db.has_ttl_messages(),
+            "empty database must report has_ttl_messages == false"
+        );
+
+        db.upsert_conversation(&make_conv("c_rev", "Rev Chat"))
+            .unwrap();
+        let next = db.data_rev();
+        assert!(next > rev, "upsert_conversation must increment data_rev");
+        rev = next;
+
+        let mut msg = make_msg("m_rev_1", "c_rev", 1000, "hello");
+        db.upsert_message(&msg).unwrap();
+        let next = db.data_rev();
+        assert!(next > rev, "upsert_message must increment data_rev");
+        rev = next;
+
+        msg.is_pinned = true;
+        db.upsert_message(&msg).unwrap();
+        let next = db.data_rev();
+        assert!(next > rev, "pinning a message must increment data_rev");
+        rev = next;
+
+        let poll = Poll {
+            id: "poll_rev_1".into(),
+            conv_id: "c_rev".into(),
+            question: "Lunch?".into(),
+            creator_id: "u1".into(),
+            creator_name: "An".into(),
+            options: vec![PollOption {
+                id: "opt1".into(),
+                text: "Pho".into(),
+                voter_ids: vec![],
+            }],
+            allow_multi_choice: false,
+            anonymous: false,
+            closed: false,
+            created_ms: 2000,
+            expire_ms: None,
+        };
+        db.upsert_poll(&poll).unwrap();
+        let next = db.data_rev();
+        assert!(next > rev, "upsert_poll must increment data_rev");
+        rev = next;
+
+        let friend = Friend {
+            user_id: "u_rev".into(),
+            display_name: "Binh".into(),
+            alias: None,
+            phone: "0900000000".into(),
+            avatar_url: "https://ava.example/binh.jpg".into(),
+            status_text: String::new(),
+            is_online: true,
+            last_online_ms: 3000,
+            is_close_friend: false,
+            is_blocked: false,
+        };
+        db.upsert_friend(&friend).unwrap();
+        let next = db.data_rev();
+        assert!(next > rev, "upsert_friend must increment data_rev");
+        rev = next;
+
+        db.delete_message("m_rev_1").unwrap();
+        let next = db.data_rev();
+        assert!(next > rev, "delete_message must increment data_rev");
+        rev = next;
+
+        assert!(
+            !db.has_ttl_messages(),
+            "non-TTL writes must keep has_ttl_messages == false"
+        );
+
+        let mut ttl_msg = make_msg("m_ttl_1", "c_rev", 5000, "ephemeral");
+        ttl_msg.ttl_secs = 5;
+        db.upsert_message(&ttl_msg).unwrap();
+        assert!(
+            db.has_ttl_messages(),
+            "inserting a TTL message must set has_ttl_messages == true"
+        );
+        let next = db.data_rev();
+        assert!(next > rev, "TTL upsert_message must increment data_rev");
+        rev = next;
+
+        let purged = db.purge_expired_ttl_messages(15_000).unwrap();
+        assert_eq!(purged, vec!["m_ttl_1".to_string()]);
+        assert!(
+            !db.has_ttl_messages(),
+            "purging the last TTL message must reset has_ttl_messages == false"
+        );
+        let next = db.data_rev();
+        assert!(
+            next > rev,
+            "purge_expired_ttl_messages deleting rows must increment data_rev"
+        );
+        rev = next;
+
+        db.clear_user_data().unwrap();
+        assert!(
+            db.data_rev() > rev,
+            "clear_user_data must increment data_rev"
         );
     }
 }

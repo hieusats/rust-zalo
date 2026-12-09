@@ -75,7 +75,18 @@ pub fn decode_base64_rgba(b64_data: &str) -> Result<DecodedRgba> {
 }
 
 pub fn decode_bytes_rgba(bytes: &[u8]) -> Result<DecodedRgba> {
+    decode_bytes_rgba_bounded(bytes, 0)
+}
+
+/// Decode image bytes into RGBA pixels, downscaling proportionally so neither edge exceeds
+/// `max_edge` when `max_edge > 0`. Images already within `max_edge` are never upscaled.
+pub fn decode_bytes_rgba_bounded(bytes: &[u8], max_edge: u32) -> Result<DecodedRgba> {
     let img = load_any_image(bytes)?;
+    let img = if max_edge > 0 && img.width().max(img.height()) > max_edge {
+        img.resize(max_edge, max_edge, FilterType::Triangle)
+    } else {
+        img
+    };
     let rgba = img.to_rgba8();
     Ok(DecodedRgba {
         width: rgba.width(),
@@ -298,4 +309,46 @@ pub fn capture_screenshot_region(output_path: &Path) -> Result<()> {
     }
 
     capture_screenshot(output_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_test_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let img = RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        });
+        let mut out = Cursor::new(Vec::new());
+        let mut enc = JpegEncoder::new_with_quality(&mut out, 75);
+        enc.encode_image(&img).expect("encode test jpeg");
+        out.into_inner()
+    }
+
+    #[test]
+    fn test_decode_bytes_rgba_bounded_downscales_and_never_upscales() {
+        let large_jpeg = encode_test_jpeg(2400, 1800);
+        let dec = decode_bytes_rgba_bounded(&large_jpeg, 640)
+            .expect("bounded decode of 2400x1800 JPEG must succeed");
+        assert_eq!(
+            (dec.width, dec.height),
+            (640, 480),
+            "2400x1800 bounded to 640 must preserve 4:3 aspect ratio at 640x480"
+        );
+        assert_eq!(
+            dec.rgba.len(),
+            640 * 480 * 4,
+            "RGBA payload must be 1,228,800 bytes instead of full 17,280,000 bytes"
+        );
+
+        let small_jpeg = encode_test_jpeg(300, 200);
+        let small = decode_bytes_rgba_bounded(&small_jpeg, 640)
+            .expect("bounded decode of 300x200 JPEG must succeed");
+        assert_eq!(
+            (small.width, small.height),
+            (300, 200),
+            "images smaller than max_edge must never be upscaled"
+        );
+        assert_eq!(small.rgba.len(), 300 * 200 * 4);
+    }
 }

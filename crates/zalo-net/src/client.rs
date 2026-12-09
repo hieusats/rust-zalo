@@ -737,6 +737,36 @@ impl ZaloApiClient {
             }
         }
 
+        let socket_settings = settings
+            .and_then(|s| s.get("features"))
+            .and_then(|f| f.get("socket"));
+        let positive_u64 = |v: Option<&Value>| -> Option<u64> {
+            let v = v?;
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .filter(|&n| n > 0)
+        };
+        let socket_ping_interval_secs =
+            positive_u64(socket_settings.and_then(|s| s.get("ping_interval")))
+                .map(|ms| (ms / 1000).clamp(15, 300))
+                .unwrap_or(60);
+        let establish_timeout_ms =
+            positive_u64(socket_settings.and_then(|s| s.get("establish_timeout")))
+                .map(|ms| ms.clamp(3_000, 60_000))
+                .unwrap_or(15_000);
+        let authen_timeout_ms =
+            positive_u64(socket_settings.and_then(|s| s.get("timeout_authen")))
+                .map(|ms| ms.clamp(3_000, 60_000))
+                .unwrap_or(15_000);
+        let keepalive_duration_secs = positive_u64(
+            settings
+                .and_then(|s| s.get("keepalive"))
+                .and_then(|k| k.get("keepalive_duration")),
+        )
+        .map(|secs| secs.clamp(30, 600))
+        .unwrap_or(120);
+
         Ok(ServerConfig {
             server_time: data["server_time"].as_i64().unwrap_or(0),
             encrypt_param_enabled: enc_enabled,
@@ -748,6 +778,10 @@ impl ZaloApiClient {
                 .and_then(|s| s["authen"]["login_scr"]["enable_zent_login_email"].as_i64())
                 .map(|v| v != 0)
                 .unwrap_or(false),
+            socket_ping_interval_secs,
+            keepalive_duration_secs,
+            establish_timeout_ms,
+            authen_timeout_ms,
             raw: body,
         })
     }
@@ -2173,21 +2207,9 @@ impl ZaloApiClient {
         Ok(val)
     }
 
-    /// `POST /api/v2/login/logOut` (encrypted Zalo PC v2 logout) + local credential & cookie clear.
-    pub async fn logout_v2(&self, language: Language, comp_id: Option<&str>) -> Result<Value> {
-        let mut payload = json!({
-            "time": Utc::now().timestamp(),
-            "imei": self.imei(),
-            "computer_name": self.computer_name(),
-            "language": language.code(),
-        });
-        if let Some(cid) = comp_id {
-            payload["compId"] = json!(cid);
-        }
-        let val = self
-            .call_encrypted_post(ServiceDomain::Auth, "/api/v2/login/logOut", &payload)
-            .await?;
-        self.clear_session();
-        Ok(val)
+    /// Logout via active `GET /api/login/logOut` (`ServiceDomain::Auth`) + local credential & cookie clear.
+    /// Avoids retired `/api/v2/login/logOut` (HTTP 404).
+    pub async fn logout_v2(&self, _language: Language, _comp_id: Option<&str>) -> Result<Value> {
+        self.logout().await
     }
 }

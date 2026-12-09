@@ -27,6 +27,13 @@ use crate::theme::{
     local_day_key, status_dot, truncate_str, zalo_avatar_with_bitmap, ZaloColors,
 };
 
+struct OpenPhotoRequest {
+    msg_id: Option<String>,
+    local_path: Option<PathBuf>,
+    remote_url: Option<String>,
+    title: String,
+}
+
 impl ZaloCpuiApp {
     pub(crate) fn render_chat_area(&mut self, ui: &mut Ui<'_>, colors: &ZaloColors) {
         let lang = self.engine.settings.language;
@@ -57,7 +64,7 @@ impl ZaloCpuiApp {
         let mut star_action: Option<String> = None;
         let mut pin_action: Option<(String, bool)> = None;
         let mut retry_action: Option<String> = None;
-        let mut open_photo: Option<(PathBuf, String)> = None;
+        let mut open_photo: Option<OpenPhotoRequest> = None;
         let mut download_file_req: Option<(String, String, DownloadOpenMode, String)> = None;
         let mut play_voice_req: Option<(String, Option<String>, Option<String>)> = None;
         let mut ai_translate_req: Option<(String, String)> = None;
@@ -93,28 +100,27 @@ impl ZaloCpuiApp {
             .auto_download_media_mb
             .saturating_mul(1024 * 1024);
 
-        let mut friend_avatar_urls: HashMap<String, String> = HashMap::new();
-        for f in &self.engine.friends {
-            if !f.avatar_url.is_empty() {
-                friend_avatar_urls.insert(f.user_id.clone(), f.avatar_url.clone());
-            }
-        }
-        if let Some(ref g) = active_group {
-            for mem in &g.members {
-                if !mem.avatar_url.is_empty() {
-                    friend_avatar_urls
-                        .entry(mem.user_id.clone())
-                        .or_insert_with(|| mem.avatar_url.clone());
-                }
-            }
-        }
+        let _ = self.cached_friend_avatar_urls();
 
         let mut sticker_urls_to_resolve: Vec<(String, i32)> = Vec::new();
 
         for m in &all_msgs {
             if !m.is_outgoing && !sender_avatars.contains_key(&m.from_uid) {
-                if let Some(url) = friend_avatar_urls.get(&m.from_uid) {
-                    if let Some(bmp) = self.get_or_fetch_remote_avatar(url) {
+                let avatar_url = self
+                    .friend_avatar_cache
+                    .1
+                    .get(&m.from_uid)
+                    .cloned()
+                    .or_else(|| {
+                        active_group.as_ref().and_then(|g| {
+                            g.members
+                                .iter()
+                                .find(|mem| mem.user_id == m.from_uid && !mem.avatar_url.is_empty())
+                                .map(|mem| mem.avatar_url.clone())
+                        })
+                    });
+                if let Some(url) = avatar_url {
+                    if let Some(bmp) = self.get_or_fetch_remote_avatar(&url) {
                         sender_avatars.insert(m.from_uid.clone(), bmp);
                     }
                 }
@@ -179,8 +185,10 @@ impl ZaloCpuiApp {
                                 if let Some(bmp) = self.get_or_fetch_remote_image(url) {
                                     msg_thumbs.insert(m.msg_id.clone(), bmp);
                                 }
-                            } else if let Some(bmp) = self.thumb_cache.get(url.trim()) {
-                                msg_thumbs.insert(m.msg_id.clone(), bmp);
+                            } else if let Some(key) = crate::app::normalize_remote_media_url(url) {
+                                if let Some(bmp) = self.thumb_cache.get(&key) {
+                                    msg_thumbs.insert(m.msg_id.clone(), bmp);
+                                }
                             }
                         }
                     }
@@ -216,7 +224,7 @@ impl ZaloCpuiApp {
             });
         }
 
-        let pinned_msgs = self.engine.list_pinned_messages(&conv.id);
+        let pinned_msgs = self.cached_conv_ui(&conv.id).pinned_msgs.clone();
         let e2ee_state = self.engine.e2ee_state_for(&conv.id);
         let ws_connected = self.engine.perf.ws_connected;
 
@@ -676,22 +684,28 @@ impl ZaloCpuiApp {
                         let mut prev_ts: i64 = 0;
                         let mut shown_count: usize = 0;
 
-                        for m in &all_msgs {
-                            if conv.is_cloud && !matches_cloud_filter(m, self.cloud_filter) {
-                                continue;
-                            }
-                            shown_count += 1;
-                            let is_search_hit = !filter_folded.is_empty()
-                                && (matched_ids.contains(m.msg_id.as_str())
-                                    || zalo_storage::fold_vietnamese(&m.content)
-                                        .contains(&filter_folded));
-                            let is_highlighted =
-                                self.highlighted_msg_id.as_deref() == Some(m.msg_id.as_str());
+                        let visible_msgs: Vec<Message> = if conv.is_cloud {
+                            all_msgs
+                                .iter()
+                                .filter(|m| matches_cloud_filter(m, self.cloud_filter))
+                                .cloned()
+                                .collect()
+                        } else {
+                            all_msgs.clone()
+                        };
+                        let timeline_entries = group_timeline_messages(&visible_msgs);
 
-                            let cur_day = local_day_key(m.timestamp_ms);
+                        for entry in &timeline_entries {
+                            let (first_m, last_m, entry_count) = match entry {
+                                TimelineEntry::Single(m) => (*m, *m, 1usize),
+                                TimelineEntry::PhotoGroup(g) => (g[0], g[g.len() - 1], g.len()),
+                            };
+                            shown_count += entry_count;
+
+                            let cur_day = local_day_key(first_m.timestamp_ms);
                             if cur_day.is_some() && cur_day != prev_day {
                                 prev_day = cur_day;
-                                let day_lbl = format_date_divider(m.timestamp_ms, lang);
+                                let day_lbl = format_date_divider(first_m.timestamp_ms, lang);
                                 ui.row().w_fill().justify_center().py(4).children(|ui| {
                                     ui.row()
                                         .px(10)
@@ -704,15 +718,525 @@ impl ZaloCpuiApp {
                                         });
                                 });
                             } else if prev_ts > 0
-                                && m.timestamp_ms.saturating_sub(prev_ts) >= limits::THREAD_BREAK_MS
+                                && first_m.timestamp_ms.saturating_sub(prev_ts)
+                                    >= limits::THREAD_BREAK_MS
                             {
                                 ui.row().w_fill().justify_center().py(2).children(|ui| {
-                                    ui.text(format_short_time(m.timestamp_ms))
+                                    ui.text(format_short_time(first_m.timestamp_ms))
                                         .text_size(11.0)
                                         .muted();
                                 });
                             }
-                            prev_ts = m.timestamp_ms;
+                            prev_ts = last_m.timestamp_ms;
+
+                            if let TimelineEntry::PhotoGroup(group_msgs) = entry {
+                                let is_search_hit = !filter_folded.is_empty()
+                                    && group_msgs.iter().any(|m| {
+                                        matched_ids.contains(m.msg_id.as_str())
+                                            || zalo_storage::fold_vietnamese(&m.content)
+                                                .contains(&filter_folded)
+                                    });
+                                let is_highlighted = group_msgs.iter().any(|m| {
+                                    self.highlighted_msg_id.as_deref() == Some(m.msg_id.as_str())
+                                });
+                                let any_failed = group_msgs
+                                    .iter()
+                                    .find(|m| m.status == msg_type::STATUS_FAIL)
+                                    .copied();
+                                let any_starred = group_msgs.iter().any(|m| m.is_starred);
+                                let agg_reactions = self.engine.aggregated_reactions(last_m);
+                                let group_key = format!("pg_{}", first_m.msg_id);
+                                let grid_w = if self.compact_mode { 290.0 } else { 384.0 };
+                                let bubble_max_w = if self.compact_mode { 320.0 } else { 416.0 };
+                                let dims: Vec<(Option<u32>, Option<u32>)> = group_msgs
+                                    .iter()
+                                    .map(|gm| {
+                                        if let Some(bmp) = msg_thumbs.get(&gm.msg_id) {
+                                            let (bw, bh) = bmp.size();
+                                            (Some(bw), Some(bh))
+                                        } else if let Some(att) = &gm.attachment {
+                                            (att.width, att.height)
+                                        } else {
+                                            (None, None)
+                                        }
+                                    })
+                                    .collect();
+                                let album_layout =
+                                    compute_photo_group_layout(&dims, grid_w, self.compact_mode);
+                                let user_caption = group_msgs.iter().find_map(|gm| {
+                                    let trimmed = gm.content.trim();
+                                    if is_photo_placeholder_text(trimmed) {
+                                        return None;
+                                    }
+                                    let is_filename = gm
+                                        .attachment
+                                        .as_ref()
+                                        .is_some_and(|a| a.name.trim() == trimmed);
+                                    if is_filename {
+                                        None
+                                    } else {
+                                        Some(trimmed)
+                                    }
+                                });
+                                let count_label = format!(
+                                    "{} {}",
+                                    group_msgs.len(),
+                                    bi(lang, "ảnh", "photos")
+                                );
+
+                                ui.key(&group_key, |ui| {
+                                    let row = ui.row().w_fill().gap(8).items_start();
+                                    let row = if first_m.is_outgoing {
+                                        row.justify_end()
+                                    } else {
+                                        row.justify_start()
+                                    };
+                                    row.children(|ui| {
+                                        if !first_m.is_outgoing {
+                                            let sender_bmp =
+                                                sender_avatars.get(&first_m.from_uid).or_else(
+                                                    || {
+                                                        (!conv.is_group)
+                                                            .then_some(conv_ava_bmp.as_ref())
+                                                            .flatten()
+                                                    },
+                                                );
+                                            zalo_avatar_with_bitmap(
+                                                ui,
+                                                &first_m.from_uid,
+                                                &first_m.sender_name,
+                                                30.0,
+                                                false,
+                                                false,
+                                                sender_bmp,
+                                                colors,
+                                            );
+                                        }
+
+                                        let bubble_bg = if is_highlighted {
+                                            colors.highlight_bg
+                                        } else if first_m.is_outgoing {
+                                            colors.bubble_out
+                                        } else {
+                                            colors.bubble_in
+                                        };
+                                        let bubble_border = if is_highlighted || is_search_hit {
+                                            colors.primary
+                                        } else if any_failed.is_some() {
+                                            colors.danger
+                                        } else {
+                                            colors.border
+                                        };
+
+                                        ui.column()
+                                            .max_w(bubble_max_w)
+                                            .min_w(0)
+                                            .bg(bubble_bg)
+                                            .border(
+                                                if is_highlighted { 2 } else { 1 },
+                                                bubble_border,
+                                            )
+                                            .rounded_lg()
+                                            .px(10)
+                                            .py(8)
+                                            .gap(6)
+                                            .children(|ui| {
+                                                if !first_m.is_outgoing && conv.is_group {
+                                                    ui.text(&first_m.sender_name)
+                                                        .text_size(12.0)
+                                                        .font_semibold()
+                                                        .text_color(colors.primary);
+                                                }
+
+                                                if let Some(q) = &first_m.quote {
+                                                    ui.column()
+                                                        .w_fill()
+                                                        .bg(colors.surface)
+                                                        .border(1, colors.border)
+                                                        .rounded_sm()
+                                                        .px(8)
+                                                        .py(4)
+                                                        .gap(2)
+                                                        .children(|ui| {
+                                                            ui.text(&q.sender_name)
+                                                                .text_size(11.5)
+                                                                .font_semibold()
+                                                                .text_color(colors.primary);
+                                                            ui.text(truncate_str(&q.preview, 70))
+                                                                .text_size(12.0)
+                                                                .muted();
+                                                        });
+                                                }
+
+                                                let header_muted = if first_m.is_outgoing {
+                                                    colors.bubble_out_muted
+                                                } else {
+                                                    colors.text_secondary
+                                                };
+                                                if let Some(caption) = user_caption {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .gap(6)
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .children(|ui| {
+                                                            ui.text(caption).w_fill();
+                                                            ui.text(&count_label)
+                                                                .text_size(11.0)
+                                                                .text_color(header_muted);
+                                                        });
+                                                } else {
+                                                    ui.row()
+                                                        .gap(4)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            ui.icon(IconName::Image)
+                                                                .size(12)
+                                                                .text_color(header_muted);
+                                                            ui.text(&count_label)
+                                                                .text_size(11.0)
+                                                                .text_color(header_muted);
+                                                        });
+                                                }
+
+                                                ui.column()
+                                                    .gap(album_layout.spacing)
+                                                    .children(|ui| {
+                                                        for (ri, arow) in
+                                                            album_layout.rows.iter().enumerate()
+                                                        {
+                                                            ui.key(ri, |ui| {
+                                                                ui.row()
+                                                                    .gap(album_layout.spacing)
+                                                                    .items_center()
+                                                                    .children(|ui| {
+                                                                        for tile in &arow.tiles {
+                                                                            let tm = group_msgs
+                                                                                [tile.index];
+                                                                            ui.key(
+                                                                                &tm.msg_id,
+                                                                                |ui| {
+                                                                                    let att = tm
+                                                                                        .attachment
+                                                                                        .as_ref();
+                                                                                    let remote_dl_url = att.and_then(|a| {
+                                                                                        a.url
+                                                                                            .as_deref()
+                                                                                            .filter(|s| !s.is_empty())
+                                                                                            .or_else(|| {
+                                                                                                a.thumb_url
+                                                                                                    .as_deref()
+                                                                                                    .filter(|s| !s.is_empty())
+                                                                                            })
+                                                                                    });
+                                                                                    let dl_name = att
+                                                                                        .map(|a| {
+                                                                                            if a.name.trim().is_empty() {
+                                                                                                format!("{}.jpg", tm.msg_id)
+                                                                                            } else {
+                                                                                                a.name.clone()
+                                                                                            }
+                                                                                        })
+                                                                                        .unwrap_or_else(|| {
+                                                                                            format!("{}.jpg", tm.msg_id)
+                                                                                        });
+                                                                                    let tile_resp = if let Some(bmp) =
+                                                                                        msg_thumbs.get(&tm.msg_id)
+                                                                                    {
+                                                                                        let (bw, bh) = bmp.size();
+                                                                                        let (draw_w, draw_h, ox, oy) =
+                                                                                            cover_fit_rect(
+                                                                                                bw,
+                                                                                                bh,
+                                                                                                tile.width,
+                                                                                                tile.height,
+                                                                                            );
+                                                                                        let (_, r) = ui
+                                                                                            .stack()
+                                                                                            .size(tile.width, tile.height)
+                                                                                            .rounded_sm()
+                                                                                            .overflow_hidden()
+                                                                                            .bg(colors.surface)
+                                                                                            .children_with_response(|ui| {
+                                                                                                ui.image(bmp)
+                                                                                                    .size(draw_w, draw_h)
+                                                                                                    .offset(ox, oy);
+                                                                                            });
+                                                                                        r
+                                                                                    } else {
+                                                                                        let (_, r) = ui
+                                                                                            .column()
+                                                                                            .size(tile.width, tile.height)
+                                                                                            .center()
+                                                                                            .bg(colors.surface)
+                                                                                            .border(1, colors.border)
+                                                                                            .rounded_sm()
+                                                                                            .overflow_hidden()
+                                                                                            .children_with_response(|ui| {
+                                                                                                ui.icon(IconName::Image)
+                                                                                                    .size(22)
+                                                                                                    .text_color(colors.text_secondary);
+                                                                                            });
+                                                                                        r
+                                                                                    };
+                                                                                    ui.tooltip(
+                                                                                        &tile_resp,
+                                                                                        bi(
+                                                                                            lang,
+                                                                                            "Bấm để xem ảnh lớn & trích xuất chữ OCR",
+                                                                                            "Click to open Photo Viewer & OCR",
+                                                                                        ),
+                                                                                    );
+                                                                                    if tile_resp.clicked() {
+                                                                                        let local_p = att
+                                                                                            .and_then(|a| a.local_path.as_deref())
+                                                                                            .filter(|s| !s.is_empty());
+                                                                                        let title = photo_display_title(local_p, &dl_name);
+                                                                                        open_photo = Some(OpenPhotoRequest {
+                                                                                            msg_id: Some(tm.msg_id.clone()),
+                                                                                            local_path: local_p.map(PathBuf::from),
+                                                                                            remote_url: remote_dl_url.map(str::to_string),
+                                                                                            title,
+                                                                                        });
+                                                                                    }
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    });
+                                                            });
+                                                        }
+                                                    });
+
+                                                let footer_muted = if first_m.is_outgoing {
+                                                    colors.bubble_out_muted
+                                                } else {
+                                                    colors.text_secondary
+                                                };
+                                                ui.row()
+                                                    .w_fill()
+                                                    .gap(5)
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .children(|ui| {
+                                                        let t_resp = ui
+                                                            .text(format_short_time(
+                                                                last_m.timestamp_ms,
+                                                            ))
+                                                            .text_size(11.0)
+                                                            .text_color(footer_muted)
+                                                            .response();
+                                                        ui.tooltip(
+                                                            &t_resp,
+                                                            format_full_time(last_m.timestamp_ms),
+                                                        );
+
+                                                        if last_m.e2ee_status == msg_type::E2EE {
+                                                            ui.icon(IconName::Lock)
+                                                                .size(11)
+                                                                .text_color(colors.e2ee);
+                                                        }
+                                                        if any_starred {
+                                                            ui.icon(IconName::Star)
+                                                                .size(11)
+                                                                .text_color(colors.star);
+                                                        }
+                                                        if first_m.is_outgoing {
+                                                            if let Some(failed_m) = any_failed {
+                                                                ui.text(bi(
+                                                                    lang,
+                                                                    "Gửi lỗi",
+                                                                    "Failed",
+                                                                ))
+                                                                .text_size(10.5)
+                                                                .text_color(colors.danger);
+                                                                if ui
+                                                                    .button(
+                                                                        self.engine
+                                                                            .i18n
+                                                                            .t(lang, "RETRY"),
+                                                                    )
+                                                                    .icon(IconName::Refresh)
+                                                                    .small()
+                                                                    .outline()
+                                                                    .clicked()
+                                                                {
+                                                                    retry_action =
+                                                                        Some(failed_m.msg_id.clone());
+                                                                }
+                                                            } else {
+                                                                let st_lbl = match last_m.status {
+                                                                    msg_type::STATUS_SEEN
+                                                                    | msg_type::STATUS_READ => {
+                                                                        bi(lang, "Đã xem", "Seen")
+                                                                    }
+                                                                    msg_type::STATUS_DELIVERED => {
+                                                                        bi(
+                                                                            lang,
+                                                                            "Đã nhận",
+                                                                            "Delivered",
+                                                                        )
+                                                                    }
+                                                                    _ => {
+                                                                        bi(lang, "Đã gửi", "Sent")
+                                                                    }
+                                                                };
+                                                                ui.text(st_lbl)
+                                                                    .text_size(10.5)
+                                                                    .text_color(footer_muted);
+                                                            }
+                                                        }
+
+                                                        for (ri, (icon, cnt, mine)) in
+                                                            agg_reactions.iter().enumerate()
+                                                        {
+                                                            ui.key(ri, |ui| {
+                                                                let btn = ui
+                                                                    .button(format!(
+                                                                        "{icon} {cnt}"
+                                                                    ))
+                                                                    .small();
+                                                                let hit = if *mine {
+                                                                    btn.primary().clicked()
+                                                                } else {
+                                                                    btn.outline().clicked()
+                                                                };
+                                                                if hit {
+                                                                    react_action = Some((
+                                                                        last_m.msg_id.clone(),
+                                                                        last_m.cli_msg_id.clone(),
+                                                                        icon.clone(),
+                                                                    ));
+                                                                }
+                                                            });
+                                                        }
+
+                                                        ui.spacer();
+                                                        let more = ui
+                                                            .button("⋯")
+                                                            .small()
+                                                            .ghost()
+                                                            .tooltip(bi(
+                                                                lang,
+                                                                "Tùy chọn nhóm ảnh",
+                                                                "Photo album actions",
+                                                            ))
+                                                            .response();
+                                                        ui.popover(&more)
+                                                            .align(Align::End)
+                                                            .children(|ui| {
+                                                                ui.row()
+                                                                    .w_fill()
+                                                                    .gap(2)
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .children(|ui| {
+                                                                        for emo in QUICK_REACTIONS {
+                                                                            if ui
+                                                                                .button(*emo)
+                                                                                .small()
+                                                                                .ghost()
+                                                                                .clicked()
+                                                                            {
+                                                                                react_action =
+                                                                                    Some((
+                                                                                        last_m
+                                                                                            .msg_id
+                                                                                            .clone(),
+                                                                                        last_m
+                                                                                            .cli_msg_id
+                                                                                            .clone(),
+                                                                                        (*emo)
+                                                                                            .to_string(),
+                                                                                    ));
+                                                                                ui.close_popover();
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                ui.menu_separator();
+                                                                ui.column().w_fill().gap(0).children(|ui| {
+                                                                    if ui
+                                                                        .menu_item(self.engine.i18n.t(lang, "REPLY"))
+                                                                        .icon(IconName::Quote)
+                                                                        .clicked()
+                                                                    {
+                                                                        self.reply_quote = Some(QuoteRef {
+                                                                            msg_id: last_m.msg_id.clone(),
+                                                                            cli_msg_id: last_m.cli_msg_id.clone(),
+                                                                            from_uid: last_m.from_uid.clone(),
+                                                                            sender_name: last_m.sender_name.clone(),
+                                                                            preview: count_label.clone(),
+                                                                            msg_type: last_m.msg_type,
+                                                                            ts_ms: last_m.timestamp_ms,
+                                                                        });
+                                                                    }
+                                                                    if ui
+                                                                        .menu_item(self.engine.i18n.t(lang, "FORWARD"))
+                                                                        .icon(IconName::Share)
+                                                                        .clicked()
+                                                                    {
+                                                                        forward_req = Some(last_m.clone());
+                                                                    }
+                                                                    if ui
+                                                                        .menu_item(if last_m.is_starred {
+                                                                            self.engine.i18n.t(lang, "UNSTAR")
+                                                                        } else {
+                                                                            self.engine.i18n.t(lang, "STAR")
+                                                                        })
+                                                                        .icon(IconName::Star)
+                                                                        .clicked()
+                                                                    {
+                                                                        star_action = Some(last_m.msg_id.clone());
+                                                                    }
+                                                                    if ui
+                                                                        .menu_item(if last_m.is_pinned {
+                                                                            self.engine.i18n.t(lang, "UNPIN")
+                                                                        } else {
+                                                                            self.engine.i18n.t(lang, "PIN")
+                                                                        })
+                                                                        .icon(IconName::Pin)
+                                                                        .clicked()
+                                                                    {
+                                                                        pin_action = Some((last_m.msg_id.clone(), last_m.is_pinned));
+                                                                    }
+                                                                    ui.menu_separator();
+                                                                    if ui
+                                                                        .menu_item(bi(lang, "Xóa chỉ ở phía tôi", "Delete for me"))
+                                                                        .icon(IconName::Trash)
+                                                                        .clicked()
+                                                                    {
+                                                                        delete_for_me_action = Some((
+                                                                            last_m.msg_id.clone(),
+                                                                            last_m.cli_msg_id.clone(),
+                                                                        ));
+                                                                    }
+                                                                    if last_m.is_outgoing
+                                                                        && ui
+                                                                            .menu_item(self.engine.i18n.t(lang, "RECALL"))
+                                                                            .icon(IconName::Undo)
+                                                                            .danger()
+                                                                            .clicked()
+                                                                    {
+                                                                        recall_action = Some((
+                                                                            last_m.msg_id.clone(),
+                                                                            last_m.cli_msg_id.clone(),
+                                                                        ));
+                                                                    }
+                                                                });
+                                                            });
+                                                    });
+                                            });
+                                    });
+                                });
+                                continue;
+                            }
+
+                            let m = first_m;
+                            let is_search_hit = !filter_folded.is_empty()
+                                && (matched_ids.contains(m.msg_id.as_str())
+                                    || zalo_storage::fold_vietnamese(&m.content)
+                                        .contains(&filter_folded));
+                            let is_highlighted =
+                                self.highlighted_msg_id.as_deref() == Some(m.msg_id.as_str());
 
                             let agg_reactions = self.engine.aggregated_reactions(m);
 
@@ -1008,7 +1532,11 @@ impl ZaloCpuiApp {
                                                     });
                                                 }
 
-                                                if !m.content.is_empty() {
+                                                let hide_photo_placeholder =
+                                                    is_inline_photo_type(m.msg_type)
+                                                        && m.attachment.is_some()
+                                                        && is_photo_placeholder_text(&m.content);
+                                                if !m.content.is_empty() && !hide_photo_placeholder {
                                                     ui.text(&m.content);
                                                 }
 
@@ -1116,51 +1644,79 @@ impl ZaloCpuiApp {
                                                                 ),
                                                             );
                                                             if img_resp.clicked() {
-                                                                if let Some(lp) = &att.local_path {
-                                                                    open_photo = Some((
-                                                                        PathBuf::from(lp),
-                                                                        photo_display_title(
-                                                                            Some(lp),
-                                                                            &dl_name,
-                                                                        ),
-                                                                    ));
-                                                                } else if let Some(url) =
-                                                                    remote_dl_url
-                                                                {
-                                                                    download_file_req = Some((
-                                                                        url.to_string(),
-                                                                        dl_name.clone(),
-                                                                        DownloadOpenMode::PhotoViewer {
-                                                                            title: dl_name,
-                                                                        },
-                                                                        m.msg_id.clone(),
-                                                                    ));
-                                                                }
-                                                            }
-                                                        } else if let Some(url) = remote_dl_url {
-                                                            if ui
-                                                                .button(format!(
-                                                                    "{} ({})",
-                                                                    bi(
-                                                                        lang,
-                                                                        "Tải hình ảnh",
-                                                                        "Download photo"
+                                                                let local_p = att
+                                                                    .local_path
+                                                                    .as_deref()
+                                                                    .filter(|s| !s.is_empty());
+                                                                open_photo = Some(OpenPhotoRequest {
+                                                                    msg_id: Some(m.msg_id.clone()),
+                                                                    local_path: local_p.map(PathBuf::from),
+                                                                    remote_url: remote_dl_url.map(str::to_string),
+                                                                    title: photo_display_title(
+                                                                        local_p,
+                                                                        &dl_name,
                                                                     ),
-                                                                    truncate_str(&dl_name, 24)
-                                                                ))
-                                                                .icon(IconName::Image)
-                                                                .small()
-                                                                .outline()
-                                                                .clicked()
+                                                                });
+                                                            }
+                                                        } else {
+                                                            let max_photo_w = if self.compact_mode {
+                                                                250.0
+                                                            } else {
+                                                                300.0
+                                                            };
+                                                            let (skel_w, skel_h) = match (att.width, att.height) {
+                                                                (Some(w), Some(h)) if w > 0 && h > 0 => {
+                                                                    let (dw, dh) = inline_photo_display_size(
+                                                                        w,
+                                                                        h,
+                                                                        max_photo_w,
+                                                                        360.0,
+                                                                    );
+                                                                    (dw.max(120.0), dh.max(64.0))
+                                                                }
+                                                                _ => (
+                                                                    if self.compact_mode { 200.0 } else { 220.0 },
+                                                                    165.0,
+                                                                ),
+                                                            };
+                                                            let (_, skel_resp) = ui
+                                                                .column()
+                                                                .size(skel_w, skel_h)
+                                                                .center()
+                                                                .bg(colors.surface)
+                                                                .border(1, colors.border)
+                                                                .rounded_md()
+                                                                .overflow_hidden()
+                                                                .children_with_response(|ui| {
+                                                                    ui.icon(IconName::Image)
+                                                                        .size(28)
+                                                                        .text_color(colors.text_secondary);
+                                                                });
+                                                            ui.tooltip(
+                                                                &skel_resp,
+                                                                bi(
+                                                                    lang,
+                                                                    "Bấm để tải & xem hình ảnh",
+                                                                    "Click to load & view photo",
+                                                                ),
+                                                            );
+                                                            if skel_resp.clicked()
+                                                                && (att.local_path.is_some()
+                                                                    || remote_dl_url.is_some())
                                                             {
-                                                                download_file_req = Some((
-                                                                    url.to_string(),
-                                                                    dl_name.clone(),
-                                                                    DownloadOpenMode::PhotoViewer {
-                                                                        title: dl_name,
-                                                                    },
-                                                                    m.msg_id.clone(),
-                                                                ));
+                                                                let local_p = att
+                                                                    .local_path
+                                                                    .as_deref()
+                                                                    .filter(|s| !s.is_empty());
+                                                                open_photo = Some(OpenPhotoRequest {
+                                                                    msg_id: Some(m.msg_id.clone()),
+                                                                    local_path: local_p.map(PathBuf::from),
+                                                                    remote_url: remote_dl_url.map(str::to_string),
+                                                                    title: photo_display_title(
+                                                                        local_p,
+                                                                        &dl_name,
+                                                                    ),
+                                                                });
                                                             }
                                                         }
                                                     } else if m.msg_type == msg_type::VIDEO {
@@ -2410,6 +2966,9 @@ impl ZaloCpuiApp {
                     duration_secs: None,
                     ocr_text: None,
                     transfer_progress: Some(1.0),
+                    group_layout_id: None,
+                    id_in_group: None,
+                    total_item_in_group: None,
                 }),
                 poll: None,
                 sticker_id: None,
@@ -2743,9 +3302,16 @@ impl ZaloCpuiApp {
         if let Some(msg) = forward_req {
             self.modals.open_forward(ui, msg);
         }
-        if let Some((p, title)) = open_photo {
-            self.photo_viewer
-                .open_file_with_carousel(ui, &p, title, photo_carousel, lang);
+        if let Some(req) = open_photo {
+            self.photo_viewer.open_entry_with_carousel(
+                ui,
+                req.msg_id.as_deref(),
+                req.local_path.as_deref(),
+                req.remote_url,
+                req.title,
+                photo_carousel,
+                lang,
+            );
         }
         if let Some((url, name, open_mode, mid)) = download_file_req {
             self.download_remote_attachment(
@@ -2900,16 +3466,10 @@ impl ZaloCpuiApp {
         let mut block_toggle_req = false;
         let mut delete_conv_req = false;
 
-        let conv_mfl = self
-            .engine
-            .storage
-            .list_conv_media_files_links(&conv.id, 40)
-            .unwrap_or_default();
-        let conv_polls = self
-            .engine
-            .storage
-            .list_polls_for_conv(&conv.id)
-            .unwrap_or_default();
+        let (conv_mfl, conv_polls) = {
+            let cached = self.cached_conv_ui(&conv.id);
+            (cached.mfl.clone(), cached.polls.clone())
+        };
         let is_blocked_peer = !conv.is_group
             && !conv.is_cloud
             && self
@@ -2919,16 +3479,57 @@ impl ZaloCpuiApp {
                 .find(|f| f.user_id == conv.id)
                 .is_some_and(|f| f.is_blocked);
 
+        let max_auto_bytes = self
+            .engine
+            .settings
+            .auto_download_media_mb
+            .saturating_mul(1024 * 1024);
         let mut media_bmps: HashMap<String, cpui::Bitmap> = HashMap::new();
-        if self.info_media_tab == InfoMediaTab::Media {
+        if self.show_info_panel && self.info_media_tab == InfoMediaTab::Media {
             for img in &conv_mfl.media {
                 if let Some(ref lp) = img.local_path {
                     if let Some(bmp) = self.get_or_load_thumb(lp) {
                         media_bmps.insert(img.media_id.clone(), bmp);
                     }
                 } else if !img.url.is_empty() {
-                    if let Some(bmp) = self.get_or_fetch_remote_image(&img.url) {
-                        media_bmps.insert(img.media_id.clone(), bmp);
+                    let active_att = self
+                        .engine
+                        .messages_by_conv
+                        .get(&conv.id)
+                        .and_then(|msgs| {
+                            msgs.iter().find_map(|m| {
+                                m.attachment.as_ref().filter(|a| {
+                                    a.id == img.media_id || m.msg_id == img.media_id
+                                })
+                            })
+                        });
+                    let thumb_url = active_att
+                        .and_then(|a| a.thumb_url.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let size_bytes = active_att
+                        .map(|a| a.size_bytes)
+                        .filter(|&sz| sz > 0)
+                        .or_else(|| {
+                            conv_mfl
+                                .files
+                                .iter()
+                                .find(|f| f.media_id == img.media_id)
+                                .map(|f| f.size_bytes)
+                        })
+                        .unwrap_or(0);
+                    let fetch_url = thumb_url.as_deref().unwrap_or(img.url.as_str());
+                    let within_auto_limit = thumb_url.is_some()
+                        || size_bytes == 0
+                        || size_bytes <= max_auto_bytes;
+                    if within_auto_limit {
+                        if let Some(bmp) = self.get_or_fetch_remote_image(fetch_url) {
+                            media_bmps.insert(img.media_id.clone(), bmp);
+                        }
+                    } else if let Some(key) = crate::app::normalize_remote_media_url(fetch_url) {
+                        if let Some(bmp) = self.thumb_cache.get(&key) {
+                            media_bmps.insert(img.media_id.clone(), bmp);
+                        }
                     }
                 }
             }
@@ -3848,18 +4449,518 @@ fn is_sticker_msg_type(mt: i32) -> bool {
     )
 }
 
-pub(crate) fn build_photo_carousel(msgs: &[Message]) -> Vec<(PathBuf, String)> {
+pub(crate) enum TimelineEntry<'a> {
+    Single(&'a Message),
+    PhotoGroup(Vec<&'a Message>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AlbumTile {
+    pub index: usize,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AlbumRow {
+    pub tiles: Vec<AlbumTile>,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AlbumLayout {
+    pub rows: Vec<AlbumRow>,
+    pub total_width: f32,
+    pub total_height: f32,
+    pub spacing: f32,
+}
+
+pub(crate) fn is_photo_placeholder_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("[Photo]")
+        || trimmed == "[Hình ảnh]"
+        || trimmed == "[hình ảnh]"
+}
+
+fn is_groupable_photo(m: &Message) -> bool {
+    !m.is_recalled
+        && m.poll.is_none()
+        && is_inline_photo_type(m.msg_type)
+        && m.attachment.is_some()
+}
+
+fn is_legacy_fallback_photo(m: &Message) -> bool {
+    is_groupable_photo(m)
+        && matches!(
+            m.msg_type,
+            msg_type::PHOTO | msg_type::PHOTO_2 | msg_type::PHOTO_GROUP
+        )
+        && m.quote.is_none()
+        && m.attachment
+            .as_ref()
+            .and_then(|a| a.group_layout_id.as_deref())
+            .filter(|s| !s.is_empty())
+            .is_none()
+        && is_photo_placeholder_text(&m.content)
+}
+
+pub(crate) fn group_timeline_messages<'a>(msgs: &'a [Message]) -> Vec<TimelineEntry<'a>> {
+    const LEGACY_GROUP_WINDOW_MS: i64 = 2000;
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut i = 0usize;
+    while i < msgs.len() {
+        let first = &msgs[i];
+        if !is_groupable_photo(first) {
+            out.push(TimelineEntry::Single(first));
+            i += 1;
+            continue;
+        }
+
+        let explicit_gid = first
+            .attachment
+            .as_ref()
+            .and_then(|a| a.group_layout_id.as_deref())
+            .filter(|s| !s.is_empty());
+
+        if let Some(gid) = explicit_gid {
+            let mut group = vec![first];
+            let mut j = i + 1;
+            while j < msgs.len() {
+                let cand = &msgs[j];
+                let cand_gid = cand
+                    .attachment
+                    .as_ref()
+                    .and_then(|a| a.group_layout_id.as_deref())
+                    .filter(|s| !s.is_empty());
+                if is_groupable_photo(cand)
+                    && cand.is_outgoing == first.is_outgoing
+                    && cand.from_uid == first.from_uid
+                    && cand_gid == Some(gid)
+                {
+                    group.push(cand);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if group.len() >= 2 {
+                group.sort_by(|a, b| {
+                    let a_idx = a.attachment.as_ref().and_then(|att| att.id_in_group);
+                    let b_idx = b.attachment.as_ref().and_then(|att| att.id_in_group);
+                    let a_cli = a.cli_msg_id.parse::<i64>().ok();
+                    let b_cli = b.cli_msg_id.parse::<i64>().ok();
+                    (a_idx.is_none(), a_idx.unwrap_or(u32::MAX))
+                        .cmp(&(b_idx.is_none(), b_idx.unwrap_or(u32::MAX)))
+                        .then_with(|| {
+                            (a_cli.is_none(), a_cli.unwrap_or(i64::MAX))
+                                .cmp(&(b_cli.is_none(), b_cli.unwrap_or(i64::MAX)))
+                        })
+                        .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+                        .then_with(|| a.msg_id.cmp(&b.msg_id))
+                });
+                out.push(TimelineEntry::PhotoGroup(group));
+            } else {
+                out.push(TimelineEntry::Single(first));
+            }
+            i = j;
+            continue;
+        }
+
+        if is_legacy_fallback_photo(first) {
+            let mut group = vec![first];
+            let first_day = local_day_key(first.timestamp_ms);
+            let mut prev_ts = first.timestamp_ms;
+            let mut j = i + 1;
+            while j < msgs.len() {
+                let cand = &msgs[j];
+                if is_legacy_fallback_photo(cand)
+                    && cand.is_outgoing == first.is_outgoing
+                    && cand.from_uid == first.from_uid
+                    && local_day_key(cand.timestamp_ms) == first_day
+                    && (cand.timestamp_ms - prev_ts).abs() <= LEGACY_GROUP_WINDOW_MS
+                {
+                    prev_ts = cand.timestamp_ms;
+                    group.push(cand);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if group.len() >= 2 {
+                group.sort_by(|a, b| {
+                    let a_cli = a.cli_msg_id.parse::<i64>().ok();
+                    let b_cli = b.cli_msg_id.parse::<i64>().ok();
+                    a.timestamp_ms
+                        .cmp(&b.timestamp_ms)
+                        .then_with(|| {
+                            (a_cli.is_none(), a_cli.unwrap_or(i64::MAX))
+                                .cmp(&(b_cli.is_none(), b_cli.unwrap_or(i64::MAX)))
+                        })
+                        .then_with(|| a.msg_id.cmp(&b.msg_id))
+                });
+                out.push(TimelineEntry::PhotoGroup(group));
+            } else {
+                out.push(TimelineEntry::Single(first));
+            }
+            i = j;
+            continue;
+        }
+
+        out.push(TimelineEntry::Single(first));
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn cover_fit_rect(
+    img_w: u32,
+    img_h: u32,
+    tile_w: f32,
+    tile_h: f32,
+) -> (f32, f32, f32, f32) {
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    let scale = (tile_w / iw).max(tile_h / ih);
+    let draw_w = (iw * scale).max(tile_w);
+    let draw_h = (ih * scale).max(tile_h);
+    let offset_x = -((draw_w - tile_w) * 0.5).max(0.0);
+    let offset_y = -((draw_h - tile_h) * 0.5).max(0.0);
+    (draw_w, draw_h, offset_x, offset_y)
+}
+
+fn build_justified_album_row(
+    indices: &[usize],
+    raw_ratios: &[f32],
+    container_w: f32,
+    spacing: f32,
+    min_h: f32,
+    max_h: f32,
+) -> AlbumRow {
+    let k = indices.len();
+    let avail_w = (container_w - spacing * (k.saturating_sub(1) as f32)).max(60.0);
+    if k == 1 {
+        let idx = indices[0];
+        let r = raw_ratios[idx].clamp(0.45, 7.5);
+        let h = (avail_w / r).clamp(min_h, max_h);
+        return AlbumRow {
+            tiles: vec![AlbumTile {
+                index: idx,
+                width: avail_w,
+                height: h,
+            }],
+            height: h,
+        };
+    }
+
+    let ratios: Vec<f32> = indices
+        .iter()
+        .map(|&idx| raw_ratios[idx].clamp(0.55, 2.2))
+        .collect();
+    let sum_r: f32 = ratios.iter().sum::<f32>().max(0.1);
+    let h = (avail_w / sum_r).clamp(min_h, max_h);
+    let min_tile_w = 60.0_f32.min(avail_w / k as f32);
+
+    let mut widths: Vec<f32> = ratios.iter().map(|&r| avail_w * (r / sum_r)).collect();
+    let mut fixed = vec![false; k];
+    loop {
+        let mut changed = false;
+        let mut fixed_sum = 0.0f32;
+        let mut flex_sum = 0.0f32;
+        for j in 0..k {
+            if fixed[j] {
+                fixed_sum += widths[j];
+            } else if widths[j] < min_tile_w {
+                widths[j] = min_tile_w;
+                fixed[j] = true;
+                fixed_sum += min_tile_w;
+                changed = true;
+            } else {
+                flex_sum += widths[j];
+            }
+        }
+        if !changed {
+            break;
+        }
+        let rem = (avail_w - fixed_sum).max(0.0);
+        if flex_sum > 0.0 {
+            let scale = rem / flex_sum;
+            for j in 0..k {
+                if !fixed[j] {
+                    widths[j] *= scale;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+
+    let tiles = indices
+        .iter()
+        .enumerate()
+        .map(|(j, &idx)| AlbumTile {
+            index: idx,
+            width: widths[j],
+            height: h,
+        })
+        .collect();
+    AlbumRow { tiles, height: h }
+}
+
+pub(crate) fn compute_photo_group_layout(
+    dims: &[(Option<u32>, Option<u32>)],
+    container_w: f32,
+    compact: bool,
+) -> AlbumLayout {
+    const SPACING: f32 = 2.0;
+    let n = dims.len();
+    if n == 0 {
+        return AlbumLayout {
+            rows: vec![],
+            total_width: 0.0,
+            total_height: 0.0,
+            spacing: SPACING,
+        };
+    }
+
+    let container_w = container_w.max(180.0);
+    let raw_ratios: Vec<f32> = dims
+        .iter()
+        .map(|&(w, h)| match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => w as f32 / h as f32,
+            _ => 1.0,
+        })
+        .collect();
+
+    let rows: Vec<AlbumRow> = match n {
+        1 => vec![build_justified_album_row(
+            &[0],
+            &raw_ratios,
+            container_w,
+            SPACING,
+            64.0,
+            260.0,
+        )],
+        2 => {
+            if raw_ratios[0] >= 2.2 && raw_ratios[1] >= 2.2 {
+                vec![
+                    build_justified_album_row(&[0], &raw_ratios, container_w, SPACING, 64.0, 180.0),
+                    build_justified_album_row(&[1], &raw_ratios, container_w, SPACING, 64.0, 180.0),
+                ]
+            } else {
+                vec![build_justified_album_row(
+                    &[0, 1],
+                    &raw_ratios,
+                    container_w,
+                    SPACING,
+                    110.0,
+                    220.0,
+                )]
+            }
+        }
+        3 => {
+            if raw_ratios[0] >= 1.25 || raw_ratios.iter().any(|&r| r >= 2.0) || container_w < 240.0
+            {
+                vec![
+                    build_justified_album_row(
+                        &[0],
+                        &raw_ratios,
+                        container_w,
+                        SPACING,
+                        110.0,
+                        200.0,
+                    ),
+                    build_justified_album_row(
+                        &[1, 2],
+                        &raw_ratios,
+                        container_w,
+                        SPACING,
+                        90.0,
+                        165.0,
+                    ),
+                ]
+            } else {
+                vec![build_justified_album_row(
+                    &[0, 1, 2],
+                    &raw_ratios,
+                    container_w,
+                    SPACING,
+                    95.0,
+                    185.0,
+                )]
+            }
+        }
+        4 => vec![
+            build_justified_album_row(&[0, 1], &raw_ratios, container_w, SPACING, 95.0, 170.0),
+            build_justified_album_row(&[2, 3], &raw_ratios, container_w, SPACING, 95.0, 170.0),
+        ],
+        5 => vec![
+            build_justified_album_row(&[0, 1], &raw_ratios, container_w, SPACING, 95.0, 165.0),
+            build_justified_album_row(
+                &[2, 3, 4],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+        ],
+        6 => vec![
+            build_justified_album_row(
+                &[0, 1, 2],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                90.0,
+                145.0,
+            ),
+            build_justified_album_row(
+                &[3, 4, 5],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                90.0,
+                145.0,
+            ),
+        ],
+        7 => vec![
+            build_justified_album_row(&[0, 1], &raw_ratios, container_w, SPACING, 85.0, 135.0),
+            build_justified_album_row(&[2, 3], &raw_ratios, container_w, SPACING, 85.0, 135.0),
+            build_justified_album_row(
+                &[4, 5, 6],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+        ],
+        8 => vec![
+            build_justified_album_row(&[0, 1], &raw_ratios, container_w, SPACING, 85.0, 135.0),
+            build_justified_album_row(
+                &[2, 3, 4],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+            build_justified_album_row(
+                &[5, 6, 7],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+        ],
+        9 => vec![
+            build_justified_album_row(
+                &[0, 1, 2],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+            build_justified_album_row(
+                &[3, 4, 5],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+            build_justified_album_row(
+                &[6, 7, 8],
+                &raw_ratios,
+                container_w,
+                SPACING,
+                85.0,
+                135.0,
+            ),
+        ],
+        _ => {
+            let cols: usize = if compact { 3 } else { 4 };
+            let tile_side =
+                ((container_w - SPACING * (cols - 1) as f32) / cols as f32).max(60.0);
+            (0..n)
+                .collect::<Vec<_>>()
+                .chunks(cols)
+                .map(|chunk| AlbumRow {
+                    tiles: chunk
+                        .iter()
+                        .map(|&idx| AlbumTile {
+                            index: idx,
+                            width: tile_side,
+                            height: tile_side,
+                        })
+                        .collect(),
+                    height: tile_side,
+                })
+                .collect()
+        }
+    };
+
+    let total_height = rows.iter().map(|r| r.height).sum::<f32>()
+        + SPACING * rows.len().saturating_sub(1) as f32;
+    let total_width = rows
+        .iter()
+        .map(|r| {
+            r.tiles.iter().map(|t| t.width).sum::<f32>()
+                + SPACING * r.tiles.len().saturating_sub(1) as f32
+        })
+        .fold(0.0f32, f32::max);
+
+    AlbumLayout {
+        rows,
+        total_width,
+        total_height,
+        spacing: SPACING,
+    }
+}
+
+pub(crate) fn build_photo_carousel(
+    msgs: &[Message],
+) -> Vec<crate::photo_viewer::PhotoCarouselEntry> {
     let mut out = Vec::new();
-    for m in msgs {
-        if is_inline_photo_type(m.msg_type) {
+    let entries = group_timeline_messages(msgs);
+    let mut push_photo = |m: &Message| {
+        if !m.is_recalled && is_inline_photo_type(m.msg_type) {
             if let Some(att) = &m.attachment {
-                if let Some(lp) = &att.local_path {
+                let local_path = att
+                    .local_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let remote_url = att
+                    .url
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| att.thumb_url.as_deref().filter(|s| !s.is_empty()))
+                    .map(str::to_string);
+                if local_path.is_some() || remote_url.is_some() {
                     let fallback = if att.name.trim().is_empty() {
                         m.msg_id.as_str()
                     } else {
                         att.name.as_str()
                     };
-                    out.push((PathBuf::from(lp), photo_display_title(Some(lp), fallback)));
+                    out.push(crate::photo_viewer::PhotoCarouselEntry {
+                        msg_id: m.msg_id.clone(),
+                        local_path,
+                        remote_url,
+                        title: photo_display_title(att.local_path.as_deref(), fallback),
+                    });
+                }
+            }
+        }
+    };
+    for entry in entries {
+        match entry {
+            TimelineEntry::Single(m) => push_photo(m),
+            TimelineEntry::PhotoGroup(group) => {
+                for m in group {
+                    push_photo(m);
                 }
             }
         }
@@ -4169,5 +5270,301 @@ mod tests {
         );
         assert!(send_multi);
         assert_eq!(multi, "A\nB");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_photo(
+        msg_id: &str,
+        cli_msg_id: &str,
+        from_uid: &str,
+        is_outgoing: bool,
+        ts: i64,
+        content: &str,
+        local_path: Option<&str>,
+        url: Option<&str>,
+        group_layout_id: Option<&str>,
+        id_in_group: Option<u32>,
+        total_item_in_group: Option<u32>,
+    ) -> Message {
+        let mut m = sample_message(msg_type::PHOTO);
+        m.msg_id = msg_id.into();
+        m.cli_msg_id = cli_msg_id.into();
+        m.from_uid = from_uid.into();
+        m.is_outgoing = is_outgoing;
+        m.timestamp_ms = ts;
+        m.content = content.into();
+        m.attachment = Some(Attachment {
+            id: msg_id.into(),
+            name: format!("{msg_id}.jpg"),
+            mime_type: "image/jpeg".into(),
+            size_bytes: 1024,
+            url: url.map(str::to_string),
+            thumb_url: url.map(str::to_string),
+            local_path: local_path.map(str::to_string),
+            width: Some(1200),
+            height: Some(900),
+            duration_secs: None,
+            ocr_text: None,
+            transfer_progress: Some(1.0),
+            group_layout_id: group_layout_id.map(str::to_string),
+            id_in_group,
+            total_item_in_group,
+        });
+        m
+    }
+
+    #[test]
+    fn test_is_photo_placeholder_text_distinguishes_placeholders_from_captions() {
+        assert!(is_photo_placeholder_text(""));
+        assert!(is_photo_placeholder_text("   "));
+        assert!(is_photo_placeholder_text("[Hình ảnh]"));
+        assert!(is_photo_placeholder_text("[Photo]"));
+        assert!(!is_photo_placeholder_text("Ảnh buổi họp"));
+        assert!(!is_photo_placeholder_text("Check this [Photo] out"));
+    }
+
+    #[test]
+    fn test_group_timeline_messages_explicit_group_interleaved_and_legacy_fallback() {
+        let p2 = sample_photo("m2", "1002", "u_a", false, 5000, "[Hình ảnh]", None, Some("https://cdn/2.jpg"), Some("grp_1"), Some(2), Some(3));
+        let p0 = sample_photo("m0", "1000", "u_a", false, 5000, "[Hình ảnh]", None, Some("https://cdn/0.jpg"), Some("grp_1"), Some(0), Some(3));
+        let p1 = sample_photo("m1", "1001", "u_a", false, 5000, "[Hình ảnh]", None, Some("https://cdn/1.jpg"), Some("grp_1"), Some(1), Some(3));
+        let mut txt = sample_message(msg_type::TEXT);
+        txt.msg_id = "m_txt".into();
+        txt.content = "Interleaved".into();
+        txt.timestamp_ms = 5100;
+        let p_after = sample_photo("m3", "1003", "u_a", false, 5200, "[Hình ảnh]", None, Some("https://cdn/3.jpg"), Some("grp_1"), Some(3), Some(4));
+        let p_other_sender = sample_photo("m4", "1004", "u_b", false, 5250, "[Hình ảnh]", None, Some("https://cdn/4.jpg"), Some("grp_1"), Some(4), Some(4));
+
+        let explicit_msgs = [p2, p0, p1, txt, p_after, p_other_sender];
+        let entries = group_timeline_messages(&explicit_msgs);
+        assert_eq!(entries.len(), 4, "expected [PhotoGroup(3), Single(txt), Single(m3), Single(m4)]");
+        match &entries[0] {
+            TimelineEntry::PhotoGroup(g) => {
+                let ids: Vec<&str> = g.iter().map(|m| m.msg_id.as_str()).collect();
+                assert_eq!(ids, vec!["m0", "m1", "m2"], "PhotoGroup must sort by id_in_group");
+            }
+            TimelineEntry::Single(_) => panic!("expected PhotoGroup for matching group_layout_id"),
+        }
+        assert!(matches!(entries[1], TimelineEntry::Single(m) if m.msg_id == "m_txt"));
+        assert!(matches!(entries[2], TimelineEntry::Single(m) if m.msg_id == "m3"));
+        assert!(matches!(entries[3], TimelineEntry::Single(m) if m.msg_id == "m4"));
+
+        let leg1 = sample_photo("l1", "2001", "u_a", false, 10_000, "[Hình ảnh]", None, Some("https://cdn/l1.jpg"), None, None, None);
+        let leg2 = sample_photo("l2", "2002", "u_a", false, 11_500, "[Hình ảnh]", None, Some("https://cdn/l2.jpg"), None, None, None);
+        let spaced = sample_photo("l3", "2003", "u_a", false, 15_000, "[Hình ảnh]", None, Some("https://cdn/l3.jpg"), None, None, None);
+        let captioned = sample_photo("l4", "2004", "u_a", false, 15_500, "Ảnh buổi họp", None, Some("https://cdn/l4.jpg"), None, None, None);
+
+        let legacy_msgs = [leg1, leg2, spaced, captioned];
+        let leg_entries = group_timeline_messages(&legacy_msgs);
+        assert_eq!(leg_entries.len(), 3, "expected [PhotoGroup(l1,l2), Single(l3), Single(l4)]");
+        match &leg_entries[0] {
+            TimelineEntry::PhotoGroup(g) => {
+                let ids: Vec<&str> = g.iter().map(|m| m.msg_id.as_str()).collect();
+                assert_eq!(ids, vec!["l1", "l2"]);
+            }
+            TimelineEntry::Single(_) => panic!("expected legacy fallback PhotoGroup"),
+        }
+        assert!(matches!(leg_entries[1], TimelineEntry::Single(m) if m.msg_id == "l3"));
+        assert!(matches!(leg_entries[2], TimelineEntry::Single(m) if m.msg_id == "l4"));
+    }
+
+    #[test]
+    fn test_compute_photo_group_layout_invariants_across_counts_and_banners() {
+        let container_w = 384.0;
+        let compact_w = 290.0;
+
+        let check_layout = |layout: &AlbumLayout, expected_n: usize, max_w: f32, label: &str| {
+            let mut seen = Vec::new();
+            for row in &layout.rows {
+                assert!(!row.tiles.is_empty(), "{label}: empty row");
+                let row_w: f32 = row.tiles.iter().map(|t| t.width).sum::<f32>()
+                    + layout.spacing * (row.tiles.len().saturating_sub(1) as f32);
+                assert!(
+                    row_w <= max_w + 1.0,
+                    "{label}: row width {row_w} exceeds container_w {max_w}"
+                );
+                for t in &row.tiles {
+                    assert!(
+                        t.width >= 60.0 && t.height >= 60.0,
+                        "{label}: tile {} too small ({}x{})",
+                        t.index,
+                        t.width,
+                        t.height
+                    );
+                    seen.push(t.index);
+                }
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, (0..expected_n).collect::<Vec<_>>(), "{label}: missing or duplicate tiles");
+        };
+
+        let l2 = compute_photo_group_layout(&[(Some(1200), Some(900)), (Some(900), Some(1200))], container_w, false);
+        check_layout(&l2, 2, container_w, "2-normal");
+        assert_eq!(l2.rows.len(), 1, "2 normal photos should share 1 row");
+
+        let l2_banner = compute_photo_group_layout(&[(Some(1408), Some(203)), (Some(1408), Some(203))], container_w, false);
+        check_layout(&l2_banner, 2, container_w, "2-banners");
+        assert_eq!(l2_banner.rows.len(), 2, "2 ultra-wide banners must stack into 2 rows");
+
+        for n in [3usize, 4, 5, 6, 9] {
+            let dims: Vec<(Option<u32>, Option<u32>)> = (0..n)
+                .map(|i| if i % 2 == 0 { (Some(1536), Some(2048)) } else { (Some(1600), Some(1000)) })
+                .collect();
+            let l = compute_photo_group_layout(&dims, container_w, false);
+            check_layout(&l, n, container_w, &format!("{n}-photos"));
+            if n == 6 {
+                assert!(
+                    l.total_height <= 520.0,
+                    "6 photos must have compact total height <= 520px, got {}",
+                    l.total_height
+                );
+            }
+        }
+
+        let dims19: Vec<(Option<u32>, Option<u32>)> = (0..19).map(|_| (Some(1200), Some(800))).collect();
+        let l19_desk = compute_photo_group_layout(&dims19, container_w, false);
+        check_layout(&l19_desk, 19, container_w, "19-desktop");
+        assert_eq!(l19_desk.rows[0].tiles.len(), 4, "19 photos desktop must use 4 columns");
+        assert!(
+            (l19_desk.rows[0].tiles[0].width - l19_desk.rows[0].tiles[0].height).abs() < 1.0,
+            "19 photos desktop tiles must be square"
+        );
+
+        let l19_compact = compute_photo_group_layout(&dims19, compact_w, true);
+        check_layout(&l19_compact, 19, compact_w, "19-compact");
+        assert_eq!(l19_compact.rows[0].tiles.len(), 3, "19 photos compact must use 3 columns");
+        assert!(
+            (l19_compact.rows[0].tiles[0].width - l19_compact.rows[0].tiles[0].height).abs() < 1.0,
+            "19 photos compact tiles must be square"
+        );
+    }
+
+    #[test]
+    fn test_build_photo_carousel_includes_local_and_remote_only_entries() {
+        let mut msgs = vec![sample_photo(
+            "m_local",
+            "3000",
+            "u_me",
+            true,
+            10_000,
+            "[Hình ảnh]",
+            Some("/tmp/local_photo.jpg"),
+            Some("https://cdn.zalo.me/0.jpg"),
+            Some("grp_c"),
+            Some(0),
+            Some(6),
+        )];
+        for i in 1..=5u32 {
+            msgs.push(sample_photo(
+                &format!("m_remote_{i}"),
+                &format!("{}", 3000 + i),
+                "u_me",
+                true,
+                10_000 + i as i64,
+                "[Hình ảnh]",
+                None,
+                Some(&format!("https://cdn.zalo.me/{i}.jpg")),
+                Some("grp_c"),
+                Some(i),
+                Some(6),
+            ));
+        }
+        let carousel = build_photo_carousel(&msgs);
+        assert_eq!(
+            carousel.len(),
+            6,
+            "carousel must include 1 local + 5 remote-only photos (6 total), got {}",
+            carousel.len()
+        );
+        assert_eq!(carousel[0].msg_id, "m_local");
+        assert!(carousel[0].local_path.is_some());
+        for (i, entry) in carousel.iter().enumerate().skip(1) {
+            assert_eq!(entry.msg_id, format!("m_remote_{i}"));
+            assert!(entry.local_path.is_none());
+            assert_eq!(
+                entry.remote_url.as_deref(),
+                Some(format!("https://cdn.zalo.me/{i}.jpg").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn test_cpui_offscreen_cover_fit_centers_and_clips_without_stretch() {
+        use cpui::{App, Bitmap, Context, Offscreen, Theme};
+
+        let (w, h) = (100u32, 200u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let px: [u8; 4] = if y < 50 {
+                [255, 0, 0, 255]
+            } else if y < 150 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for _ in 0..w {
+                rgba.extend_from_slice(&px);
+            }
+        }
+        let bmp = Bitmap::from_rgba(w, h, rgba).unwrap();
+        let (draw_w, draw_h, ox, oy) = cover_fit_rect(w, h, 100.0, 100.0);
+        assert!((draw_w - 100.0).abs() < 0.01);
+        assert!((draw_h - 200.0).abs() < 0.01);
+        assert!((ox - 0.0).abs() < 0.01);
+        assert!((oy - (-50.0)).abs() < 0.01);
+
+        struct CoverApp {
+            bmp: Bitmap,
+            draw_w: f32,
+            draw_h: f32,
+            ox: f32,
+            oy: f32,
+        }
+        impl App for CoverApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().p(20).children(|ui| {
+                    ui.stack()
+                        .size(100, 100)
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .children(|ui| {
+                            ui.image(&self.bmp)
+                                .size(self.draw_w, self.draw_h)
+                                .offset(self.ox, self.oy);
+                        });
+                });
+            }
+        }
+
+        let mut target = Offscreen::new(140.0, 140.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut app = CoverApp {
+            bmp,
+            draw_w,
+            draw_h,
+            ox,
+            oy,
+        };
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        let pixel_rgb = |x: u32, y: u32| -> (u8, u8, u8) {
+            let p = snap.pixels[(y * snap.width + x) as usize];
+            (((p >> 16) & 0xff) as u8, ((p >> 8) & 0xff) as u8, (p & 0xff) as u8)
+        };
+
+        for (px, py) in [(70, 26), (70, 70), (70, 114)] {
+            let (r, g, b) = pixel_rgb(px, py);
+            assert!(
+                g > 220 && r < 30 && b < 30,
+                "expected centered GREEN crop at ({px},{py}), got rgb=({r},{g},{b})"
+            );
+        }
+        for (px, py) in [(70, 5), (70, 134)] {
+            let (r, g, b) = pixel_rgb(px, py);
+            assert!(
+                r > 240 && g > 240 && b > 240,
+                "expected clipped white background outside tile at ({px},{py}), got rgb=({r},{g},{b})"
+            );
+        }
     }
 }

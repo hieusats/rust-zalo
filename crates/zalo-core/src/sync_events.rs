@@ -236,6 +236,15 @@ pub(crate) fn merge_reconciled_attachment(
             if inc.transfer_progress.is_none() {
                 inc.transfer_progress = p.transfer_progress;
             }
+            if inc.group_layout_id.is_none() {
+                inc.group_layout_id = p.group_layout_id.clone();
+            }
+            if inc.id_in_group.is_none() {
+                inc.id_in_group = p.id_in_group;
+            }
+            if inc.total_item_in_group.is_none() {
+                inc.total_item_in_group = p.total_item_in_group;
+            }
         }
         (Some(p), None) => {
             *incoming = Some(p.clone());
@@ -292,6 +301,7 @@ impl ZaloEngine {
         self.storage.save_session(&session)?;
         self.restore_or_init_e2ee_identity(&session.uid)?;
         self.auth_expired = false;
+        self.e2ee_bundle_submitted = false;
         self.session = Some(session);
 
         self.ensure_cloud_conversation()?;
@@ -1923,6 +1933,9 @@ impl ZaloEngine {
                         duration_secs: None,
                         ocr_text: None,
                         transfer_progress: Some(1.0),
+                        group_layout_id: None,
+                        id_in_group: None,
+                        total_item_in_group: None,
                     });
                 }
 
@@ -2063,8 +2076,11 @@ impl ZaloEngine {
                         }
                     }
                 }
-                if !self.is_demo_mode() {
-                    let _ = self.submit_local_e2ee_bundle();
+                if !self.is_demo_mode()
+                    && !self.e2ee_bundle_submitted
+                    && self.submit_local_e2ee_bundle()
+                {
+                    self.e2ee_bundle_submitted = true;
                 }
             }
             RealtimeEvent::AuthenticatedQueues { .. } => {
@@ -2709,8 +2725,122 @@ impl ZaloEngine {
                     let _ = self.storage.save_conversation_meta(&cid, meta);
                 }
             }
+            "transfer_sync2" | "transfer_msg" => self.handle_transfer_sync_control(&act_l, data),
             _ => {}
         }
+    }
+
+    fn handle_transfer_sync_control(&mut self, act: &str, data: &Value) {
+        let banner = match act {
+            "transfer_status" => match json_i64(&data["status"]) {
+                Some(1) => self.bi_status(
+                    "Điện thoại đang đồng bộ tin nhắn...",
+                    "Phone is actively syncing messages...",
+                ),
+                Some(2) => self.bi_status(
+                    "Điện thoại đang tạm dừng đồng bộ tin nhắn",
+                    "Phone message sync is idle",
+                ),
+                Some(3) => self.bi_status(
+                    "Vui lòng xác nhận đồng bộ tin nhắn trên điện thoại",
+                    "Please confirm message sync on your phone",
+                ),
+                Some(4 | 5) => self.bi_status(
+                    "Điện thoại đã xác nhận đồng bộ tin nhắn...",
+                    "Phone confirmed message sync...",
+                ),
+                Some(6) => self.bi_status(
+                    "Đồng bộ tin nhắn đã bị từ chối trên điện thoại",
+                    "Message sync was rejected on your phone",
+                ),
+                Some(7) => self.bi_status(
+                    "Đồng bộ tin nhắn đã bị hủy trên điện thoại",
+                    "Message sync was cancelled on your phone",
+                ),
+                Some(8) => self.bi_status(
+                    "Điện thoại đang bận, chưa thể đồng bộ tin nhắn",
+                    "Phone is busy and cannot sync messages right now",
+                ),
+                Some(9) => self.bi_status(
+                    "Điện thoại không đủ bộ nhớ để đồng bộ tin nhắn",
+                    "Phone has low storage to sync messages",
+                ),
+                Some(10) => self.bi_status(
+                    "Thiết bị di động đã đăng xuất khỏi phiên đồng bộ",
+                    "Mobile device signed out of sync session",
+                ),
+                _ => self.bi_status(
+                    "Đang cập nhật trạng thái đồng bộ từ điện thoại...",
+                    "Updating message sync status from phone...",
+                ),
+            },
+            "upload_batch" => {
+                let err = json_i64(&data["err"])
+                    .or_else(|| json_i64(&data["errorCode"]))
+                    .or_else(|| json_i64(&data["error_code"]))
+                    .unwrap_or(0);
+                let idx = json_i64(&data["idx"]);
+                let is_last = json_bool(&data["isLast"]).unwrap_or(false);
+                if err != 0 {
+                    self.bi_status(
+                        &format!("Lỗi nhận lô đồng bộ từ điện thoại (mã {err})"),
+                        &format!("Phone sync batch failed (code {err})"),
+                    )
+                } else if is_last {
+                    self.bi_status(
+                        "Đã nhận hoàn tất dữ liệu đồng bộ từ điện thoại",
+                        "Finished receiving sync batches from phone",
+                    )
+                } else if let Some(n) = idx {
+                    self.bi_status(
+                        &format!("Đang nhận lô đồng bộ #{n} từ điện thoại..."),
+                        &format!("Receiving sync batch #{n} from phone..."),
+                    )
+                } else {
+                    self.bi_status(
+                        "Đang nhận dữ liệu đồng bộ từ điện thoại...",
+                        "Receiving sync data from phone...",
+                    )
+                }
+            }
+            "transfer_error" => {
+                let code = json_i64(&data["error_code"])
+                    .or_else(|| json_i64(&data["errorCode"]))
+                    .or_else(|| json_i64(&data["err"]))
+                    .unwrap_or(0);
+                if code != 0 {
+                    self.bi_status(
+                        &format!("Lỗi đồng bộ tin nhắn từ điện thoại (mã {code})"),
+                        &format!("Phone message sync error (code {code})"),
+                    )
+                } else {
+                    match json_i64(&data["status"]) {
+                        Some(1) => self.bi_status(
+                            "Điện thoại đang đồng bộ tin nhắn...",
+                            "Phone is actively syncing messages...",
+                        ),
+                        Some(2) => self.bi_status(
+                            "Điện thoại đang tạm dừng đồng bộ tin nhắn",
+                            "Phone message sync is idle",
+                        ),
+                        _ => self.bi_status(
+                            "Lỗi đồng bộ tin nhắn từ điện thoại",
+                            "Phone message sync error",
+                        ),
+                    }
+                }
+            }
+            "transfer_after_login" => self.bi_status(
+                "Điện thoại sẵn sàng đồng bộ tin nhắn sau khi đăng nhập",
+                "Phone is ready to sync messages after login",
+            ),
+            "syncmsg_info" => self.bi_status(
+                "Đã nhận thông tin sao lưu đồng bộ từ điện thoại",
+                "Received sync backup info from phone",
+            ),
+            _ => return,
+        };
+        self.status_banner = Some(banner);
     }
 
     fn handle_group_control(&mut self, act: &str, data: &Value) {

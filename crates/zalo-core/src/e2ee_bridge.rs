@@ -759,36 +759,51 @@ impl ZaloEngine {
         }
     }
 
-    /// Submit our own local Signal PreKeyBundle (`WS 540` `E2EE_SUBMIT_BUNDLE`) over the active WebSocket.
+    /// Submit our own local Signal PreKeyBundle (`WS 540`, `subCmd=0`) over the active WebSocket
+    /// matching Zalo PC's nested `{ reqId, data: { delSS, key: { deviceId, preKey, opKeys } } }` shape.
     pub fn submit_local_e2ee_bundle(&self) -> bool {
         let Some(ref handle) = self.socket_handle else {
             return false;
         };
         let ik_33 = zalo_e2ee::encode_djb_public_key(&self.e2ee.identity.dh_identity.public);
         let spk_33 = zalo_e2ee::encode_djb_public_key(&self.e2ee.signed_pre_key.public);
-        let prekeys_json: Vec<Value> = self
-            .e2ee
-            .pre_keys
-            .iter()
+        let mut prekeys: Vec<(u32, &DhKeyPair)> =
+            self.e2ee.pre_keys.iter().map(|(&id, kp)| (id, kp)).collect();
+        prekeys.sort_by_key(|(id, _)| *id);
+        let op_keys: Vec<Value> = prekeys
+            .into_iter()
             .take(20)
-            .map(|(&pk_id, kp)| {
+            .map(|(pk_id, kp)| {
                 json!({
-                    "preKeyId": pk_id,
-                    "publicKey": B64.encode(zalo_e2ee::encode_djb_public_key(&kp.public)),
+                    "id": pk_id,
+                    "key": B64.encode(zalo_e2ee::encode_djb_public_key(&kp.public)),
                 })
             })
             .collect();
+        let req_id = handle.next_req_id();
         let payload = json!({
-            "registrationId": self.e2ee.identity.registration_id,
-            "deviceId": DEVICE_PC,
-            "identityKey": B64.encode(ik_33),
-            "signedPreKeyId": self.e2ee.signed_pre_key_id,
-            "signedPreKey": B64.encode(spk_33),
-            "signedPreKeySignature": B64.encode(self.e2ee.signed_pre_key_sig),
-            "preKeys": prekeys_json,
+            "reqId": req_id,
+            "data": {
+                "delSS": 0,
+                "key": {
+                    "deviceId": DEVICE_PC,
+                    "preKey": {
+                        "iKey": {
+                            "id": self.e2ee.identity.registration_id,
+                            "key": B64.encode(ik_33),
+                        },
+                        "spKey": {
+                            "id": self.e2ee.signed_pre_key_id,
+                            "key": B64.encode(spk_33),
+                        },
+                        "signature": B64.encode(self.e2ee.signed_pre_key_sig),
+                    },
+                    "opKeys": op_keys,
+                },
+            },
         });
         handle
-            .send_e2ee_cmd(signal_cmd::E2EE_SUBMIT_BUNDLE, 1, payload)
+            .send_e2ee_cmd(signal_cmd::E2EE_SUBMIT_BUNDLE, 0, payload)
             .is_ok()
     }
 

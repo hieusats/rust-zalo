@@ -19,10 +19,11 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tracing::{debug, info, warn};
@@ -35,6 +36,14 @@ use zalo_protocol::models::{
 
 /// Default Zalo PC `PING_TIMEOUT` watchdog duration (5 seconds).
 pub const DEFAULT_PING_TIMEOUT_MS: u64 = 5_000;
+/// Default WebSocket TCP + TLS + HTTP 101 establish timeout (15 seconds).
+pub const DEFAULT_ESTABLISH_TIMEOUT_MS: u64 = 15_000;
+/// Default post-101 `AUTHEN` (cmd 1) frame wait timeout (15 seconds).
+pub const DEFAULT_AUTHEN_TIMEOUT_MS: u64 = 15_000;
+/// Default consecutive failures on one endpoint before rotating to the next `zpw_ws` URL.
+pub const DEFAULT_ROTATE_AFTER_FAILURES: usize = 3;
+/// Default reconnect backoff schedule (ms): 2s -> 3s -> 5s -> 8s -> 15s -> 30s.
+pub const DEFAULT_BACKOFF_MS: &[u64] = &[2_000, 3_000, 5_000, 8_000, 15_000, 30_000];
 /// Maximum number of message IDs requested per `GET_MSG` (570) frame (`max_msg_get = 20`).
 pub const MAX_GET_MSG_BATCH: usize = 20;
 
@@ -53,7 +62,7 @@ impl Default for SocketConfig {
             ws_urls: Vec::new(),
             cookie_header: String::new(),
             domain: "zalo.me".to_string(),
-            ping_interval_secs: 25,
+            ping_interval_secs: 60,
             max_retries: None,
         }
     }
@@ -74,6 +83,26 @@ impl SocketConfig {
     pub fn with_ping_timeout_ms(self, timeout_ms: u64) -> SocketLaunchConfig {
         SocketLaunchConfig::from(self).with_ping_timeout_ms(timeout_ms)
     }
+
+    /// Override the WebSocket connect/upgrade establish timeout in milliseconds (default: 15000ms).
+    pub fn with_establish_timeout_ms(self, timeout_ms: u64) -> SocketLaunchConfig {
+        SocketLaunchConfig::from(self).with_establish_timeout_ms(timeout_ms)
+    }
+
+    /// Override the post-101 `AUTHEN` wait timeout in milliseconds (default: 15000ms).
+    pub fn with_authen_timeout_ms(self, timeout_ms: u64) -> SocketLaunchConfig {
+        SocketLaunchConfig::from(self).with_authen_timeout_ms(timeout_ms)
+    }
+
+    /// Override the reconnect backoff schedule in milliseconds.
+    pub fn with_backoff_ms(self, backoff_ms: Vec<u64>) -> SocketLaunchConfig {
+        SocketLaunchConfig::from(self).with_backoff_ms(backoff_ms)
+    }
+
+    /// Override how many consecutive failures stick to the same endpoint before rotating.
+    pub fn with_rotate_after_failures(self, count: usize) -> SocketLaunchConfig {
+        SocketLaunchConfig::from(self).with_rotate_after_failures(count)
+    }
 }
 
 /// Extended socket launch configuration preserving backward compatibility with `SocketConfig` literals.
@@ -83,6 +112,10 @@ pub struct SocketLaunchConfig {
     pub my_uid: Option<String>,
     pub send2me_id: Option<String>,
     pub ping_timeout_ms: u64,
+    pub establish_timeout_ms: u64,
+    pub authen_timeout_ms: u64,
+    pub backoff_ms: Option<Vec<u64>>,
+    pub rotate_after_failures: usize,
 }
 
 impl From<SocketConfig> for SocketLaunchConfig {
@@ -92,6 +125,10 @@ impl From<SocketConfig> for SocketLaunchConfig {
             my_uid: None,
             send2me_id: None,
             ping_timeout_ms: DEFAULT_PING_TIMEOUT_MS,
+            establish_timeout_ms: DEFAULT_ESTABLISH_TIMEOUT_MS,
+            authen_timeout_ms: DEFAULT_AUTHEN_TIMEOUT_MS,
+            backoff_ms: None,
+            rotate_after_failures: DEFAULT_ROTATE_AFTER_FAILURES,
         }
     }
 }
@@ -111,6 +148,30 @@ impl SocketLaunchConfig {
 
     pub fn with_ping_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.ping_timeout_ms = timeout_ms.max(50);
+        self
+    }
+
+    pub fn with_establish_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.establish_timeout_ms = timeout_ms.max(50);
+        self
+    }
+
+    pub fn with_authen_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.authen_timeout_ms = timeout_ms.max(50);
+        self
+    }
+
+    pub fn with_backoff_ms(mut self, backoff_ms: Vec<u64>) -> Self {
+        self.backoff_ms = if backoff_ms.is_empty() {
+            None
+        } else {
+            Some(backoff_ms)
+        };
+        self
+    }
+
+    pub fn with_rotate_after_failures(mut self, count: usize) -> Self {
+        self.rotate_after_failures = count.max(1);
         self
     }
 }
@@ -133,6 +194,11 @@ impl SocketHandle {
         self.outbound_tx
             .send(frame)
             .map_err(|_| anyhow::anyhow!("socket engine closed"))
+    }
+
+    /// Allocate the next monotonic request ID for outbound WebSocket RPC frames.
+    pub fn next_req_id(&self) -> u64 {
+        self.req_id_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Send a typed E2EE WebSocket command frame (`540`..`582`, etc.).
@@ -169,19 +235,38 @@ impl SocketHandle {
 
     pub fn request_mobile_sync_with_data(&self, data: Value) -> Result<()> {
         if self.outbound_tx.is_closed() {
-            return Ok(());
+            anyhow::bail!("socket engine closed");
         }
-        let wake_req_id = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.outbound_tx.send(WireFrame::with_sub_cmd(
+        let sync_req_id = self.next_req_id();
+        let wake_req_id = self.next_req_id();
+        let payload = build_transfer_sync_v2_payload(data, sync_req_id);
+        let sync_id = payload
+            .get("syncId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let to_device = payload
+            .get("toDevice")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        self.send_frame(WireFrame::with_sub_cmd(
             signal_cmd::SYNC_MESSAGE_REQUEST,
             0,
-            json!({ "data": data }),
-        ));
-        let _ = self.outbound_tx.send(WireFrame::with_sub_cmd(
+            json!({
+                "reqId": sync_req_id,
+                "data": payload,
+            }),
+        ))?;
+        self.send_frame(WireFrame::with_sub_cmd(
             signal_cmd::SYNC_MESSAGE_REQUEST_MOBILE_WAKE_UP,
             0,
-            json!({ "reqId": wake_req_id }),
-        ));
+            json!({
+                "reqId": wake_req_id,
+                "syncId": sync_id,
+                "toDevice": to_device,
+            }),
+        ))?;
         Ok(())
     }
 
@@ -198,6 +283,60 @@ impl SocketHandle {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(());
     }
+}
+
+fn default_sync_device_name() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    "Zalo Linux".to_string()
+}
+
+fn build_transfer_sync_v2_payload(overrides: Value, ussidx: u64) -> Value {
+    let sync_id = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
+    let now_ms = Utc::now().timestamp_millis();
+    let mut payload = json!({
+        "syncId": sync_id,
+        "ver": 1,
+        "syncType": 0,
+        "toDevice": 0,
+        "deviceName": default_sync_device_name(),
+        "ussidx": ussidx,
+        "req": {
+            "type": "conversation",
+            "priority": 0,
+            "queries": [
+                {
+                    "partition": "0",
+                    "from": 0,
+                    "to": now_ms,
+                    "limit": 100
+                }
+            ],
+            "batchSize": 100
+        }
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), overrides.as_object()) {
+        for (k, v) in src {
+            if !v.is_null() {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    payload
 }
 
 /// Spawn the asynchronous WebSocket loop onto the current Tokio runtime.
@@ -217,6 +356,13 @@ pub fn spawn_socket_engine_on(
     let launch = launch.into();
     let config = launch.config;
     let ping_timeout = Duration::from_millis(launch.ping_timeout_ms);
+    let establish_timeout = Duration::from_millis(launch.establish_timeout_ms);
+    let authen_timeout = Duration::from_millis(launch.authen_timeout_ms);
+    let backoff_schedule: Vec<u64> = launch
+        .backoff_ms
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_BACKOFF_MS.to_vec());
+    let rotate_after_failures = launch.rotate_after_failures.max(1);
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<WireFrame>();
@@ -233,8 +379,10 @@ pub fn spawn_socket_engine_on(
     rt.spawn(async move {
         let mut endpoint_idx = 0usize;
         let mut retry_count = 0usize;
+        let mut consecutive_ep_failures = 0usize;
+        let mut consecutive_pre_auth_protocol_rejections = 0usize;
         let mut pending_outbound: Vec<WireFrame> = Vec::new();
-        const BACKOFF_MS: [u64; 5] = [1000, 3000, 8000, 15000, 30000];
+        let mut offline_queues: HashMap<(u16, u8), String> = HashMap::new();
 
         loop {
             match shutdown_rx.try_recv() {
@@ -249,43 +397,57 @@ pub fn spawn_socket_engine_on(
             }
 
             let raw_ep = &config.ws_urls[endpoint_idx % config.ws_urls.len()];
+            let attempt_started = Instant::now();
             let now_ms = Utc::now().timestamp_millis();
             let full_url = match build_ws_url(raw_ep, now_ms) {
                 Ok(u) => u,
                 Err(e) => {
-                    warn!("Invalid WebSocket endpoint ({raw_ep}): {e}");
+                    warn!(endpoint = %raw_ep, error = %e, "Invalid WebSocket endpoint");
                     break;
                 }
             };
 
-            debug!("Connecting Zalo WebSocket: {full_url}");
+            debug!(endpoint = %raw_ep, "Connecting Zalo WebSocket: {full_url}");
             let req = match build_ws_request(&full_url, &config.domain, &config.cookie_header) {
                 Ok(r) => r,
                 Err(e) => {
-                    warn!("Invalid WebSocket request: {e}");
+                    warn!(endpoint = %raw_ep, error = %e, "Invalid WebSocket request");
                     break;
                 }
             };
 
-            let connect_res = tokio::select! {
-                _ = shutdown_rx.recv() => break,
-                res = tokio_tungstenite::connect_async(req) => res,
+            let connector = if full_url.starts_with("wss://") {
+                shared_wss_connector()
+            } else {
+                Some(tokio_tungstenite::Connector::Plain)
             };
 
-            match connect_res {
-                Ok((mut ws, _)) => {
-                    info!("Zalo WebSocket connected to {raw_ep}");
-                    retry_count = 0;
+            let connect_res = tokio::select! {
+                _ = shutdown_rx.recv() => {
+                    log_ws_exit(raw_ep, attempt_started, false, &WsSessionExit::Shutdown, retry_count, None);
+                    break;
+                }
+                res = tokio::time::timeout(
+                    establish_timeout,
+                    tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector),
+                ) => res,
+            };
+
+            let mut authenticated = false;
+            let exit = match connect_res {
+                Ok(Ok((mut ws, _))) => {
+                    info!(endpoint = %raw_ep, "Zalo WebSocket connected");
                     let _ = event_tx.send(RealtimeEvent::Connected {
                         endpoint: raw_ep.clone(),
                     });
 
                     let mut cipher_key: Option<String> = None;
-                    let mut authenticated = false;
+                    let mut rx_frames = 0usize;
                     let mut last_ping_sent: Option<(i64, Instant)> = None;
                     let mut last_ping_event_id: i64 = 0;
                     let mut ping_deadline: Option<tokio::time::Instant> = None;
-                    let mut offline_queues: HashMap<(u16, u8), String> = HashMap::new();
+                    let mut authen_deadline: Option<tokio::time::Instant> =
+                        Some(tokio::time::Instant::now() + authen_timeout);
                     let mut ping_interval = tokio::time::interval(Duration::from_secs(
                         config.ping_interval_secs.max(1),
                     ));
@@ -295,15 +457,19 @@ pub fn spawn_socket_engine_on(
                         tokio::select! {
                             _ = shutdown_rx.recv() => {
                                 let _ = ws.close(None).await;
-                                return;
+                                break WsSessionExit::Shutdown;
+                            }
+                            _ = sleep_until_opt(authen_deadline) => {
+                                let _ = ws.close(None).await;
+                                break WsSessionExit::AuthenTimeout {
+                                    timeout_ms: authen_timeout.as_millis() as u64,
+                                };
                             }
                             _ = sleep_until_opt(ping_deadline) => {
-                                warn!("Zalo WebSocket PING_TIMEOUT after {}ms — reconnecting", ping_timeout.as_millis());
-                                let _ = event_tx.send(RealtimeEvent::Disconnected {
-                                    reason: format!("PING_TIMEOUT ({}ms)", ping_timeout.as_millis()),
-                                });
                                 let _ = ws.close(None).await;
-                                break;
+                                break WsSessionExit::PingTimeout {
+                                    timeout_ms: ping_timeout.as_millis() as u64,
+                                };
                             }
                             _ = ping_interval.tick() => {
                                 if authenticated {
@@ -316,11 +482,16 @@ pub fn spawn_socket_engine_on(
                                         socket_sub_cmd::KEEP_CONNECTION,
                                         json!({ "eventId": event_id }),
                                     );
-                                    if ws.send(WsMsg::Binary(ping.encode().into())).await.is_ok() {
-                                        last_ping_sent = Some((event_id, Instant::now()));
-                                        ping_deadline = Some(tokio::time::Instant::now() + ping_timeout);
-                                    } else {
-                                        break;
+                                    match ws.send(WsMsg::Binary(ping.encode())).await {
+                                        Ok(()) => {
+                                            last_ping_sent = Some((event_id, Instant::now()));
+                                            ping_deadline = Some(tokio::time::Instant::now() + ping_timeout);
+                                        }
+                                        Err(e) => {
+                                            break WsSessionExit::WriteFailed {
+                                                error: e.to_string(),
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -335,9 +506,11 @@ pub fn spawn_socket_engine_on(
                                         last_ping_sent = Some((event_id, Instant::now()));
                                         ping_deadline = Some(tokio::time::Instant::now() + ping_timeout);
                                     }
-                                    if ws.send(WsMsg::Binary(frame.encode().into())).await.is_err() {
+                                    if let Err(e) = ws.send(WsMsg::Binary(frame.encode())).await {
                                         pending_outbound.push(frame);
-                                        break;
+                                        break WsSessionExit::WriteFailed {
+                                            error: e.to_string(),
+                                        };
                                     }
                                 } else {
                                     pending_outbound.push(frame);
@@ -346,10 +519,13 @@ pub fn spawn_socket_engine_on(
                             inbound = ws.next() => {
                                 match inbound {
                                     Some(Ok(WsMsg::Binary(bytes))) => {
+                                        rx_frames += 1;
                                         match WireFrame::decode_server_frame_detailed(&bytes, cipher_key.as_deref()) {
                                             Ok(detailed) => {
                                                 if let Some(k) = detailed.new_cipher_key {
-                                                    cipher_key = Some(k);
+                                                    if !k.trim().is_empty() {
+                                                        cipher_key = Some(k);
+                                                    }
                                                 }
                                                 let frame = detailed.frame;
                                                 let cmd = frame.cmd as i32;
@@ -363,17 +539,30 @@ pub fn spawn_socket_engine_on(
                                                         == Some(client_type::ERR_KICKOUT as i64);
 
                                                 if is_fatal_auth {
-                                                    warn!(
-                                                        "Zalo WebSocket fatal auth/kickout (cmd={cmd}, error_code={}) — stopping reconnect loop",
-                                                        detailed.error_code
-                                                    );
-                                                    let _ = event_tx.send(RealtimeEvent::AuthExpired);
                                                     let _ = ws.close(None).await;
-                                                    return;
+                                                    break WsSessionExit::FatalAuth {
+                                                        detail: format!(
+                                                            "cmd={cmd} error_code={}",
+                                                            detailed.error_code
+                                                        ),
+                                                    };
                                                 }
 
                                                 if cmd == signal_cmd::AUTHEN {
+                                                    if detailed.error_code != 0 || cipher_key.is_none() {
+                                                        let _ = ws.close(None).await;
+                                                        break WsSessionExit::InvalidAuthen {
+                                                            error_code: detailed.error_code,
+                                                            has_key: cipher_key.is_some(),
+                                                        };
+                                                    }
+
                                                     authenticated = true;
+                                                    authen_deadline = None;
+                                                    retry_count = 0;
+                                                    consecutive_ep_failures = 0;
+                                                    consecutive_pre_auth_protocol_rejections = 0;
+
                                                     let uid = json_id_str(&frame.data["uid"]);
                                                     if !uid.is_empty() {
                                                         let mut id_st = identity_task.write();
@@ -381,10 +570,6 @@ pub fn spawn_socket_engine_on(
                                                             id_st.my_uid = Some(uid.clone());
                                                         }
                                                     }
-                                                    let _ = event_tx.send(RealtimeEvent::Authenticated {
-                                                        uid,
-                                                        cipher_key_present: cipher_key.is_some(),
-                                                    });
 
                                                     let q_cmds = frame
                                                         .data
@@ -399,6 +584,19 @@ pub fn spawn_socket_engine_on(
                                                         .cloned()
                                                         .unwrap_or_default();
 
+                                                    info!(
+                                                        endpoint = %raw_ep,
+                                                        uid = %uid,
+                                                        q_cmds = q_cmds.len(),
+                                                        ctrl_q_cmds = ctrl_q_cmds.len(),
+                                                        "Zalo WebSocket authenticated"
+                                                    );
+
+                                                    let _ = event_tx.send(RealtimeEvent::Authenticated {
+                                                        uid,
+                                                        cipher_key_present: cipher_key.is_some(),
+                                                    });
+
                                                     if !q_cmds.is_empty() || !ctrl_q_cmds.is_empty() {
                                                         let _ = event_tx.send(
                                                             RealtimeEvent::AuthenticatedQueues {
@@ -409,30 +607,45 @@ pub fn spawn_socket_engine_on(
 
                                                         for entry in q_cmds.iter().chain(ctrl_q_cmds.iter()) {
                                                             if let Some(q_cmd) = entry.get("cmd").and_then(|v| v.as_i64()) {
+                                                                let q_cmd_i32 = q_cmd as i32;
                                                                 let q_sub = entry
                                                                     .get("subCmd")
                                                                     .and_then(|v| v.as_i64())
                                                                     .unwrap_or(socket_sub_cmd::DEFAULT as i64)
                                                                     as u8;
-                                                                let init_last = json_id_str(&entry["lastId"]);
-                                                                let last_id = if init_last.is_empty() {
-                                                                    "1".to_string()
+                                                                let q_key = (q_cmd as u16, q_sub);
+                                                                let last_id_val = if is_none_ids_queue_cmd(q_cmd_i32) {
+                                                                    json!(1)
                                                                 } else {
-                                                                    init_last
+                                                                    let last_id = match offline_queues.get(&q_key) {
+                                                                        Some(existing) if !existing.is_empty() => {
+                                                                            existing.clone()
+                                                                        }
+                                                                        _ => {
+                                                                            let init_last =
+                                                                                json_id_str(&entry["lastId"]);
+                                                                            if init_last.is_empty() {
+                                                                                "1".to_string()
+                                                                            } else {
+                                                                                init_last
+                                                                            }
+                                                                        }
+                                                                    };
+                                                                    offline_queues.insert(q_key, last_id.clone());
+                                                                    Value::String(last_id)
                                                                 };
-                                                                offline_queues.insert((q_cmd as u16, q_sub), last_id.clone());
                                                                 let req_id = req_id_task.fetch_add(1, Ordering::Relaxed);
                                                                 let pull = WireFrame::with_sub_cmd(
-                                                                    q_cmd as i32,
+                                                                    q_cmd_i32,
                                                                     q_sub as i32,
                                                                     json!({
                                                                         "first": true,
                                                                         "reqId": req_id,
-                                                                        "lastId": last_id,
+                                                                        "lastId": last_id_val,
                                                                         "preIds": [],
                                                                     }),
                                                                 );
-                                                                let _ = ws.send(WsMsg::Binary(pull.encode().into())).await;
+                                                                let _ = ws.send(WsMsg::Binary(pull.encode())).await;
                                                             }
                                                         }
                                                     }
@@ -448,7 +661,7 @@ pub fn spawn_socket_engine_on(
                                                             last_ping_sent = Some((event_id, Instant::now()));
                                                             ping_deadline = Some(tokio::time::Instant::now() + ping_timeout);
                                                         }
-                                                        let _ = ws.send(WsMsg::Binary(pf.encode().into())).await;
+                                                        let _ = ws.send(WsMsg::Binary(pf.encode())).await;
                                                     }
                                                 } else if cmd == signal_cmd::PING {
                                                     let pong_event_id = detailed.event_id.or_else(|| {
@@ -527,7 +740,7 @@ pub fn spawn_socket_engine_on(
                                                                 "reqId": req_id,
                                                             }),
                                                         );
-                                                        let _ = ws.send(WsMsg::Binary(get_msg.encode().into())).await;
+                                                        let _ = ws.send(WsMsg::Binary(get_msg.encode())).await;
                                                     }
                                                 } else {
                                                     let (my_uid_snap, send2me_snap) = {
@@ -542,17 +755,23 @@ pub fn spawn_socket_engine_on(
                                                     );
 
                                                     let q_key = (frame.cmd, frame.sub_cmd);
-                                                    if offline_queues.contains_key(&q_key) || is_offline_pull_cmd(cmd) {
-                                                        let next_last_id = {
-                                                            let a = json_id_str(&frame.data["lastActionId"]);
-                                                            if !a.is_empty() {
-                                                                a
-                                                            } else {
-                                                                json_id_str(&frame.data["lastId"])
+                                                    let none_ids = is_none_ids_queue_cmd(cmd);
+                                                    if offline_queues.contains_key(&q_key)
+                                                        || is_offline_pull_cmd(cmd)
+                                                        || none_ids
+                                                    {
+                                                        if !none_ids {
+                                                            let next_last_id = {
+                                                                let a = json_id_str(&frame.data["lastActionId"]);
+                                                                if !a.is_empty() {
+                                                                    a
+                                                                } else {
+                                                                    json_id_str(&frame.data["lastId"])
+                                                                }
+                                                            };
+                                                            if !next_last_id.is_empty() {
+                                                                offline_queues.insert(q_key, next_last_id);
                                                             }
-                                                        };
-                                                        if !next_last_id.is_empty() {
-                                                            offline_queues.insert(q_key, next_last_id);
                                                         }
                                                         let has_more = frame
                                                             .data
@@ -563,10 +782,16 @@ pub fn spawn_socket_engine_on(
                                                             })
                                                             .unwrap_or(false);
                                                         if has_more {
-                                                            let last_id = offline_queues
-                                                                .get(&q_key)
-                                                                .cloned()
-                                                                .unwrap_or_else(|| "1".to_string());
+                                                            let last_id_val = if none_ids {
+                                                                json!(1)
+                                                            } else {
+                                                                Value::String(
+                                                                    offline_queues
+                                                                        .get(&q_key)
+                                                                        .cloned()
+                                                                        .unwrap_or_else(|| "1".to_string()),
+                                                                )
+                                                            };
                                                             let req_id =
                                                                 req_id_task.fetch_add(1, Ordering::Relaxed);
                                                             let next_pull = WireFrame::with_sub_cmd(
@@ -575,12 +800,12 @@ pub fn spawn_socket_engine_on(
                                                                 json!({
                                                                     "first": false,
                                                                     "reqId": req_id,
-                                                                    "lastId": last_id,
+                                                                    "lastId": last_id_val,
                                                                     "preIds": [],
                                                                 }),
                                                             );
                                                             let _ = ws
-                                                                .send(WsMsg::Binary(next_pull.encode().into()))
+                                                                .send(WsMsg::Binary(next_pull.encode()))
                                                                 .await;
                                                         }
                                                     }
@@ -591,38 +816,44 @@ pub fn spawn_socket_engine_on(
                                             }
                                         }
                                     }
-                                    Some(Ok(WsMsg::Ping(p))) => {
-                                        let _ = ws.send(WsMsg::Pong(p)).await;
+                                    Some(Ok(WsMsg::Ping(_))) => {
+                                        // tungstenite 0.24 automatically queues Pong in `additional_send`
+                                        // upon reading Ping; flush it without enqueueing a duplicate Pong.
+                                        let _ = ws.flush().await;
                                     }
                                     Some(Ok(WsMsg::Close(c))) => {
                                         if let Some(cf) = &c {
                                             let code_u16: u16 = cf.code.into();
                                             if is_fatal_close_code(code_u16) {
-                                                warn!(
-                                                    "Zalo WebSocket closed with fatal auth code {code_u16} ({}) — stopping reconnect loop",
-                                                    cf.reason
-                                                );
-                                                let _ = event_tx.send(RealtimeEvent::AuthExpired);
-                                                return;
+                                                break WsSessionExit::FatalAuth {
+                                                    detail: format!(
+                                                        "close_code={code_u16} {}",
+                                                        cf.reason
+                                                    ),
+                                                };
                                             }
                                         }
-                                        let reason = c
-                                            .map(|f| format!("code={} {}", f.code, f.reason))
-                                            .unwrap_or_else(|| "closed".into());
-                                        let _ = event_tx.send(RealtimeEvent::Disconnected { reason });
-                                        break;
+                                        let (code, reason) = match c {
+                                            Some(f) => (Some(u16::from(f.code)), f.reason.to_string()),
+                                            None => (None, "closed".into()),
+                                        };
+                                        break WsSessionExit::ServerClose { code, reason };
                                     }
                                     Some(Err(e)) => {
-                                        let _ = event_tx.send(RealtimeEvent::Disconnected {
-                                            reason: e.to_string(),
-                                        });
-                                        break;
+                                        if !authenticated
+                                            && rx_frames == 0
+                                            && is_pre_auth_protocol_framing_error(&e)
+                                        {
+                                            break WsSessionExit::PreAuthProtocolRejection {
+                                                error: e.to_string(),
+                                            };
+                                        }
+                                        break WsSessionExit::StreamError {
+                                            error: e.to_string(),
+                                        };
                                     }
                                     None => {
-                                        let _ = event_tx.send(RealtimeEvent::Disconnected {
-                                            reason: "stream ended".into(),
-                                        });
-                                        break;
+                                        break WsSessionExit::StreamEnded;
                                     }
                                     _ => {}
                                 }
@@ -630,25 +861,86 @@ pub fn spawn_socket_engine_on(
                         }
                     }
                 }
-                Err(e) => {
-                    warn!("Zalo WebSocket connect failed ({raw_ep}): {e}");
-                    let _ = event_tx.send(RealtimeEvent::Disconnected {
-                        reason: e.to_string(),
-                    });
+                Ok(Err(e)) => {
+                    if let Some(detail) = is_http_kickout_600(&e) {
+                        WsSessionExit::FatalAuth { detail }
+                    } else {
+                        WsSessionExit::ConnectFailed {
+                            error: e.to_string(),
+                        }
+                    }
                 }
+                Err(_) => WsSessionExit::ConnectTimeout {
+                    timeout_ms: establish_timeout.as_millis() as u64,
+                },
+            };
+
+            match &exit {
+                WsSessionExit::Shutdown => {
+                    log_ws_exit(raw_ep, attempt_started, authenticated, &exit, retry_count, None);
+                    break;
+                }
+                WsSessionExit::FatalAuth { .. } => {
+                    log_ws_exit(raw_ep, attempt_started, authenticated, &exit, retry_count, None);
+                    let _ = event_tx.send(RealtimeEvent::AuthExpired);
+                    break;
+                }
+                WsSessionExit::PreAuthProtocolRejection { .. } => {
+                    consecutive_pre_auth_protocol_rejections += 1;
+                    let pre_auth_threshold = config.ws_urls.len().clamp(2, 3);
+                    if consecutive_pre_auth_protocol_rejections >= pre_auth_threshold {
+                        log_ws_exit(
+                            raw_ep,
+                            attempt_started,
+                            authenticated,
+                            &exit,
+                            retry_count,
+                            None,
+                        );
+                        let _ = event_tx.send(RealtimeEvent::AuthExpired);
+                        break;
+                    }
+                }
+                _ => {
+                    consecutive_pre_auth_protocol_rejections = 0;
+                }
+            }
+
+            if let Some(reason) = exit.disconnect_reason() {
+                let _ = event_tx.send(RealtimeEvent::Disconnected { reason });
             }
 
             retry_count += 1;
             if let Some(max_r) = config.max_retries {
                 if retry_count > max_r {
+                    log_ws_exit(raw_ep, attempt_started, authenticated, &exit, retry_count, None);
                     break;
                 }
             }
-            endpoint_idx = (endpoint_idx + 1) % config.ws_urls.len();
-            let delay = BACKOFF_MS[(retry_count - 1).min(BACKOFF_MS.len() - 1)];
+
+            if exit.rotates_immediately() {
+                consecutive_ep_failures = 0;
+                endpoint_idx = (endpoint_idx + 1) % config.ws_urls.len();
+            } else {
+                consecutive_ep_failures += 1;
+                if consecutive_ep_failures >= rotate_after_failures {
+                    consecutive_ep_failures = 0;
+                    endpoint_idx = (endpoint_idx + 1) % config.ws_urls.len();
+                }
+            }
+
+            let delay_ms = backoff_schedule[(retry_count - 1).min(backoff_schedule.len() - 1)];
+            log_ws_exit(
+                raw_ep,
+                attempt_started,
+                authenticated,
+                &exit,
+                retry_count,
+                Some(delay_ms),
+            );
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
-                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
             }
         }
     });
@@ -661,6 +953,203 @@ pub fn spawn_socket_engine_on(
             req_id_seq,
         },
         event_rx,
+    )
+}
+
+#[derive(Debug)]
+enum WsSessionExit {
+    Shutdown,
+    FatalAuth { detail: String },
+    ConnectTimeout { timeout_ms: u64 },
+    ConnectFailed { error: String },
+    AuthenTimeout { timeout_ms: u64 },
+    InvalidAuthen { error_code: i32, has_key: bool },
+    PingTimeout { timeout_ms: u64 },
+    WriteFailed { error: String },
+    ServerClose { code: Option<u16>, reason: String },
+    PreAuthProtocolRejection { error: String },
+    StreamError { error: String },
+    StreamEnded,
+}
+
+impl WsSessionExit {
+    fn rotates_immediately(&self) -> bool {
+        matches!(
+            self,
+            WsSessionExit::ConnectTimeout { .. }
+                | WsSessionExit::ConnectFailed { .. }
+                | WsSessionExit::PreAuthProtocolRejection { .. }
+        )
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        match self {
+            WsSessionExit::Shutdown | WsSessionExit::FatalAuth { .. } => None,
+            WsSessionExit::ConnectTimeout { timeout_ms } => {
+                Some(format!("ESTABLISH_TIMEOUT ({timeout_ms}ms)"))
+            }
+            WsSessionExit::ConnectFailed { error } => Some(error.clone()),
+            WsSessionExit::AuthenTimeout { timeout_ms } => {
+                Some(format!("AUTHEN_TIMEOUT ({timeout_ms}ms)"))
+            }
+            WsSessionExit::InvalidAuthen {
+                error_code,
+                has_key,
+            } => Some(format!(
+                "INVALID_AUTHEN (error_code={error_code}, has_key={has_key})"
+            )),
+            WsSessionExit::PingTimeout { timeout_ms } => {
+                Some(format!("PING_TIMEOUT ({timeout_ms}ms)"))
+            }
+            WsSessionExit::WriteFailed { error } => Some(format!("write failed: {error}")),
+            WsSessionExit::ServerClose {
+                code: Some(c),
+                reason,
+            } => Some(format!("code={c} {reason}")),
+            WsSessionExit::ServerClose { code: None, reason } => Some(reason.clone()),
+            WsSessionExit::PreAuthProtocolRejection { error } => Some(error.clone()),
+            WsSessionExit::StreamError { error } => Some(error.clone()),
+            WsSessionExit::StreamEnded => Some("stream ended".into()),
+        }
+    }
+}
+
+impl std::fmt::Display for WsSessionExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WsSessionExit::Shutdown => write!(f, "Shutdown"),
+            WsSessionExit::FatalAuth { detail } => write!(f, "FatalAuth({detail})"),
+            WsSessionExit::ConnectTimeout { timeout_ms } => {
+                write!(f, "ConnectTimeout({timeout_ms}ms)")
+            }
+            WsSessionExit::ConnectFailed { error } => write!(f, "ConnectFailed({error})"),
+            WsSessionExit::AuthenTimeout { timeout_ms } => {
+                write!(f, "AuthenTimeout({timeout_ms}ms)")
+            }
+            WsSessionExit::InvalidAuthen {
+                error_code,
+                has_key,
+            } => write!(f, "InvalidAuthen(error_code={error_code}, has_key={has_key})"),
+            WsSessionExit::PingTimeout { timeout_ms } => {
+                write!(f, "PingTimeout({timeout_ms}ms)")
+            }
+            WsSessionExit::WriteFailed { error } => write!(f, "WriteFailed({error})"),
+            WsSessionExit::ServerClose { code: Some(c), reason } => {
+                write!(f, "ServerClose(code={c}, reason={reason})")
+            }
+            WsSessionExit::ServerClose { code: None, reason } => {
+                write!(f, "ServerClose(reason={reason})")
+            }
+            WsSessionExit::PreAuthProtocolRejection { error } => {
+                write!(f, "PreAuthProtocolRejection({error})")
+            }
+            WsSessionExit::StreamError { error } => write!(f, "StreamError({error})"),
+            WsSessionExit::StreamEnded => write!(f, "StreamEnded"),
+        }
+    }
+}
+
+fn log_ws_exit(
+    endpoint: &str,
+    attempt_started: Instant,
+    authenticated: bool,
+    exit: &WsSessionExit,
+    retry_count: usize,
+    next_delay_ms: Option<u64>,
+) {
+    let uptime_ms = attempt_started.elapsed().as_millis() as u64;
+    if matches!(exit, WsSessionExit::Shutdown) {
+        info!(
+            endpoint = %endpoint,
+            uptime_ms,
+            authenticated,
+            exit = %exit,
+            retry_count,
+            next_delay_ms = ?next_delay_ms,
+            "Zalo WebSocket session exited"
+        );
+    } else {
+        warn!(
+            endpoint = %endpoint,
+            uptime_ms,
+            authenticated,
+            exit = %exit,
+            retry_count,
+            next_delay_ms = ?next_delay_ms,
+            "Zalo WebSocket session exited"
+        );
+    }
+}
+
+fn shared_wss_connector() -> Option<tokio_tungstenite::Connector> {
+    static CONNECTOR: OnceLock<Option<tokio_tungstenite::Connector>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            let result = rustls_native_certs::load_native_certs();
+            if !result.errors.is_empty() {
+                warn!(
+                    errors = ?result.errors,
+                    "native root CA certificate loading errors"
+                );
+            }
+            let (added, ignored) = root_store.add_parsable_certificates(result.certs);
+            if added == 0 {
+                warn!(
+                    ignored,
+                    "no native root CA certificates loaded; falling back to default TLS connector"
+                );
+                return None;
+            }
+            debug!(
+                added,
+                ignored,
+                "initialized shared rustls WebSocket Connector"
+            );
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            Some(tokio_tungstenite::Connector::Rustls(Arc::new(cfg)))
+        })
+        .clone()
+}
+
+fn is_pre_auth_protocol_framing_error(err: &WsError) -> bool {
+    matches!(
+        err,
+        WsError::Protocol(
+            ProtocolError::NonZeroReservedBits
+                | ProtocolError::InvalidOpcode(_)
+                | ProtocolError::UnknownControlFrameType(_)
+                | ProtocolError::UnknownDataFrameType(_)
+                | ProtocolError::FragmentedControlFrame
+                | ProtocolError::MaskedFrameFromServer
+        )
+    )
+}
+
+fn is_http_kickout_600(err: &WsError) -> Option<String> {
+    let WsError::Http(resp) = err else {
+        return None;
+    };
+    let body = resp.body().as_deref()?;
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let ec = parsed.get("error_code").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
+    if ec == Some(client_type::ERR_KICKOUT as i64) {
+        let msg = parsed["error_message"].as_str().unwrap_or("kickout");
+        Some(format!("HTTP {} error_code=600 ({msg})", resp.status()))
+    } else {
+        None
+    }
+}
+
+fn is_none_ids_queue_cmd(cmd: i32) -> bool {
+    matches!(
+        cmd,
+        signal_cmd::OFFLINE_ACK_ONE_ONE | signal_cmd::OFFLINE_ACK_GROUP
     )
 }
 
@@ -1648,14 +2137,28 @@ pub fn parse_structured_content(
     fn non_empty(v: &Value) -> Option<&str> {
         v.as_str().filter(|s| !s.is_empty())
     }
-    let href = non_empty(&obj["href"])
+    fn json_bool_flag(v: &Value) -> Option<bool> {
+        match v {
+            Value::Bool(b) => Some(*b),
+            Value::Number(n) => n.as_i64().map(|i| i != 0),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let normal_href = non_empty(&obj["href"])
         .or_else(|| non_empty(&obj["normalUrl"]))
-        .or_else(|| non_empty(&obj["hdUrl"]))
-        .or_else(|| non_empty(&obj["oriUrl"]))
-        .or_else(|| non_empty(&params["hd"]))
-        .or_else(|| non_empty(&params["rawUrl"]))
         .or_else(|| non_empty(&params["href"]))
         .map(|s| s.to_string());
+    let href = non_empty(&params["hd"])
+        .or_else(|| non_empty(&obj["hdUrl"]))
+        .or_else(|| non_empty(&obj["oriUrl"]))
+        .or_else(|| non_empty(&params["rawUrl"]))
+        .map(|s| s.to_string())
+        .or_else(|| normal_href.clone());
     let thumb = non_empty(&obj["thumb"])
         .or_else(|| non_empty(&obj["thumbUrl"]))
         .or_else(|| non_empty(&params["thumb"]))
@@ -1663,6 +2166,39 @@ pub fn parse_structured_content(
         .map(|s| s.to_string());
     let title = obj["title"].as_str().unwrap_or_default().to_string();
     let desc = obj["description"].as_str().unwrap_or_default().to_string();
+
+    let is_group_layout_flag = json_bool_flag(&params["is_group_layout"])
+        .or_else(|| json_bool_flag(&params["isGroupLayout"]))
+        .or_else(|| json_bool_flag(&obj["is_group_layout"]))
+        .or_else(|| json_bool_flag(&obj["isGroupLayout"]));
+    let raw_group_layout_id = [
+        json_id_str(&params["group_layout_id"]),
+        json_id_str(&params["groupLayoutId"]),
+        json_id_str(&obj["group_layout_id"]),
+        json_id_str(&obj["groupLayoutId"]),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty() && s != "0");
+    let (group_layout_id, id_in_group, total_item_in_group) =
+        if is_group_layout_flag == Some(false) {
+            (None, None, None)
+        } else if let Some(gid) = raw_group_layout_id {
+            let id_in_grp = json_i64(&params["id_in_group"])
+                .or_else(|| json_i64(&params["idInGroup"]))
+                .or_else(|| json_i64(&obj["id_in_group"]))
+                .or_else(|| json_i64(&obj["idInGroup"]))
+                .filter(|&n| n >= 0)
+                .map(|n| n as u32);
+            let total_in_grp = json_i64(&params["total_item_in_group"])
+                .or_else(|| json_i64(&params["totalItemInGroup"]))
+                .or_else(|| json_i64(&obj["total_item_in_group"]))
+                .or_else(|| json_i64(&obj["totalItemInGroup"]))
+                .filter(|&n| n > 0)
+                .map(|n| n as u32);
+            (Some(gid), id_in_grp, total_in_grp)
+        } else {
+            (None, None, None)
+        };
 
     let width = json_i64(&params["width"])
         .or_else(|| json_i64(&obj["width"]))
@@ -1703,13 +2239,16 @@ pub fn parse_structured_content(
                 mime_type: mime.to_string(),
                 size_bytes,
                 url: href,
-                thumb_url: thumb,
+                thumb_url: thumb.or(normal_href),
                 local_path: None,
                 width,
                 height,
                 duration_secs: None,
                 ocr_text: None,
                 transfer_progress: None,
+                group_layout_id,
+                id_in_group,
+                total_item_in_group,
             };
             let label = if !title.is_empty() {
                 title
@@ -1738,6 +2277,9 @@ pub fn parse_structured_content(
                 duration_secs,
                 ocr_text: None,
                 transfer_progress: None,
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             };
             let label = if !title.is_empty() {
                 title
@@ -1767,6 +2309,9 @@ pub fn parse_structured_content(
                 duration_secs: None,
                 ocr_text: None,
                 transfer_progress: None,
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             };
             let label = if !att.name.is_empty() {
                 att.name.clone()
@@ -1789,6 +2334,9 @@ pub fn parse_structured_content(
                 duration_secs,
                 ocr_text: None,
                 transfer_progress: None,
+                group_layout_id: None,
+                id_in_group: None,
+                total_item_in_group: None,
             };
             ("[Tin nhắn thoại]".to_string(), Some(att), None, None)
         }
@@ -1912,6 +2460,9 @@ pub fn parse_structured_content(
                     duration_secs: None,
                     ocr_text: None,
                     transfer_progress: None,
+                    group_layout_id: None,
+                    id_in_group: None,
+                    total_item_in_group: None,
                 })
             } else {
                 None

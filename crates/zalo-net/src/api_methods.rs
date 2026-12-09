@@ -226,17 +226,11 @@ impl ZaloApiClient {
         .await
     }
 
-    /// `GET /api/group/history` (`ServiceDomain::Group`).
+    /// Fetch group message history via active Cloud Message `GET /api/cm/getoldv2` (`ServiceDomain::Cloud`)
+    /// instead of retired `/api/group/history` (HTTP 404).
     pub async fn get_group_history(&self, group_id: &str, count: usize) -> Result<Value> {
-        self.call_encrypted_get(
-            ServiceDomain::Group,
-            "/api/group/history",
-            &json!({
-                "grid": group_id.trim_start_matches(limits::GROUPID_PREFIX),
-                "count": count,
-            }),
-        )
-        .await
+        self.get_cloud_old(group_id, "9223372036854775808", count)
+            .await
     }
 
     /// `GET /api/cm/getrecentv2` (`ServiceDomain::Cloud`).
@@ -459,11 +453,11 @@ impl ZaloApiClient {
                     .map(|g| g.trim_start_matches(limits::GROUPID_PREFIX))
                     .collect();
                 payload["grids"] = json!(grids);
-                self.call_encrypted_post(ServiceDomain::Group, "/api/group/mforward", &payload)
+                self.call_encrypted_post(ServiceDomain::File, "/api/group/mforward", &payload)
                     .await
             } else {
                 payload["toIds"] = json!(target_ids);
-                self.call_encrypted_post(ServiceDomain::Chat, "/api/message/mforward", &payload)
+                self.call_encrypted_post(ServiceDomain::File, "/api/message/mforward", &payload)
                     .await
             }
         } else {
@@ -471,11 +465,11 @@ impl ZaloApiClient {
             if is_group {
                 payload["grid"] = json!(first.trim_start_matches(limits::GROUPID_PREFIX));
                 payload["visibility"] = json!(0);
-                self.call_encrypted_post(ServiceDomain::Group, "/api/group/forward", &payload)
+                self.call_encrypted_post(ServiceDomain::File, "/api/group/forward", &payload)
                     .await
             } else {
                 payload["toId"] = json!(first);
-                self.call_encrypted_post(ServiceDomain::Chat, "/api/message/forward", &payload)
+                self.call_encrypted_post(ServiceDomain::File, "/api/message/forward", &payload)
                     .await
             }
         }
@@ -523,10 +517,10 @@ impl ZaloApiClient {
         .await
     }
 
-    /// `GET /api/message/parselink` (`ServiceDomain::Chat`).
+    /// `GET /api/message/parselink` (`ServiceDomain::File`).
     pub async fn parse_link(&self, link: &str) -> Result<Value> {
         self.call_encrypted_get(
-            ServiceDomain::Chat,
+            ServiceDomain::File,
             "/api/message/parselink",
             &json!({
                 "link": link,
@@ -749,7 +743,26 @@ impl ZaloApiClient {
         desc: &str,
         client_id: i64,
     ) -> Result<Value> {
-        let (path, ftype, payload) = if is_group {
+        self.send_photo_multipart_with_bundle(
+            conv_id, is_group, file_name, bytes, width, height, desc, client_id, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_photo_multipart_with_bundle(
+        &self,
+        conv_id: &str,
+        is_group: bool,
+        file_name: &str,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        desc: &str,
+        client_id: i64,
+        photo_bundle: Option<&zalo_protocol::models::PhotoBundleMeta>,
+    ) -> Result<Value> {
+        let (path, ftype, mut payload) = if is_group {
             (
                 "/api/group/sendpt",
                 11,
@@ -777,6 +790,16 @@ impl ZaloApiClient {
                 }),
             )
         };
+        if let Some(bundle) =
+            photo_bundle.filter(|b| b.total_item_in_group > 1 && !b.group_layout_id.is_empty())
+        {
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("isGroupLayout".into(), json!(1));
+                map.insert("groupLayoutId".into(), json!(bundle.group_layout_id));
+                map.insert("totalItemInGroup".into(), json!(bundle.total_item_in_group));
+                map.insert("idInGroup".into(), json!(bundle.id_in_group));
+            }
+        }
         let enc_params = self.encode_sek(&payload)?;
         let base = self.state.read().endpoints.url_for(ServiceDomain::File, path);
         let url = format!(
@@ -1081,6 +1104,21 @@ impl ZaloApiClient {
             ServiceDomain::Profile,
             "/api/social/friend/onlines",
             &json!({ "imei": self.imei() }),
+        )
+        .await
+    }
+
+    /// `GET /api/social/profile/lastOnline` (`ServiceDomain::Profile`).
+    /// Active per-peer online/last-seen query replacing retired `/api/social/friend/onlines`.
+    pub async fn get_last_online(&self, uid: &str, conv_type: i32) -> Result<Value> {
+        self.call_encrypted_get(
+            ServiceDomain::Profile,
+            "/api/social/profile/lastOnline",
+            &json!({
+                "uid": uid,
+                "conv_type": conv_type,
+                "imei": self.imei(),
+            }),
         )
         .await
     }
@@ -1914,10 +1952,10 @@ impl ZaloApiClient {
         .await
     }
 
-    /// `GET /api/message/giphy/search` (`ServiceDomain::Chat`).
+    /// `GET /api/message/giphy/search` (`ServiceDomain::Sticker`).
     pub async fn search_gifs(&self, keyword: &str, offset: usize, limit: usize) -> Result<Value> {
         self.call_encrypted_get(
-            ServiceDomain::Chat,
+            ServiceDomain::Sticker,
             "/api/message/giphy/search",
             &json!({
                 "keyword": keyword,

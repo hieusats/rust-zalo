@@ -257,6 +257,13 @@ pub struct Reaction {
     pub count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoBundleMeta {
+    pub group_layout_id: String,
+    pub id_in_group: u32,
+    pub total_item_in_group: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: String,
@@ -271,6 +278,12 @@ pub struct Attachment {
     pub duration_secs: Option<u32>,
     pub ocr_text: Option<String>,
     pub transfer_progress: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_layout_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_in_group: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_item_in_group: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,12 +452,36 @@ pub struct LoginSession {
     pub profile: UserProfile,
 }
 
+fn default_socket_ping_interval_secs() -> u64 {
+    60
+}
+
+fn default_keepalive_duration_secs() -> u64 {
+    120
+}
+
+fn default_establish_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_authen_timeout_ms() -> u64 {
+    15_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub server_time: i64,
     pub encrypt_param_enabled: bool,
     pub enable_password_login: bool,
     pub enable_enterprise_email: bool,
+    #[serde(default = "default_socket_ping_interval_secs")]
+    pub socket_ping_interval_secs: u64,
+    #[serde(default = "default_keepalive_duration_secs")]
+    pub keepalive_duration_secs: u64,
+    #[serde(default = "default_establish_timeout_ms")]
+    pub establish_timeout_ms: u64,
+    #[serde(default = "default_authen_timeout_ms")]
+    pub authen_timeout_ms: u64,
     pub raw: serde_json::Value,
 }
 
@@ -455,6 +492,10 @@ impl Default for ServerConfig {
             encrypt_param_enabled: true,
             enable_password_login: true,
             enable_enterprise_email: true,
+            socket_ping_interval_secs: default_socket_ping_interval_secs(),
+            keepalive_duration_secs: default_keepalive_duration_secs(),
+            establish_timeout_ms: default_establish_timeout_ms(),
+            authen_timeout_ms: default_authen_timeout_ms(),
             raw: serde_json::Value::Null,
         }
     }

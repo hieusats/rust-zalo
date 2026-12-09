@@ -9,9 +9,12 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
 use std::io::{Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSnapshot {
@@ -425,6 +428,8 @@ pub fn clipboard_paste() -> Result<String> {
 pub struct SingleInstanceGuard {
     socket_path: PathBuf,
     _listener: UnixListener,
+    shutdown: Arc<AtomicBool>,
+    listener_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SingleInstanceGuard {
@@ -433,6 +438,14 @@ impl SingleInstanceGuard {
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
+        Self::try_acquire_in(&runtime_dir, app_id, forward_arg)
+    }
+
+    pub fn try_acquire_in(
+        runtime_dir: &Path,
+        app_id: &str,
+        forward_arg: Option<&str>,
+    ) -> Result<Option<Self>> {
         let socket_path = runtime_dir.join(format!("{app_id}.sock"));
 
         if socket_path.exists() {
@@ -451,7 +464,64 @@ impl SingleInstanceGuard {
         Ok(Some(Self {
             socket_path,
             _listener: listener,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            listener_thread: Mutex::new(None),
         }))
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn start_listener(&self, on_command: impl Fn(String) + Send + 'static) -> Result<()> {
+        let mut slot = self
+            .listener_thread
+            .lock()
+            .map_err(|_| anyhow::anyhow!("single-instance listener lock poisoned"))?;
+        if slot.is_some() {
+            return Ok(());
+        }
+        let listener = self
+            ._listener
+            .try_clone()
+            .context("clone single-instance UnixListener")?;
+        listener
+            .set_nonblocking(false)
+            .context("switch single-instance UnixListener to blocking mode")?;
+        let shutdown = Arc::clone(&self.shutdown);
+        let handle = std::thread::Builder::new()
+            .name("zalo-ipc".into())
+            .spawn(move || loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut cmd = String::new();
+                        let _ = stream.read_to_string(&mut cmd);
+                        if !cmd.is_empty() && !shutdown.load(Ordering::Acquire) {
+                            on_command(cmd);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            })
+            .context("spawn zalo-ipc listener thread")?;
+        *slot = Some(handle);
+        Ok(())
     }
 
     pub fn poll_incoming_command(&self) -> Option<String> {
@@ -468,7 +538,23 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+        self.shutdown.store(true, Ordering::Release);
+        let handle = self
+            .listener_thread
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            if UnixStream::connect(&self.socket_path).is_err() {
+                unsafe {
+                    libc::shutdown(self._listener.as_raw_fd(), libc::SHUT_RDWR);
+                }
+            }
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = handle.join();
+        } else {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -526,4 +612,50 @@ pub fn install_desktop_entry(bin_path: &Path, enable_autostart: bool) -> Result<
         let _ = set_autostart_enabled_in(&cfg_dir, bin_path, enable_autostart);
     }
     Ok(desktop_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn test_single_instance_event_driven_listener_delivers_command_promptly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zalo_ipc_listener_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp runtime dir");
+
+        let guard = SingleInstanceGuard::try_acquire_in(&tmp_dir, "zalo-ipc-test", None)
+            .expect("acquire single-instance guard")
+            .expect("first instance must acquire lock");
+
+        let (tx, rx) = mpsc::channel::<String>();
+        guard
+            .start_listener(move |cmd| {
+                let _ = tx.send(cmd);
+            })
+            .expect("start_listener must succeed");
+
+        let mut client =
+            UnixStream::connect(guard.socket_path()).expect("connect second client stream");
+        client
+            .write_all(b"zalo://open/test")
+            .expect("write deep link command");
+        drop(client);
+
+        let received = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("event-driven listener must invoke callback promptly without polling");
+        assert_eq!(received, "zalo://open/test");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

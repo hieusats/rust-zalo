@@ -7,21 +7,38 @@ use zalo_protocol::models::Language;
 
 use crate::theme::bi;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoCarouselEntry {
+    pub msg_id: String,
+    pub local_path: Option<PathBuf>,
+    pub remote_url: Option<String>,
+    pub title: String,
+}
+
 /// Deferred async actions emitted by `PhotoViewerState::show` so the UI thread NEVER blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhotoViewerAction {
     RunAsyncOcr(PathBuf),
+    FetchRemoteEntry {
+        msg_id: String,
+        url: String,
+        title: String,
+    },
 }
 
 #[derive(Default)]
 pub struct PhotoViewerState {
+    pub msg_id: Option<String>,
     pub path: Option<PathBuf>,
     pub title: String,
     pub zoom: f32,
     pub rotation_deg: u16,
     pub raw_rgba: Option<(u32, u32, Vec<u8>)>,
     pub bitmap: Option<Bitmap>,
-    pub carousel: Vec<(PathBuf, String)>,
+    pub carousel: Vec<PhotoCarouselEntry>,
     pub carousel_idx: usize,
+    pub loading_remote: bool,
+    pub pending_fetch: Option<PhotoViewerAction>,
     pub ocr_loading: bool,
     pub ocr_result: String,
     pub ocr_missing_vie: bool,
@@ -29,27 +46,169 @@ pub struct PhotoViewerState {
 }
 
 impl PhotoViewerState {
-    /// Open a photo along with the full photo carousel from the active conversation.
     pub fn open_file_with_carousel(
         &mut self,
         ui: &mut Ui<'_>,
         path: &Path,
         title: String,
-        carousel: Vec<(PathBuf, String)>,
+        carousel: Vec<PhotoCarouselEntry>,
+        lang: Language,
+    ) {
+        self.open_entry_with_carousel(ui, None, Some(path), None, title, carousel, lang);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_entry_with_carousel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        target_msg_id: Option<&str>,
+        fallback_path: Option<&Path>,
+        fallback_remote_url: Option<String>,
+        title: String,
+        carousel: Vec<PhotoCarouselEntry>,
         lang: Language,
     ) {
         self.carousel = if carousel.is_empty() {
-            vec![(path.to_path_buf(), title.clone())]
+            vec![PhotoCarouselEntry {
+                msg_id: target_msg_id.unwrap_or_default().to_string(),
+                local_path: fallback_path.map(Path::to_path_buf),
+                remote_url: fallback_remote_url,
+                title: title.clone(),
+            }]
         } else {
             carousel
         };
-        self.carousel_idx = self
-            .carousel
-            .iter()
-            .position(|(p, _)| p == path)
+
+        let idx = target_msg_id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.carousel.iter().position(|e| e.msg_id == id))
+            .or_else(|| {
+                fallback_path.and_then(|p| {
+                    self.carousel
+                        .iter()
+                        .position(|e| e.local_path.as_deref() == Some(p))
+                })
+            })
             .unwrap_or(0);
-        self.load_current(path, title, lang);
+
+        if let Some(entry) = self.carousel.get_mut(idx) {
+            if entry.local_path.is_none() {
+                if let Some(p) = fallback_path {
+                    entry.local_path = Some(p.to_path_buf());
+                }
+            }
+        }
+
+        self.pending_fetch = self.navigate_to(idx, lang);
         ui.open_dialog("photo_viewer");
+    }
+
+    pub fn apply_remote_entry_downloaded(
+        &mut self,
+        ui: &mut Ui<'_>,
+        msg_id: Option<&str>,
+        path: &Path,
+        title: String,
+        carousel: Vec<PhotoCarouselEntry>,
+        lang: Language,
+    ) {
+        if ui.is_dialog_open("photo_viewer") && !self.carousel.is_empty() {
+            let mut updated_active = false;
+            for (idx, entry) in self.carousel.iter_mut().enumerate() {
+                let matches = match msg_id.filter(|m| !m.is_empty()) {
+                    Some(mid) => entry.msg_id == mid,
+                    None => idx == self.carousel_idx && self.loading_remote,
+                };
+                if matches {
+                    entry.local_path = Some(path.to_path_buf());
+                    if idx == self.carousel_idx {
+                        updated_active = true;
+                    }
+                }
+            }
+            if updated_active {
+                let active_title = self
+                    .carousel
+                    .get(self.carousel_idx)
+                    .map(|e| e.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(title);
+                self.loading_remote = false;
+                self.load_current(path, active_title, lang);
+            }
+        } else {
+            self.open_entry_with_carousel(ui, msg_id, Some(path), None, title, carousel, lang);
+        }
+    }
+
+    pub fn apply_remote_download_failed(&mut self, err: &str, lang: Language) {
+        if self.loading_remote {
+            self.loading_remote = false;
+            self.status = Some(format!(
+                "{}: {err}",
+                bi(lang, "Không thể tải ảnh", "Failed to load image")
+            ));
+        }
+    }
+
+    pub fn clear_decoded_buffers(&mut self) {
+        self.raw_rgba = None;
+        self.bitmap = None;
+        self.loading_remote = false;
+        self.pending_fetch = None;
+    }
+
+    pub fn navigate_to(&mut self, idx: usize, lang: Language) -> Option<PhotoViewerAction> {
+        let entry = self.carousel.get(idx)?.clone();
+        self.carousel_idx = idx;
+        self.msg_id = Some(entry.msg_id.clone());
+        self.title = entry.title.clone();
+        self.zoom = 1.0;
+        self.rotation_deg = 0;
+        self.ocr_loading = false;
+        self.ocr_result.clear();
+        self.ocr_missing_vie = false;
+        self.status = None;
+        self.raw_rgba = None;
+        self.bitmap = None;
+
+        if let Some(lp) = entry.local_path {
+            self.loading_remote = false;
+            self.load_current(&lp, entry.title, lang);
+            None
+        } else if let Some(url) = entry.remote_url.filter(|u| !u.trim().is_empty()) {
+            self.path = None;
+            self.loading_remote = true;
+            self.status = Some(
+                bi(lang, "Đang tải ảnh gốc...", "Loading full image...").to_string(),
+            );
+            Some(PhotoViewerAction::FetchRemoteEntry {
+                msg_id: entry.msg_id,
+                url,
+                title: entry.title,
+            })
+        } else {
+            self.path = None;
+            self.loading_remote = false;
+            self.status = Some(
+                bi(lang, "Không có nguồn ảnh để hiển thị", "No image source available").to_string(),
+            );
+            None
+        }
+    }
+
+    pub fn step_prev(&mut self, lang: Language) -> Option<PhotoViewerAction> {
+        if self.carousel_idx == 0 {
+            return None;
+        }
+        self.navigate_to(self.carousel_idx - 1, lang)
+    }
+
+    pub fn step_next(&mut self, lang: Language) -> Option<PhotoViewerAction> {
+        if self.carousel_idx + 1 >= self.carousel.len() {
+            return None;
+        }
+        self.navigate_to(self.carousel_idx + 1, lang)
     }
 
     fn load_current(&mut self, path: &Path, title: String, lang: Language) {
@@ -65,7 +224,7 @@ impl PhotoViewerState {
         self.bitmap = None;
 
         match std::fs::read(path).and_then(|b| {
-            zalo_native::zimage::decode_bytes_rgba(&b)
+            zalo_native::zimage::decode_bytes_rgba_bounded(&b, 2560)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
         }) {
             Ok(dec) => {
@@ -147,7 +306,7 @@ impl PhotoViewerState {
         download_dir: &str,
     ) -> Option<PhotoViewerAction> {
         let mut close_now = false;
-        let mut action: Option<PhotoViewerAction> = None;
+        let mut action: Option<PhotoViewerAction> = self.pending_fetch.take();
 
         if let Some([dest]) = ui.file_dialog_result("photo_save_as") {
             let dest_path = dest.clone();
@@ -195,9 +354,9 @@ impl PhotoViewerState {
                             .disabled(self.carousel_idx == 0)
                             .clicked()
                         {
-                            self.carousel_idx -= 1;
-                            let (p, t) = self.carousel[self.carousel_idx].clone();
-                            self.load_current(&p, t, lang);
+                            if let Some(act) = self.step_prev(lang) {
+                                action = Some(act);
+                            }
                         }
                         if ui
                             .button(bi(lang, "Sau", "Next"))
@@ -207,9 +366,9 @@ impl PhotoViewerState {
                             .disabled(self.carousel_idx + 1 >= self.carousel.len())
                             .clicked()
                         {
-                            self.carousel_idx += 1;
-                            let (p, t) = self.carousel[self.carousel_idx].clone();
-                            self.load_current(&p, t, lang);
+                            if let Some(act) = self.step_next(lang) {
+                                action = Some(act);
+                            }
                         }
                     }
 
@@ -394,6 +553,20 @@ impl PhotoViewerState {
                                     ui.image(bmp).size(w, h);
                                 });
                         });
+                } else if self.loading_remote {
+                    ui.column()
+                        .w_fill()
+                        .h(320)
+                        .bg_muted()
+                        .rounded_md()
+                        .center()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.spinner();
+                            ui.text(bi(lang, "Đang tải ảnh gốc...", "Loading full image..."))
+                                .text_sm()
+                                .muted();
+                        });
                 }
 
                 if !self.ocr_result.is_empty() {
@@ -426,6 +599,9 @@ impl PhotoViewerState {
 
         if close_now {
             ui.close_dialog("photo_viewer");
+        }
+        if !ui.is_dialog_open("photo_viewer") {
+            self.clear_decoded_buffers();
         }
         action
     }
@@ -481,5 +657,74 @@ fn rotate_rgba(w: u32, h: u32, src: &[u8], deg: u16) -> (u32, u32, Vec<u8>) {
             (h, w, dst)
         }
         _ => (w, h, src.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_photo_viewer_carousel_next_to_remote_only_emits_fetch_action() {
+        let mut viewer = PhotoViewerState {
+            carousel: vec![
+                PhotoCarouselEntry {
+                    msg_id: "m_local".into(),
+                    local_path: Some(PathBuf::from("/tmp/local_0.jpg")),
+                    remote_url: Some("https://cdn.zalo.me/0.jpg".into()),
+                    title: "local_0.jpg".into(),
+                },
+                PhotoCarouselEntry {
+                    msg_id: "m_remote_1".into(),
+                    local_path: None,
+                    remote_url: Some("https://cdn.zalo.me/hd_1.jpg".into()),
+                    title: "photo_1.jpg".into(),
+                },
+                PhotoCarouselEntry {
+                    msg_id: "m_remote_2".into(),
+                    local_path: None,
+                    remote_url: Some("https://cdn.zalo.me/hd_2.jpg".into()),
+                    title: "photo_2.jpg".into(),
+                },
+            ],
+            carousel_idx: 0,
+            msg_id: Some("m_local".into()),
+            ..PhotoViewerState::default()
+        };
+
+        let act = viewer.step_next(Language::Vietnamese);
+        assert_eq!(
+            act,
+            Some(PhotoViewerAction::FetchRemoteEntry {
+                msg_id: "m_remote_1".into(),
+                url: "https://cdn.zalo.me/hd_1.jpg".into(),
+                title: "photo_1.jpg".into(),
+            }),
+            "navigating Next onto a remote-only carousel entry must emit FetchRemoteEntry"
+        );
+        assert!(
+            viewer.loading_remote,
+            "loading_remote must be true while fetching remote carousel entry"
+        );
+        assert_eq!(viewer.carousel_idx, 1);
+        assert_eq!(viewer.msg_id.as_deref(), Some("m_remote_1"));
+
+        let act2 = viewer.step_next(Language::English);
+        assert_eq!(
+            act2,
+            Some(PhotoViewerAction::FetchRemoteEntry {
+                msg_id: "m_remote_2".into(),
+                url: "https://cdn.zalo.me/hd_2.jpg".into(),
+                title: "photo_2.jpg".into(),
+            })
+        );
+        assert_eq!(viewer.carousel_idx, 2);
+
+        viewer.raw_rgba = Some((2, 2, vec![255u8; 16]));
+        viewer.bitmap = Bitmap::from_rgba(2, 2, vec![255u8; 16]);
+        viewer.clear_decoded_buffers();
+        assert!(viewer.raw_rgba.is_none());
+        assert!(viewer.bitmap.is_none());
+        assert!(!viewer.loading_remote);
     }
 }
